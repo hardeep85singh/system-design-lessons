@@ -1,0 +1,532 @@
+{
+ "id": "sd-online-judge-leetcode-v1",
+ "title": "Design an Online Judge (LeetCode / Codeforces)",
+ "kind": "system-design",
+ "level": "medium",
+ "category": "07-design-problems",
+ "minutes": 60,
+ "learner": "cloud engineer strong in distributed systems and OS internals (namespaces, cgroups, file systems), codes Java; preparing for L5/SD3 and wants to connect the judge's queue and sandbox to the Linux mechanisms underneath",
+ "why": "<p>An online judge does something most services never do on purpose: it <b>runs arbitrary code from strangers</b> on its own machines, thousands of times a minute, and then promises a verdict that is <b>fair</b> (the same code gets the same verdict) and <b>fast</b> (seconds, while a contest clock is ticking).</p><p>Get the isolation wrong and one submission reads the hidden test data, forks until the host dies, or opens a reverse shell. Get the pipeline wrong and a contest's final minutes turn into a queue of tens of thousands of submissions while the leaderboard shows stale ranks. The design is a job queue, a sandbox built from kernel features, and a leaderboard that must cope with results arriving late and out of order.</p>",
+ "analogy": "<p>An exam hall with an invigilator. Each candidate (submission) gets a desk with only the allowed materials (a sandbox with a fixed file system and no network), a timer (CPU and wall-clock limits), and a bounded stack of paper (memory and output limits). Scripts are collected into a pile and marked by a team of markers (judge workers), and the results board (leaderboard) is updated as marks come in.</p><p>Where it breaks: exam candidates do not try to break out of the room, while submitted code is actively hostile. Markers also return scripts in a different order than they were handed in, so the board must sort by hand-in time, not by marking time.</p>",
+ "steps": [
+  {
+   "title": "The naive design: exec on the web server",
+   "body": "<p>First instinct: the API server receives the code, writes it to <code>/tmp</code>, compiles it, runs it against each test with <code>ProcessBuilder</code>, compares output, and returns the verdict in the HTTP response.</p><p>That couples three things that must be separated. <b>Security</b>: the code runs as the web server's user, with its network, its environment variables (database credentials) and its file system (the hidden tests). <b>Resource isolation</b>: a <code>while(true) fork()</code> or a 10 GB allocation takes down the server for everyone. <b>Load</b>: judging takes seconds of CPU, so a contest spike holds thousands of HTTP connections open and the web tier falls over on work it should never do.</p><p>The rest of this lesson splits it: accept fast, judge asynchronously on a separate fleet, and run each program in a sandbox that the kernel enforces.</p>",
+   "check": {
+    "q": "A submission runs directly in the API server's process context. Which of these could it do? Select all that apply.",
+    "options": [
+     "Read environment variables holding the database password",
+     "Open a network connection to an attacker's server and send out the hidden test cases",
+     "Fork processes until the host's PID table is full, failing other users' requests",
+     "Change the verdict of a different user's submission that is being judged on another machine with its own credentials and no shared storage",
+     "Allocate memory until the kernel's OOM killer starts killing processes, possibly the web server"
+    ],
+    "answer": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "why": "Running as the server means inheriting its environment, network access and process and memory limits, so reading secrets, exfiltrating tests, fork bombs and memory exhaustion are all possible. Another machine with separate credentials and no shared storage is out of reach of this process; the damage is to this host and whatever this host can reach, which is still severe."
+   }
+  },
+  {
+   "title": "Accept fast, judge asynchronously",
+   "body": "<p>The submit API does only cheap work: authenticate, rate-limit, store the code (a database row plus the source in object storage), insert a <code>PENDING</code> submission, enqueue a job, return <code>202 Accepted</code> with a submission id. The client then polls or holds a WebSocket for the verdict.</p><p>Judge workers <b>pull</b> jobs. Pull matters: a worker takes work only when it has a free sandbox slot, so a slow C++ compile never overloads it, and adding workers adds capacity with no rebalancing. Each job is held under a <b>lease</b> (a visibility timeout in SQS, an uncommitted offset in Kafka): if the worker dies, the lease expires and another worker picks it up. That gives <b>at-least-once</b> judging, so writing the result must be idempotent by submission id.</p><p>Not all jobs are equal. Use separate queues or priorities: contest submissions first, then practice submits, then \"Run code\" with custom input. During a contest you can shed or delay the last class without anyone losing a rank.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n U[\"User\"] -->|\"POST /submissions\"| API[\"API servers\"]\n API --> DB[(\"Submissions DB: PENDING\")]\n API --> OS[(\"Object store: source code\")]\n API --> Q[\"Queues: contest > submit > run\"]\n Q -->|\"pull + lease\"| W1[\"Judge worker\"]\n Q -->|\"pull + lease\"| W2[\"Judge worker\"]\n W1 --> SB[\"Sandbox: compile, run tests\"]\n SB --> R[\"Result: verdict, time, memory\"]\n R --> DB\n R --> LB[\"Leaderboard service\"]\n R --> N[\"Notifier: WebSocket push\"]\n N --> U"
+   },
+   "check": {
+    "q": "A judge worker crashes after running 40 of 50 tests on a submission. Which single statement describes what happens with a lease-based queue?",
+    "options": [
+     "The submission is lost; the user must resubmit",
+     "The worker's partial result (40 passed) is saved and the remaining 10 tests run elsewhere",
+     "The lease expires, another worker judges the whole submission from the start, and the result write is idempotent by submission id",
+     "The queue marks it Accepted because most tests passed"
+    ],
+    "answer": [
+     2
+    ],
+    "why": "Only the third is right. The job was never acknowledged, so after the lease or visibility timeout it becomes visible again and a fresh worker reruns it from scratch; judging is cheap enough that resuming mid-way is not worth the complexity, and an idempotent write handles the case where the first worker actually finished. Nothing is lost, partial results are not stitched across machines, and a verdict needs every test to pass."
+   }
+  },
+  {
+   "title": "The sandbox, built from kernel features",
+   "body": "<p>A judge sandbox is defence in depth. Each layer stops a different attack:</p><ul><li><b>Namespaces</b>: a new PID namespace (cannot see or signal host processes), a network namespace with no interfaces (no exfiltration), a mount namespace with a minimal read-only root and a fresh <code>tmpfs</code> working directory (cannot read tests or other submissions), a user namespace mapping to an unprivileged uid.</li><li><b>cgroups v2</b>: <code>memory.max</code> (memory limit, the source of the MLE verdict), <code>pids.max</code> (stops fork bombs), CPU accounting (exact CPU time used).</li><li><b>rlimits</b>: maximum output file size, stack size, open files.</li><li><b>seccomp-bpf</b>: an allow-list of system calls; anything else kills the process. This shrinks the kernel attack surface, which matters because all the layers above share one kernel.</li><li><b>Wall-clock timer</b>: a watchdog kills the process when real time runs out, separately from CPU time.</li></ul><p>All of these share the host kernel, so a kernel bug can still lead to an escape. For untrusted multi-tenant code, platforms add a stronger boundary: a user-space kernel (gVisor) or a lightweight VM per job (Firecracker), and they keep no credentials on the worker so an escape finds little to steal.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart TB\n P[\"User program (unprivileged uid)\"] --> SC[\"seccomp-bpf: syscall allow-list\"]\n SC --> NS[\"Namespaces: pid, net (none), mount (read-only root + tmpfs), user\"]\n NS --> CG[\"cgroups v2: memory.max, pids.max, CPU accounting\"]\n CG --> RL[\"rlimits: file size, stack, open files\"]\n RL --> K[\"Shared host kernel\"]\n K -. \"stronger boundary for hostile code\" .-> VM[\"gVisor user-space kernel or Firecracker microVM\"]"
+   },
+   "check": {
+    "q": "Match attacks to the layer that stops them. Which pairings are correct?",
+    "options": [
+     "while(true) fork(); is stopped by pids.max in the cgroup",
+     "Reading /judge/tests/A/42.out is stopped by the mount namespace showing only a minimal root and a private tmpfs",
+     "Calling sleep(100) forever is stopped by the CPU-time limit",
+     "Opening a socket to an external host is stopped by an empty network namespace",
+     "A kernel privilege-escalation exploit is fully stopped by namespaces and cgroups"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "pids.max caps process count, so a fork bomb fails fast. The mount namespace hides the host's file system, including tests. A network namespace with no interfaces has nowhere to send packets. Sleep uses almost no CPU time, so only a wall-clock limit catches it, which is why judges enforce both. Namespaces and cgroups share the host kernel; a kernel exploit is reduced by seccomp and stopped only by a stronger boundary such as gVisor or a microVM."
+   }
+  },
+  {
+   "title": "Measuring time and memory fairly",
+   "body": "<p>A verdict is only fair if the same program gets the same result on every run. Sources of noise:</p><ul><li><b>Wall time vs CPU time.</b> Wall time includes waiting for the CPU; CPU time does not. Judges limit CPU time for the verdict and use a looser wall limit to catch sleeping or blocked programs.</li><li><b>Noisy neighbours.</b> Two sandboxes on hyperthread siblings share execution units and caches; frequency scaling and turbo change speed with load. Serious judges pin one job per physical core, and contest judges often disable turbo and hyperthreading.</li><li><b>Language overhead.</b> A JVM start costs real CPU time. Platforms either subtract a measured baseline, give per-language time multipliers, or keep a warm runtime.</li><li><b>Memory.</b> Peak memory comes from the cgroup's high-water mark (<code>memory.peak</code> in cgroups v2), not from sampling, which misses spikes.</li></ul><p>Verdicts follow a pipeline: compile (CE), then each test in order with early exit on the first failure (WA, TLE, MLE, RE). Output is compared token by token, ignoring trailing whitespace; problems with many valid answers use a <b>special checker</b>, a program that reads input, expected output and the contestant's output and decides.</p>",
+   "check": {
+    "q": "The same accepted solution sometimes gets TLE at 1.02 s against a 1 s limit. Which changes reduce this unfairness?",
+    "options": [
+     "Measure CPU time instead of wall time, and run one sandbox per physical core with turbo disabled",
+     "Raise the limit for everyone to 10 s",
+     "Run the test twice when it lands near the limit and take the lower CPU time",
+     "Measure wall time instead of CPU time, since it is closer to what the user feels"
+    ],
+    "answer": [
+     0,
+     2
+    ],
+    "why": "CPU time on a pinned, fixed-frequency core removes most variance from scheduling and frequency changes. Rerunning borderline cases and taking the lower time absorbs the remaining noise; some judges do exactly this. A 10 s limit stops separating O(n log n) from O(n^2) solutions, which is the point of the limit. Wall time adds noise from waiting, so it makes the problem worse."
+   }
+  },
+  {
+   "title": "The contest leaderboard, with results arriving out of order",
+   "body": "<p>ICPC-style scoring: rank by problems solved (more is better), then by penalty (less is better). A solved problem's penalty is the minute of its first accepted submission plus a fixed amount (20 minutes in ICPC) for every earlier rejected attempt on it. Compile errors are free, attempts after the first accept do not count, and wrong attempts on unsolved problems cost nothing.</p><p>The catch: verdicts arrive in <b>judging order</b>, not <b>submission order</b>. A WA submitted at minute 10 with a slow test can finish after an AC submitted at minute 12. Rejudges (after a broken test is fixed) change old verdicts. The queue can deliver a result twice. So the leaderboard must store each submission by id (upsert: duplicates are no-ops, rejudges overwrite) and compute each problem's score from attempts sorted by (submit time, id), never by \"add 20 when a WA arrives\".</p><p>For reads, keep the ranking in a sorted structure keyed by a composite score, for example a Redis sorted set with <code>score = solved * 10^6 - penalty</code>, and recompute one user's entry when any of their verdicts changes. Most contests <b>freeze</b> the public board for the final hour: the public view ignores submissions after the freeze minute, while judges see everything.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "#2 A@12 AC",
+       "#1 A@10 WA",
+       "#3 B@15 CE",
+       "#4 B@20 AC",
+       "#1 rejudge AC"
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "next": 0
+      },
+      "state": "A attempts: [#2@12 AC]\nann: solved 1, penalty 12",
+      "note": "The first verdict to arrive is #2, an AC at minute 12. Nothing earlier is known yet, so A costs 12."
+     },
+     {
+      "cells": [
+       "#2 A@12 AC",
+       "#1 A@10 WA",
+       "#3 B@15 CE",
+       "#4 B@20 AC",
+       "#1 rejudge AC"
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "next": 1
+      },
+      "state": "A attempts sorted: [#1@10 WA, #2@12 AC]\nann: solved 1, penalty 12 + 20 = 32",
+      "note": "#1 was submitted earlier but judged later. Sorting by submit time puts it before the AC, so it now costs 20. An incremental rule that ignored WAs arriving after an AC would get 12, which is wrong."
+     },
+     {
+      "cells": [
+       "#2 A@12 AC",
+       "#1 A@10 WA",
+       "#3 B@15 CE",
+       "#4 B@20 AC",
+       "#1 rejudge AC"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "next": 2
+      },
+      "state": "B attempts: [#3@15 CE]\nann: solved 1, penalty 32",
+      "note": "A compile error on B. It costs nothing, and B is unsolved anyway."
+     },
+     {
+      "cells": [
+       "#2 A@12 AC",
+       "#1 A@10 WA",
+       "#3 B@15 CE",
+       "#4 B@20 AC",
+       "#1 rejudge AC"
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "next": 3
+      },
+      "state": "B attempts: [#3@15 CE, #4@20 AC]\nann: solved 2, penalty 32 + 20 = 52",
+      "note": "B is accepted at minute 20. The CE before it is free, so B adds exactly 20."
+     },
+     {
+      "cells": [
+       "#2 A@12 AC",
+       "#1 A@10 AC",
+       "#3 B@15 CE",
+       "#4 B@20 AC",
+       "#1 rejudge AC"
+      ],
+      "hot": [
+       1,
+       4
+      ],
+      "pointers": {
+       "next": 4
+      },
+      "state": "A attempts sorted: [#1@10 AC, #2@12 AC]\nann: solved 2, penalty 10 + 20 = 30",
+      "note": "A broken test was fixed and #1 is rejudged as AC. Upserting by id replaces its verdict; A is now solved at minute 10 with no wrong attempts, and #2 no longer matters."
+     }
+    ]
+   },
+   "check": {
+    "q": "Ann's verdicts for problem C arrive as: #9 (minute 30) AC, then #7 (minute 25) WA, then #9 again (duplicate delivery). Penalty is 20 per wrong attempt. Which statements are true?",
+    "options": [
+     "C contributes 30 + 20 = 50 to Ann's penalty",
+     "C contributes 30, because the WA arrived after the AC",
+     "A leaderboard that increments solved on every AC message would count the duplicate #9 as a second solve",
+     "The duplicate #9 is harmless with upsert by id and changes nothing",
+     "C contributes 25, because the earliest submission counts"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "Sorted by submit time, C's attempts are #7@25 WA then #9@30 AC, so C costs 30 + 20 = 50. Arrival order is irrelevant, so 30 is wrong, and the earliest submission was a WA, so 25 is wrong. A counter that increments on every AC message counts the duplicate twice, while an upsert by id makes it a no-op; both of those statements are true."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<p><b>isolate</b> is the sandbox written for the International Olympiad in Informatics. It combines Linux namespaces with cgroups for memory and CPU accounting and runs each program as a dedicated unprivileged user. The open-source <b>Judge0</b> API and the IOI's <b>CMS</b> contest system run code through isolate.</p><p><b>nsjail</b>, from Google, packages the same building blocks (namespaces, cgroups, rlimits and seccomp-bpf filters written in a small policy language) and is used in CTF and sandboxing setups. <b>DOMjudge</b>, used at ICPC contests, has its own runner that also limits programs with cgroups.</p><p>When code is fully untrusted and multi-tenant, stronger walls appear. <b>gVisor</b> runs a user-space kernel that intercepts the application's system calls, so the host kernel sees only a small set of calls from gVisor itself. <b>Firecracker</b>, built by AWS for Lambda and Fargate, starts minimal KVM virtual machines quickly enough to give each job its own kernel. The trade-off is overhead: a namespace sandbox starts in milliseconds; a microVM costs more memory and start-up time, usually hidden by a warm pool.</p><p>LeetCode and similar commercial platforms have not published their judging internals in detail; public docs don't say which sandbox they use. What is visible from outside matches this design: asynchronous verdicts, per-language limits, and contest rankings by score then time with a penalty for wrong submissions.</p>",
+   "check": {
+    "q": "You run an interview platform where companies' candidates submit code, and a sandbox escape would expose other companies' private questions. Which choices are sound?",
+    "options": [
+     "Run each job in a Firecracker microVM or gVisor, from a pre-warmed pool to hide start-up cost",
+     "Keep no credentials or test data on the worker beyond the current job's, fetched with a short-lived token",
+     "Rely on Docker's default configuration as the only boundary because containers are isolated",
+     "Recycle worker hosts regularly so a compromised host does not persist"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "A separate kernel boundary (microVM or user-space kernel) is the standard answer for hostile multi-tenant code, and warm pools hide its start-up cost. Minimising what lives on a worker limits what an escape can steal. Recycling hosts limits persistence. Default container settings share the host kernel and allow a broad syscall surface, so they are one layer, not a sufficient boundary on their own here."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements and scope",
+   "prompt": "<p>\"Design LeetCode.\" Pin down functional and non-functional requirements and scope in five minutes.</p>",
+   "hints": [
+    "Separate practice submissions from contests; their load shapes differ.",
+    "What does the user see while the code is judged?",
+    "Which guarantees matter most: security, fairness, latency, availability?"
+   ],
+   "reference": "<p><b>Functional:</b> browse problems; submit code in several languages and get a verdict (AC, WA, TLE, MLE, RE, CE) with time and memory used; \"Run code\" on custom input; contests with a live leaderboard, freeze, and rejudge; submission history.</p><p><b>Non-functional:</b> untrusted code must never escape or read hidden tests (security first); same code gets the same verdict (fairness); verdict in a few seconds at p95 even at contest peaks; no submission lost once accepted; leaderboard eventually consistent within seconds.</p><p><b>Out of scope:</b> discussion forums, editorial content, payments, plagiarism detection (mention as an extension).</p>",
+   "rubric": [
+    "lists the verdict types including CE and MLE",
+    "separates contests from practice",
+    "states isolation of untrusted code as the top requirement",
+    "states fairness or reproducibility of verdicts",
+    "gives a verdict latency target"
+   ]
+  },
+  {
+   "title": "Capacity estimate",
+   "prompt": "<p>Estimate submissions per second at steady state and at contest peak, the judge CPU needed, storage for code and tests, and leaderboard read load. Show the arithmetic.</p>",
+   "hints": [
+    "Start from daily active users and submissions per user.",
+    "How many CPU-seconds does one submission cost, including compile?",
+    "Contests are scheduled. What does that let you do with capacity?"
+   ],
+   "reference": "<p>Assume 1 million daily active users, 10 submissions each (including Run), so 10 million per day.</p><ul><li>Average: 1e7 / 86,400 ≈ <b>115 submissions/s</b>; daily peak about 3x ≈ 350/s.</li><li>Contest: 30,000 participants, ~10 submissions each in 90 minutes = 300,000. Bursts at the start and the last 15 minutes: assume a third of them in the final 15 min, 100,000 / 900 s ≈ <b>110/s extra</b>, on top of practice traffic; plan for <b>500/s</b>.</li><li>Cost per submission: ~1 CPU-s compile (C++ or Java) + ~2 CPU-s across tests = 3 CPU-s. At 500/s that is <b>1,500 cores</b> busy; at average load ~350 cores. Because contests are scheduled, <b>pre-scale</b> the worker pool before the start instead of waiting for autoscaling to react.</li><li>Code storage: 2 KB × 1e7/day = <b>20 GB/day</b>, about 7 TB/year: object storage.</li><li>Test data: 3,000 problems × up to 100 MB ≈ <b>300 GB</b> total: cache on each worker's local SSD by content hash.</li><li>Leaderboard: 30,000 users refreshing every 30 s ≈ <b>1,000 reads/s</b>, served from a cache or sorted set, never computed per request.</li></ul>",
+   "rubric": [
+    "shows 1e7 / 86,400 for average submissions per second",
+    "estimates a contest burst separately",
+    "converts submissions per second into cores using CPU-seconds per submission",
+    "notes that contests are scheduled, so capacity can be pre-scaled",
+    "sizes test data and decides to cache it on workers"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the submit and result APIs and the main tables. How does the client learn the verdict? Which fields make rejudges and test changes traceable?</p>",
+   "hints": [
+    "Submission is a long-running job: what status code fits?",
+    "Polling versus push.",
+    "If tests change mid-contest, how do you know which tests a verdict was judged against?"
+   ],
+   "reference": "<p><code>POST /submissions {problemId, language, sourceCode, contestId?}</code> returns <code>202 {submissionId}</code>. <code>GET /submissions/{id}</code> returns status and verdict; a WebSocket or server-sent events channel pushes the verdict so clients do not poll hard. <code>POST /runs {problemId, language, sourceCode, input}</code> for custom input at low priority. <code>GET /contests/{id}/standings?page=&amp;view=public</code>.</p><p><b>Problem</b>{id, timeLimitMs, memoryLimitMb, testsetVersion, checkerType}. <b>TestCase</b> files in object storage, addressed by content hash. <b>Submission</b>{id, userId, problemId, contestId, language, sourceRef, status (PENDING, JUDGING, DONE), verdict, timeMs, memoryKb, failedTestIndex, testsetVersion, submittedAt}. <b>ContestEntry</b>{contestId, userId, solved, penalty}, derived from submissions.</p><p>The <code>testsetVersion</code> on each submission makes rejudges traceable. Submissions in a relational store (sharded by userId or submission id later); rejected alternative: keeping source code inline in the row, which bloats the hot table.</p>",
+   "rubric": [
+    "returns 202 with an id instead of blocking for the verdict",
+    "offers push (WebSocket or SSE) or bounded polling",
+    "separates Run (custom input) from Submit",
+    "stores source and tests in object storage",
+    "records the testset version or equivalent on each submission"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Draw the components and the path of one submission from click to verdict, including how the leaderboard is updated.</p>",
+   "hints": [
+    "Which component does the slow work, and who decides how much it takes?",
+    "Where do priorities live?",
+    "The leaderboard is derived data; derived from what?"
+   ],
+   "reference": "<p>API servers (stateless) → Submissions DB row <code>PENDING</code> + source in object storage → priority queues (contest, submit, run) on Kafka or SQS → <b>judge workers pull</b> under a lease, fetch source and cached tests, compile and run in the sandbox, write the result idempotently by submission id → emit a <code>SubmissionJudged</code> event → <b>leaderboard service</b> recomputes the user's contest entry and updates a sorted set; <b>notifier</b> pushes the verdict to the user's socket.</p><p>Rejected: push-based dispatch from a central scheduler (it must track every worker's load; pull lets workers self-throttle) and synchronous judging in the API (step 1).</p>",
+   "rubric": [
+    "uses a queue between API and judges",
+    "workers pull with a lease or visibility timeout",
+    "uses priority queues or classes for contest versus run",
+    "derives the leaderboard from judged-submission events",
+    "pushes verdicts to clients"
+   ]
+  },
+  {
+   "title": "Deep dive: the sandbox and verdict pipeline",
+   "prompt": "<p>Specify what the worker does for one submission, step by step, and which kernel or VM mechanism enforces each limit. Cover compile, run, measure, compare.</p>",
+   "hints": [
+    "Compilation is also untrusted (compilers have bugs; C++ templates can explode).",
+    "Two time limits, not one.",
+    "How do you compare output when many answers are valid?"
+   ],
+   "reference": "<ol><li>Create a fresh sandbox: new pid, net (no interfaces), mount (read-only base image + empty tmpfs), user namespaces; cgroup with <code>memory.max</code>, <code>pids.max</code>; seccomp allow-list; rlimits on file size and stack. For hostile multi-tenant code, use gVisor or a Firecracker microVM from a warm pool instead.</li><li><b>Compile inside a sandbox</b> with its own time and memory limits; failure gives CE with the compiler message (truncated).</li><li>For each test in order: copy input in, run with a CPU-time limit (verdict) and a wall limit (about 2 to 3x, catches sleeping), cap output size; read CPU time from cgroup accounting and peak memory from <code>memory.peak</code>.</li><li>Classify: killed by memory limit → MLE; CPU limit → TLE; non-zero exit or signal → RE; else compare output (token-wise, or a special checker in its own sandbox) → WA or pass. Stop at the first failure.</li><li>Destroy the sandbox; nothing persists between jobs.</li></ol><p>Fairness: one job per physical core, fixed CPU frequency, a per-language baseline, rerun near-limit results.</p>",
+   "rubric": [
+    "sandboxes the compile step too",
+    "names the mechanism for memory, process count, network and file system isolation",
+    "uses both a CPU-time and a wall-clock limit",
+    "maps kill reasons to MLE, TLE and RE",
+    "uses a special checker for problems with many valid outputs",
+    "destroys the sandbox after each job"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>What happens when: a worker dies mid-judge; a submission crashes the worker every time; the queue backs up during a contest; a test case is found to be wrong mid-contest; the leaderboard store is lost?</p>",
+   "hints": [
+    "At-least-once delivery has a consequence for writes.",
+    "How many retries before giving up, and what does the user see?",
+    "The leaderboard is derived; what is it derived from?"
+   ],
+   "reference": "<ul><li><b>Worker dies:</b> the lease expires, the job is redelivered and rejudged from scratch; the result write is an idempotent upsert by submission id.</li><li><b>Poison submission:</b> after N delivery attempts move it to a dead-letter queue, mark it <code>System Error</code> (not counted as a wrong attempt), and alert.</li><li><b>Contest backlog:</b> pre-scale before the start; strict priority for contest jobs; shed or delay Run traffic; show queue position so users do not resubmit (which would make it worse); per-user limit on in-flight submissions.</li><li><b>Wrong test case:</b> fix the tests, bump <code>testsetVersion</code>, re-enqueue affected submissions at a rejudge priority; the leaderboard upserts the new verdicts and recomputes penalties (the lab does exactly this).</li><li><b>Leaderboard lost:</b> rebuild by replaying judged submissions from the database; it is derived data, so this is a recompute, not data loss.</li><li><b>Sandbox escape:</b> nothing valuable on workers, short-lived credentials, hosts recycled, alerts on unexpected syscalls or network attempts.</li></ul>",
+   "rubric": [
+    "redelivers after lease expiry with idempotent result writes",
+    "uses a retry cap and dead-letter queue for poison jobs",
+    "does not count system errors against the user",
+    "describes rejudge with a testset version and leaderboard recompute",
+    "rebuilds the leaderboard from submissions",
+    "handles contest backlog with priority, shedding or pre-scaling"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why is CPU time, not wall-clock time, the basis of the TLE verdict, and why do judges still need a wall-clock limit?",
+   "rubric": [
+    "CPU time excludes waiting for the CPU, so it is less sensitive to load",
+    "wall time varies with scheduling and neighbours",
+    "a sleeping or blocked program uses little CPU and would never hit a CPU limit",
+    "the wall limit is looser than the CPU limit"
+   ],
+   "model": "<p>CPU time counts only cycles the program actually used, so it stays nearly the same whether the host is busy or idle; wall time adds every wait for the scheduler, disk or neighbours, which makes the same code pass or fail depending on luck. But a program that calls <code>sleep</code> or blocks reading stdin uses almost no CPU and would hold a sandbox slot forever, so a looser wall-clock limit (two or three times the CPU limit) catches it.</p>"
+  },
+  {
+   "q": "What breaks if the leaderboard adds penalty incrementally as verdicts arrive (\"WA: +20 on that problem; AC: mark solved\")?",
+   "rubric": [
+    "verdicts arrive out of submission order",
+    "a WA judged after the AC is either wrongly ignored or wrongly counted",
+    "duplicate deliveries double-count",
+    "rejudges cannot be undone incrementally",
+    "fix: store attempts by id and recompute from sorted attempts"
+   ],
+   "model": "<p>Judging order is not submission order: a WA submitted earlier but judged later should cost 20, while a WA submitted after the AC should cost nothing, and an arrival-order counter cannot tell them apart. At-least-once delivery double-counts duplicates. A rejudge flips an old verdict, which an incremental counter has no way to reverse. Storing each attempt by submission id and recomputing a user's score from attempts sorted by submit time handles all three; it is cheap because one user has few attempts.</p>"
+  },
+  {
+   "q": "When would namespaces + cgroups + seccomp be enough, and when would you insist on gVisor or a microVM?",
+   "rubric": [
+    "all container layers share the host kernel",
+    "a kernel vulnerability bypasses namespace isolation",
+    "multi-tenant with valuable secrets or hostile users needs a separate kernel boundary",
+    "single-tenant or low-value settings may accept the lighter sandbox for speed",
+    "mentions start-up and memory cost of microVMs and warm pools"
+   ],
+   "model": "<p>Namespaces, cgroups and seccomp all rely on the one host kernel being correct. For a contest on dedicated machines where the worst outcome is a disrupted contest, a tight seccomp filter plus namespaces (isolate, nsjail) is the usual choice, because it starts in milliseconds. For a public, multi-tenant service where an escape exposes other customers' data or cloud credentials, add a separate kernel boundary: gVisor intercepts system calls in user space, Firecracker gives each job its own KVM guest kernel. They cost memory and start-up time, which warm pools hide.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build the contest <b>leaderboard</b> core with ICPC-style rules, robust to how a real judging pipeline delivers results.</p><ul><li><code>record(submissionId, user, problem, minute, verdict)</code>: verdicts arrive in any order, may be delivered more than once, and a rejudge re-records an existing id with a new verdict.</li><li><code>standings(publicView)</code>: a problem is solved at its first AC in (minute, id) order; its penalty is that minute plus <code>penaltyPerWrong</code> for each earlier non-CE attempt. Unsolved problems add nothing.</li><li>Sort by solved descending, penalty ascending, then user name. Equal (solved, penalty) share a rank: 1, 1, 3.</li><li>Public view ignores submissions with <code>minute &gt;= freezeMinute</code>; every user with any submission still appears.</li></ul><p>Needs Java 17 or later (records). Run <code>java ContestLeaderboard.java</code>.</p>",
+  "filename": "ContestLeaderboard.java",
+  "run": "java ContestLeaderboard.java",
+  "starter": "import java.util.*;\nimport java.util.function.BooleanSupplier;\n\npublic class ContestLeaderboard {\n    // ---------- tests ----------\n    public static void main(String[] args) {\n        int failed = 0;\n\n        failed += check(\"empty contest has empty standings\", () ->\n                new ContestLeaderboard(240, 20).standings(false).isEmpty());\n\n        failed += check(\"single accept: penalty is the accept minute\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(1, \"ann\", \"A\", 30, Verdict.AC);\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 30)));\n        });\n\n        failed += check(\"wrong attempts before accept add 20 each\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(1, \"ann\", \"A\", 10, Verdict.WA);\n            b.record(2, \"ann\", \"A\", 20, Verdict.TLE);\n            b.record(3, \"ann\", \"A\", 50, Verdict.AC);\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 90)));\n        });\n\n        failed += check(\"compile errors are free\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(1, \"ann\", \"A\", 5, Verdict.CE);\n            b.record(2, \"ann\", \"A\", 10, Verdict.AC);\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 10)));\n        });\n\n        failed += check(\"attempts after the first accept are ignored\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(1, \"ann\", \"A\", 10, Verdict.AC);\n            b.record(2, \"ann\", \"A\", 20, Verdict.WA);\n            b.record(3, \"ann\", \"A\", 30, Verdict.AC);\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 10)));\n        });\n\n        failed += check(\"wrong attempts on an unsolved problem cost nothing\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(1, \"ann\", \"A\", 10, Verdict.AC);\n            b.record(2, \"ann\", \"B\", 15, Verdict.WA);\n            b.record(3, \"ann\", \"B\", 16, Verdict.RE);\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 10)));\n        });\n\n        failed += check(\"more solved beats lower penalty; zero-solved users are listed\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(1, \"bob\", \"A\", 100, Verdict.AC);\n            b.record(2, \"bob\", \"B\", 200, Verdict.AC);\n            b.record(3, \"ann\", \"A\", 1, Verdict.AC);\n            b.record(4, \"cat\", \"A\", 5, Verdict.WA);\n            return b.standings(false).equals(List.of(\n                    new Row(1, \"bob\", 2, 300), new Row(2, \"ann\", 1, 1), new Row(3, \"cat\", 0, 0)));\n        });\n\n        failed += check(\"ties share a rank (1,1,3) and list by name\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(1, \"zed\", \"A\", 40, Verdict.AC);\n            b.record(2, \"amy\", \"A\", 20, Verdict.WA);\n            b.record(3, \"amy\", \"A\", 20, Verdict.AC);\n            b.record(4, \"kim\", \"A\", 41, Verdict.AC);\n            return b.standings(false).equals(List.of(\n                    new Row(1, \"amy\", 1, 40), new Row(1, \"zed\", 1, 40), new Row(3, \"kim\", 1, 41)));\n        });\n\n        failed += check(\"verdicts arriving out of order are ordered by submission\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(2, \"ann\", \"A\", 12, Verdict.AC);   // judged first\n            b.record(1, \"ann\", \"A\", 10, Verdict.WA);   // slow test case, judged later\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 32)));\n        });\n\n        failed += check(\"same minute: lower submission id came first\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(5, \"ann\", \"A\", 10, Verdict.WA);\n            b.record(4, \"ann\", \"A\", 10, Verdict.AC);\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 10)));\n        });\n\n        failed += check(\"duplicate delivery of a verdict is idempotent\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(1, \"ann\", \"A\", 10, Verdict.WA);\n            b.record(1, \"ann\", \"A\", 10, Verdict.WA);\n            b.record(1, \"ann\", \"A\", 10, Verdict.WA);\n            b.record(2, \"ann\", \"A\", 30, Verdict.AC);\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 50)));\n        });\n\n        failed += check(\"rejudge replaces the old verdict\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(1, \"ann\", \"A\", 10, Verdict.WA);\n            b.record(2, \"ann\", \"A\", 30, Verdict.AC);\n            b.record(1, \"ann\", \"A\", 10, Verdict.AC);   // tests were fixed; submission 1 is now accepted\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 10)));\n        });\n\n        failed += check(\"freeze hides results from the freeze minute on, admin view sees all\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(60, 20);\n            b.record(1, \"ann\", \"A\", 30, Verdict.AC);\n            b.record(2, \"bob\", \"A\", 59, Verdict.WA);\n            b.record(3, \"bob\", \"A\", 60, Verdict.AC);\n            b.record(4, \"bob\", \"B\", 70, Verdict.AC);\n            List<Row> pub = b.standings(true);\n            List<Row> admin = b.standings(false);\n            return pub.equals(List.of(new Row(1, \"ann\", 1, 30), new Row(2, \"bob\", 0, 0)))\n                    && admin.equals(List.of(new Row(1, \"bob\", 2, 150), new Row(2, \"ann\", 1, 30)));\n        });\n\n        failed += check(\"custom penalty per wrong attempt\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 5);\n            b.record(1, \"ann\", \"A\", 10, Verdict.WA);\n            b.record(2, \"ann\", \"A\", 11, Verdict.MLE);\n            b.record(3, \"ann\", \"A\", 12, Verdict.AC);\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 22)));\n        });\n\n        failed += check(\"large contest: 2,000 users, shuffled arrival, consistent ranking\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(300, 20);\n            List<long[]> events = new ArrayList<>();\n            long id = 0;\n            for (int u = 0; u < 2000; u++) {\n                int solved = u % 6;                       // user u solves the first (u % 6) of 5 problems\n                for (int p = 0; p < 5; p++) {\n                    // every problem gets one wrong attempt; solved ones then get an accept\n                    events.add(new long[]{++id, u, p, 10 + p, 0});\n                    if (p < solved) events.add(new long[]{++id, u, p, 20 + p + (u % 7), 1});\n                }\n            }\n            Collections.shuffle(events, new Random(7));\n            for (long[] e : events)\n                b.record(e[0], String.format(\"u%04d\", e[1]), \"P\" + e[2], (int) e[3], e[4] == 1 ? Verdict.AC : Verdict.WA);\n            List<Row> s = b.standings(false);\n            if (s.size() != 2000) return false;\n            for (int i = 1; i < s.size(); i++) {\n                Row a = s.get(i - 1), c = s.get(i);\n                boolean tie = a.solved() == c.solved() && a.penalty() == c.penalty();\n                boolean ordered = a.solved() > c.solved() || (a.solved() == c.solved() && a.penalty() < c.penalty())\n                        || (tie && a.user().compareTo(c.user()) < 0);\n                boolean rankOk = tie ? a.rank() == c.rank() : c.rank() == i + 1;\n                if (!ordered || !rankOk) return false;\n            }\n            // u0005 solves 5: accepts at 20+p+5 = 25..29 => 135, plus 5 wrongs * 20 = 100 => 235\n            // best possible: u%6==5 and u%7==0 (e.g. u0035): 20..24 => 110 + 100 = 210, rank 1\n            Row u5 = s.stream().filter(r -> r.user().equals(\"u0005\")).findFirst().orElseThrow();\n            Row top = s.get(0);\n            return u5.solved() == 5 && u5.penalty() == 235\n                    && top.rank() == 1 && top.solved() == 5 && top.penalty() == 210 && top.user().equals(\"u0035\")\n                    && s.get(s.size() - 1).solved() == 0;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, BooleanSupplier test) {\n        boolean ok;\n        try { ok = test.getAsBoolean(); }\n        catch (RuntimeException ex) { System.out.println(\"FAIL \" + name + \": \" + ex); return 1; }\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    // ---------- types ----------\n    // AC accepted; WA wrong answer; TLE time limit; MLE memory limit; RE runtime error; CE compile error.\n    enum Verdict { AC, WA, TLE, MLE, RE, CE }\n    record Row(int rank, String user, int solved, long penalty) {}\n    record Submission(long id, String user, String problem, int minute, Verdict verdict) {}\n\n    // ---------- the leaderboard (ICPC-style rules) ----------\n    private final int freezeMinute;\n    private final int penaltyPerWrong;\n    // TODO: choose how to store submissions so out-of-order, duplicate and rejudged verdicts are handled.\n\n    ContestLeaderboard(int freezeMinute, int penaltyPerWrong) {\n        this.freezeMinute = freezeMinute;\n        this.penaltyPerWrong = penaltyPerWrong;\n    }\n\n    // Record a judged submission. Verdicts may arrive in any order and may be delivered more than once.\n    // Recording an id that already exists replaces its verdict (rejudge); recording the same data again changes nothing.\n    void record(long submissionId, String user, String problem, int minute, Verdict verdict) {\n        throw new UnsupportedOperationException(\"record not written yet\");\n    }\n\n    // Standings. A problem is solved at its first AC in (minute, id) order; its penalty is that minute\n    // plus penaltyPerWrong for every earlier non-CE attempt. Unsolved problems add nothing.\n    // Sort: solved desc, penalty asc, user name asc. Equal (solved, penalty) share a rank (1,1,3).\n    // publicView: ignore submissions with minute >= freezeMinute. Every user with any submission appears.\n    List<Row> standings(boolean publicView) {\n        throw new UnsupportedOperationException(\"standings not written yet\");\n    }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.BooleanSupplier;\n\npublic class ContestLeaderboard {\n    // ---------- tests ----------\n    public static void main(String[] args) {\n        int failed = 0;\n\n        failed += check(\"empty contest has empty standings\", () ->\n                new ContestLeaderboard(240, 20).standings(false).isEmpty());\n\n        failed += check(\"single accept: penalty is the accept minute\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(1, \"ann\", \"A\", 30, Verdict.AC);\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 30)));\n        });\n\n        failed += check(\"wrong attempts before accept add 20 each\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(1, \"ann\", \"A\", 10, Verdict.WA);\n            b.record(2, \"ann\", \"A\", 20, Verdict.TLE);\n            b.record(3, \"ann\", \"A\", 50, Verdict.AC);\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 90)));\n        });\n\n        failed += check(\"compile errors are free\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(1, \"ann\", \"A\", 5, Verdict.CE);\n            b.record(2, \"ann\", \"A\", 10, Verdict.AC);\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 10)));\n        });\n\n        failed += check(\"attempts after the first accept are ignored\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(1, \"ann\", \"A\", 10, Verdict.AC);\n            b.record(2, \"ann\", \"A\", 20, Verdict.WA);\n            b.record(3, \"ann\", \"A\", 30, Verdict.AC);\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 10)));\n        });\n\n        failed += check(\"wrong attempts on an unsolved problem cost nothing\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(1, \"ann\", \"A\", 10, Verdict.AC);\n            b.record(2, \"ann\", \"B\", 15, Verdict.WA);\n            b.record(3, \"ann\", \"B\", 16, Verdict.RE);\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 10)));\n        });\n\n        failed += check(\"more solved beats lower penalty; zero-solved users are listed\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(1, \"bob\", \"A\", 100, Verdict.AC);\n            b.record(2, \"bob\", \"B\", 200, Verdict.AC);\n            b.record(3, \"ann\", \"A\", 1, Verdict.AC);\n            b.record(4, \"cat\", \"A\", 5, Verdict.WA);\n            return b.standings(false).equals(List.of(\n                    new Row(1, \"bob\", 2, 300), new Row(2, \"ann\", 1, 1), new Row(3, \"cat\", 0, 0)));\n        });\n\n        failed += check(\"ties share a rank (1,1,3) and list by name\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(1, \"zed\", \"A\", 40, Verdict.AC);\n            b.record(2, \"amy\", \"A\", 20, Verdict.WA);\n            b.record(3, \"amy\", \"A\", 20, Verdict.AC);\n            b.record(4, \"kim\", \"A\", 41, Verdict.AC);\n            return b.standings(false).equals(List.of(\n                    new Row(1, \"amy\", 1, 40), new Row(1, \"zed\", 1, 40), new Row(3, \"kim\", 1, 41)));\n        });\n\n        failed += check(\"verdicts arriving out of order are ordered by submission\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(2, \"ann\", \"A\", 12, Verdict.AC);   // judged first\n            b.record(1, \"ann\", \"A\", 10, Verdict.WA);   // slow test case, judged later\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 32)));\n        });\n\n        failed += check(\"same minute: lower submission id came first\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(5, \"ann\", \"A\", 10, Verdict.WA);\n            b.record(4, \"ann\", \"A\", 10, Verdict.AC);\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 10)));\n        });\n\n        failed += check(\"duplicate delivery of a verdict is idempotent\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(1, \"ann\", \"A\", 10, Verdict.WA);\n            b.record(1, \"ann\", \"A\", 10, Verdict.WA);\n            b.record(1, \"ann\", \"A\", 10, Verdict.WA);\n            b.record(2, \"ann\", \"A\", 30, Verdict.AC);\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 50)));\n        });\n\n        failed += check(\"rejudge replaces the old verdict\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 20);\n            b.record(1, \"ann\", \"A\", 10, Verdict.WA);\n            b.record(2, \"ann\", \"A\", 30, Verdict.AC);\n            b.record(1, \"ann\", \"A\", 10, Verdict.AC);   // tests were fixed; submission 1 is now accepted\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 10)));\n        });\n\n        failed += check(\"freeze hides results from the freeze minute on, admin view sees all\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(60, 20);\n            b.record(1, \"ann\", \"A\", 30, Verdict.AC);\n            b.record(2, \"bob\", \"A\", 59, Verdict.WA);\n            b.record(3, \"bob\", \"A\", 60, Verdict.AC);\n            b.record(4, \"bob\", \"B\", 70, Verdict.AC);\n            List<Row> pub = b.standings(true);\n            List<Row> admin = b.standings(false);\n            return pub.equals(List.of(new Row(1, \"ann\", 1, 30), new Row(2, \"bob\", 0, 0)))\n                    && admin.equals(List.of(new Row(1, \"bob\", 2, 150), new Row(2, \"ann\", 1, 30)));\n        });\n\n        failed += check(\"custom penalty per wrong attempt\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(240, 5);\n            b.record(1, \"ann\", \"A\", 10, Verdict.WA);\n            b.record(2, \"ann\", \"A\", 11, Verdict.MLE);\n            b.record(3, \"ann\", \"A\", 12, Verdict.AC);\n            return b.standings(false).equals(List.of(new Row(1, \"ann\", 1, 22)));\n        });\n\n        failed += check(\"large contest: 2,000 users, shuffled arrival, consistent ranking\", () -> {\n            ContestLeaderboard b = new ContestLeaderboard(300, 20);\n            List<long[]> events = new ArrayList<>();\n            long id = 0;\n            for (int u = 0; u < 2000; u++) {\n                int solved = u % 6;                       // user u solves the first (u % 6) of 5 problems\n                for (int p = 0; p < 5; p++) {\n                    // every problem gets one wrong attempt; solved ones then get an accept\n                    events.add(new long[]{++id, u, p, 10 + p, 0});\n                    if (p < solved) events.add(new long[]{++id, u, p, 20 + p + (u % 7), 1});\n                }\n            }\n            Collections.shuffle(events, new Random(7));\n            for (long[] e : events)\n                b.record(e[0], String.format(\"u%04d\", e[1]), \"P\" + e[2], (int) e[3], e[4] == 1 ? Verdict.AC : Verdict.WA);\n            List<Row> s = b.standings(false);\n            if (s.size() != 2000) return false;\n            for (int i = 1; i < s.size(); i++) {\n                Row a = s.get(i - 1), c = s.get(i);\n                boolean tie = a.solved() == c.solved() && a.penalty() == c.penalty();\n                boolean ordered = a.solved() > c.solved() || (a.solved() == c.solved() && a.penalty() < c.penalty())\n                        || (tie && a.user().compareTo(c.user()) < 0);\n                boolean rankOk = tie ? a.rank() == c.rank() : c.rank() == i + 1;\n                if (!ordered || !rankOk) return false;\n            }\n            // u0005 solves 5: accepts at 20+p+5 = 25..29 => 135, plus 5 wrongs * 20 = 100 => 235\n            // best possible: u%6==5 and u%7==0 (e.g. u0035): 20..24 => 110 + 100 = 210, rank 1\n            Row u5 = s.stream().filter(r -> r.user().equals(\"u0005\")).findFirst().orElseThrow();\n            Row top = s.get(0);\n            return u5.solved() == 5 && u5.penalty() == 235\n                    && top.rank() == 1 && top.solved() == 5 && top.penalty() == 210 && top.user().equals(\"u0035\")\n                    && s.get(s.size() - 1).solved() == 0;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, BooleanSupplier test) {\n        boolean ok;\n        try { ok = test.getAsBoolean(); }\n        catch (RuntimeException ex) { System.out.println(\"FAIL \" + name + \": \" + ex); return 1; }\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    // ---------- types ----------\n    // AC accepted; WA wrong answer; TLE time limit; MLE memory limit; RE runtime error; CE compile error.\n    enum Verdict { AC, WA, TLE, MLE, RE, CE }\n    record Row(int rank, String user, int solved, long penalty) {}\n    record Submission(long id, String user, String problem, int minute, Verdict verdict) {}\n\n    // ---------- the leaderboard (ICPC-style rules) ----------\n    private final int freezeMinute;\n    private final int penaltyPerWrong;\n    private final Map<Long, Submission> byId = new HashMap<>();\n\n    ContestLeaderboard(int freezeMinute, int penaltyPerWrong) {\n        this.freezeMinute = freezeMinute;\n        this.penaltyPerWrong = penaltyPerWrong;\n    }\n\n    // Record a judged submission. Verdicts may arrive in any order and may be delivered more than once.\n    // Recording an id that already exists replaces its verdict (rejudge); recording the same data again changes nothing.\n    void record(long submissionId, String user, String problem, int minute, Verdict verdict) {\n        byId.put(submissionId, new Submission(submissionId, user, problem, minute, verdict));\n    }\n\n    // Standings. A problem is solved at its first AC in (minute, id) order; its penalty is that minute\n    // plus penaltyPerWrong for every earlier non-CE attempt. Unsolved problems add nothing.\n    // Sort: solved desc, penalty asc, user name asc. Equal (solved, penalty) share a rank (1,1,3).\n    // publicView: ignore submissions with minute >= freezeMinute. Every user with any submission appears.\n    List<Row> standings(boolean publicView) {\n        Map<String, Map<String, List<Submission>>> grouped = new TreeMap<>();\n        for (Submission s : byId.values()) {\n            Map<String, List<Submission>> perProblem = grouped.computeIfAbsent(s.user(), u -> new HashMap<>());\n            if (publicView && s.minute() >= freezeMinute) continue;\n            perProblem.computeIfAbsent(s.problem(), p -> new ArrayList<>()).add(s);\n        }\n        Comparator<Submission> bySubmitOrder = Comparator.comparingInt(Submission::minute).thenComparingLong(Submission::id);\n        List<Row> rows = new ArrayList<>();\n        for (var userEntry : grouped.entrySet()) {\n            int solved = 0;\n            long penalty = 0;\n            for (List<Submission> attempts : userEntry.getValue().values()) {\n                attempts.sort(bySubmitOrder);\n                int wrong = 0;\n                for (Submission s : attempts) {\n                    if (s.verdict() == Verdict.AC) {\n                        solved++;\n                        penalty += s.minute() + (long) wrong * penaltyPerWrong;\n                        break;\n                    }\n                    if (s.verdict() != Verdict.CE) wrong++;\n                }\n            }\n            rows.add(new Row(0, userEntry.getKey(), solved, penalty));\n        }\n        rows.sort(Comparator.comparingInt(Row::solved).reversed()\n                .thenComparingLong(Row::penalty)\n                .thenComparing(Row::user));\n        List<Row> ranked = new ArrayList<>(rows.size());\n        for (int i = 0; i < rows.size(); i++) {\n            Row r = rows.get(i);\n            int rank = i + 1;\n            if (i > 0) {\n                Row prev = ranked.get(i - 1);\n                if (prev.solved() == r.solved() && prev.penalty() == r.penalty()) rank = prev.rank();\n            }\n            ranked.add(new Row(rank, r.user(), r.solved(), r.penalty()));\n        }\n        return ranked;\n    }\n}\n",
+  "rubric": [
+   "stores submissions by id so duplicates are no-ops and rejudges overwrite",
+   "sorts attempts by minute then id, not by arrival",
+   "does not charge compile errors or attempts after the first AC",
+   "charges nothing for unsolved problems",
+   "uses competition ranking for ties",
+   "applies the freeze only in the public view"
+  ]
+ },
+ "test": [
+  {
+   "q": "What should POST /submissions return?",
+   "options": [
+    "200 with the verdict, after judging finishes",
+    "202 Accepted with a submission id; the verdict comes later by push or polling",
+    "201 Created with the compiled binary",
+    "204 No Content"
+   ],
+   "answer": 1,
+   "why": "Judging takes seconds and must not hold the web tier, so the API accepts the job and returns an id. Blocking for the verdict is the naive design; the other two return nothing useful."
+  },
+  {
+   "q": "A program calls sleep(1000) and nothing else, with a 2 s CPU limit and a 6 s wall limit. What verdict and which limit fires?",
+   "options": [
+    "TLE, from the wall-clock limit at about 6 s",
+    "TLE, from the CPU-time limit at 2 s",
+    "AC, because it used almost no CPU",
+    "RE, because sleep is blocked by seccomp"
+   ],
+   "answer": 0,
+   "why": "Sleeping uses almost no CPU time, so the CPU limit never fires; the wall-clock watchdog kills it at 6 s and the result is TLE (some judges label it idleness limit). Sleep-related system calls are normally allowed."
+  },
+  {
+   "q": "Which mechanism stops a fork bomb inside the sandbox?",
+   "options": [
+    "seccomp blocking write()",
+    "The mount namespace",
+    "The pids.max limit in the sandbox's cgroup",
+    "The memory.max limit"
+   ],
+   "answer": 2,
+   "why": "pids.max caps the number of processes and threads in the cgroup, so fork fails once it is reached. Memory may eventually stop it too, but late and less precisely; the mount namespace and blocking write are unrelated."
+  },
+  {
+   "q": "ICPC rules, 20 minutes per wrong attempt. Attempts on problem A: minute 5 CE, minute 9 WA, minute 14 TLE, minute 30 AC, minute 31 WA. What does A add to the penalty?",
+   "options": [
+    "30",
+    "90",
+    "71",
+    "70"
+   ],
+   "answer": 3,
+   "why": "Count rejected non-CE attempts before the first AC: WA at 9 and TLE at 14, so 2 × 20 = 40, plus the accept minute 30 = 70. The CE is free and the WA at 31 is after the accept."
+  },
+  {
+   "q": "Why do judge workers pull jobs instead of a scheduler pushing jobs to them?",
+   "options": [
+    "Pull is required by Kafka",
+    "A worker takes work only when it has a free slot, so it self-throttles and new workers add capacity without rebalancing",
+    "Push cannot deliver jobs over TCP",
+    "Pull guarantees exactly-once judging"
+   ],
+   "answer": 1,
+   "why": "Pull puts admission control in the worker, which knows its own load. It gives at-least-once delivery with leases, not exactly-once, and push is a valid but harder design, not an impossible one."
+  },
+  {
+   "q": "Contest peak is 500 submissions/s and each costs about 3 CPU-seconds. How many cores must be busy?",
+   "options": [
+    "about 167",
+    "about 500",
+    "about 1,500",
+    "about 15,000"
+   ],
+   "answer": 2,
+   "why": "Cores needed = arrival rate × CPU-seconds per job = 500 × 3 = 1,500, plus headroom."
+  },
+  {
+   "q": "Which statements about isolation boundaries are true? Select all that apply.",
+   "options": [
+    "Namespaces and cgroups share the host kernel, so a kernel exploit can cross them",
+    "seccomp-bpf reduces the kernel attack surface by allowing only listed system calls",
+    "gVisor gives each sandbox its own full Linux kernel running in a KVM guest",
+    "Firecracker starts lightweight KVM virtual machines, built by AWS for Lambda"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Shared-kernel layers fall to kernel bugs; seccomp narrows the calls that reach the kernel; Firecracker is a microVM monitor on KVM. gVisor is a user-space kernel that intercepts system calls, not a full guest kernel in a VM."
+  },
+  {
+   "q": "A test case was wrong for the first hour of a contest. What is the right recovery?",
+   "options": [
+    "Delete all submissions to that problem and ask users to resubmit",
+    "Fix the tests, bump the testset version, rejudge affected submissions, and let the leaderboard recompute from upserted verdicts",
+    "Only judge new submissions with the fixed tests",
+    "Give everyone the problem as solved at minute 0"
+   ],
+   "answer": 1,
+   "why": "Rejudging with a versioned testset corrects every verdict, and a leaderboard that upserts by submission id and recomputes from sorted attempts absorbs the changes. The other options are unfair to someone or lose data."
+  },
+  {
+   "q": "The queue redelivers a judged result after a worker timed out just as it finished. What keeps the leaderboard correct?",
+   "options": [
+    "Upserting results by submission id, so a repeat writes the same value",
+    "TCP retransmission",
+    "Running the leaderboard on a single thread",
+    "Deleting the job from the queue before judging it"
+   ],
+   "answer": 0,
+   "why": "At-least-once delivery requires idempotent consumers; an upsert keyed by submission id makes a duplicate a no-op. Deleting before judging would lose jobs when workers crash, and the other two do not address duplicates."
+  },
+  {
+   "q": "Where should peak memory for the MLE verdict come from?",
+   "options": [
+    "Sampling the process's resident size every 100 ms",
+    "The program printing its own memory use",
+    "The size of the executable",
+    "The cgroup's peak memory counter (memory.peak) with memory.max as the hard limit"
+   ],
+   "answer": 3,
+   "why": "The kernel tracks the high-water mark exactly, and memory.max enforces the limit. Sampling misses short spikes, and the other two are not measurements of runtime memory."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Why must judging be asynchronous?",
+   "a": "<p>It takes seconds of CPU per job; holding HTTP requests open would let contest spikes take down the web tier. Accept with 202, judge on a separate fleet, push the verdict.</p>"
+  },
+  {
+   "q": "What does a lease give a judge queue?",
+   "a": "<p>If a worker dies, the job becomes visible again and is rejudged: at-least-once, so result writes must be idempotent by submission id.</p>"
+  },
+  {
+   "q": "Which kernel features build a judge sandbox?",
+   "a": "<p>Namespaces (pid, net, mount, user), cgroups (memory.max, pids.max, CPU accounting), rlimits, and a seccomp-bpf syscall allow-list.</p>"
+  },
+  {
+   "q": "Why two time limits?",
+   "a": "<p>CPU time for a fair verdict; a looser wall-clock limit to kill programs that sleep or block.</p>"
+  },
+  {
+   "q": "ICPC penalty for a solved problem?",
+   "a": "<p>Minute of the first AC plus 20 per earlier rejected attempt; compile errors free; unsolved problems cost nothing.</p>"
+  },
+  {
+   "q": "Why sort attempts by submit time, not arrival?",
+   "a": "<p>Verdicts finish out of order, get redelivered and get rejudged; only a recompute from attempts sorted by (minute, id) stays correct.</p>"
+  },
+  {
+   "q": "When add gVisor or Firecracker?",
+   "a": "<p>When hostile multi-tenant code could reach valuable data: they add a kernel boundary that shared-kernel containers lack.</p>"
+  },
+  {
+   "q": "What is isolate?",
+   "a": "<p>The IOI's sandbox built on namespaces and cgroups; Judge0 and CMS use it.</p>"
+  }
+ ]
+}

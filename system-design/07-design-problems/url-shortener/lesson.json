@@ -1,0 +1,502 @@
+{
+ "id": "sd-url-shortener-v1",
+ "title": "Design a URL shortener",
+ "kind": "system-design",
+ "level": "basic",
+ "category": "07-design-problems",
+ "minutes": 60,
+ "learner": "cloud engineer strong in distributed storage, codes Java, preparing for L5/SD3 and building internals knowledge; angle: the classic warm-up done properly, with the numbers, the ID-generation trade-off and the conditional-write and caching mechanics real stores use",
+ "why": "<p>A short link must map 7 characters to a long URL, for billions of links, and redirect in a few milliseconds from anywhere. The read rate is about 100× the write rate, so the design lives or dies on the read path. The interesting decision is how to <b>generate the code</b>: unique, short, not guessable, without a single machine every write must wait on.</p><p>Interviewers use it as a warm-up because it touches every basic: estimation, key design, ID generation, caching, HTTP semantics and storage choice.</p>",
+ "analogy": "<p>It is an inode table: a short number (the code) points to the real content (the long URL), and every open is a lookup. Allocating codes is like allocating inode numbers: a central bitmap works on one disk, but across a cluster you hand each server a range to allocate from locally. Where it breaks: inode numbers can be reused after a delete; short codes should not be, because old links still circulate in emails and printed QR codes.</p>",
+ "steps": [
+  {
+   "title": "Requirements and the naive design",
+   "body": "<p><b>Functional</b>: <code>shorten(longUrl)</code> → short code; <code>GET /{code}</code> → redirect; optional custom alias and expiry; click counts.</p><p><b>Non-functional</b>: redirect p99 under ~20 ms; very high availability on reads (a dead link breaks every place it was posted); codes not trivially enumerable; durable forever unless expired.</p><p>Naive design: one SQL table with an auto-increment id, code = base62(id), one app server. It is correct and simple. It breaks on: one database taking every write and read, sequential codes anyone can walk (<code>/aaaa1</code>, <code>/aaaa2</code>, ...) to scrape private links, and no caching for a read-heavy load.</p>",
+   "check": {
+    "q": "Which statements about the requirements are true?",
+    "options": [
+     "Reads dominate, so caching and replication matter more than write throughput",
+     "Sequential codes let anyone enumerate every shortened URL",
+     "Losing the ability to create links for 5 minutes is less harmful than losing redirects for 5 minutes",
+     "Strong consistency is needed for redirects: a replica one second stale would break the product",
+     "The long URL itself must be the database primary key"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "At ~100 reads per write the read path sets the architecture. Sequential codes are walkable, which leaks links people assumed were private. Failing creation inconveniences a few users; failing redirects breaks every link ever posted. A mapping never changes once written, so a slightly stale replica only matters in the first second after creation (handled by read-your-writes or a short retry). The key is the code, because that is what every read looks up."
+   }
+  },
+  {
+   "title": "Base62: turning a number into a code",
+   "body": "<p>Alphabet <code>0-9 a-z A-Z</code> = 62 symbols, all URL-safe. Encoding is repeated division by 62; each remainder is one digit, least significant first.</p><p>Capacity: <code>62^6 ≈ 56.8 billion</code>, <code>62^7 ≈ 3.52 trillion</code>. Seven characters is the usual choice.</p><p>Step through encoding the number 11,157 (digit values: 0-9 → '0'-'9', 10-35 → 'a'-'z', 36-61 → 'A'-'Z').</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "?",
+       "?",
+       "?"
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "x = 11157, digits = []",
+      "note": "Repeated division; each remainder is the next digit from the right."
+     },
+     {
+      "cells": [
+       "?",
+       "?",
+       "X"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "x": 2
+      },
+      "state": "11157 = 179 × 62 + 59 -> 'X' (36 + 23)",
+      "note": "Remainder 59 maps into the uppercase range: 59 - 36 = 23 -> 'X'."
+     },
+     {
+      "cells": [
+       "?",
+       "T",
+       "X"
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "x": 1
+      },
+      "state": "179 = 2 × 62 + 55 -> 'T' (36 + 19)",
+      "note": "Remainder 55 -> 'T'."
+     },
+     {
+      "cells": [
+       "2",
+       "T",
+       "X"
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "x": 0
+      },
+      "state": "2 = 0 × 62 + 2 -> '2'",
+      "note": "Quotient is 0: stop. Code = \"2TX\"."
+     },
+     {
+      "cells": [
+       "2",
+       "T",
+       "X"
+      ],
+      "hot": [
+       0,
+       1,
+       2
+      ],
+      "pointers": {},
+      "state": "decode: 2·62² + 55·62 + 59 = 7688 + 3410 + 59 = 11157",
+      "note": "Decoding multiplies back. Pad to 7 chars (\"00002TX\") for a fixed width."
+     }
+    ]
+   },
+   "check": {
+    "q": "You expect 100 million new links a day for 5 years. Which statements are true?",
+    "options": [
+     "That is about 182.5 billion links",
+     "6 base62 characters (≈ 56.8 billion) are not enough",
+     "7 characters (≈ 3.52 trillion) leave the space about 5% used",
+     "Using base64 with '+' and '/' would be just as safe in URLs",
+     "Case-insensitive codes (base36) would need fewer characters for the same space"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "1e8 × 365 × 5 = 1.825e11. That exceeds 62^6 but is about 5.2% of 62^7. Standard base64's '+' and '/' have special meaning in URLs and need escaping (URL-safe base64 swaps them for '-' and '_'). Base36 has fewer symbols per character, so it needs more characters, not fewer (36^7 ≈ 78 billion)."
+   }
+  },
+  {
+   "title": "Generating unique codes: hash, counter or random",
+   "body": "<ul><li><b>Hash and truncate</b>: take 7 base62 characters from a hash of the URL. Same URL → same code (free dedupe). But truncation means collisions: by the birthday bound, the first collision in a 3.52 trillion space is expected after about √(πN/2) ≈ 2.35 million codes, and at 5% full, 1 insert in 20 collides. So every insert needs a <b>conditional write</b> and a retry with a salt.</li><li><b>Counter + base62</b>: unique by construction, no collision checks. But a single counter is a bottleneck and makes codes sequential (enumerable). Fix both: each app server leases a <b>range</b> of 1,000 or 1 million IDs from a strongly consistent store (ZooKeeper, etcd, a DB row) and allocates locally; scramble the number with a bijection (for example multiply by a large odd constant mod 62^7, or a small Feistel network) before encoding so neighbours do not look adjacent.</li><li><b>Random 7 chars</b>: simple and unguessable, same collision math as hashing, and no dedupe.</li></ul><p>A server that crashes loses the rest of its range. That leaves gaps, which are harmless; what must never happen is two servers holding the same range.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n ZK[\"ZooKeeper / etcd counter\"]\n A1[\"app server 1: range 0-999\"]\n A2[\"app server 2: range 1000-1999\"]\n A3[\"app server 3: range 2000-2999\"]\n ZK -->|\"lease block\"| A1\n ZK -->|\"lease block\"| A2\n ZK -->|\"lease block\"| A3\n A1 --> S[\"scramble (bijection mod 62^7)\"]\n A2 --> S\n A3 --> S\n S --> E[\"base62 encode, pad to 7\"]\n E --> DB[\"KV store: code -> URL\"]"
+   },
+   "check": {
+    "q": "You use leased ranges of 1 million IDs per server. Which statement is true?",
+    "options": [
+     "The coordination store is called once per million writes per server, so it is not a bottleneck",
+     "Two servers can receive overlapping ranges if the coordination store is strongly consistent",
+     "A crashed server's unused IDs must be reclaimed, or the code space runs out within a year",
+     "Range allocation removes the need for a uniqueness check, so the scrambling step can produce duplicates safely",
+     "Codes from one range are unguessable without any scrambling"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "One lease per million IDs means ~1,160 writes/s needs a lease call every ~15 minutes across the fleet: trivial. A strongly consistent counter (an atomic increment in ZooKeeper/etcd or a DB transaction) is exactly what prevents overlap. Wasted IDs are negligible against 3.52 trillion. The scramble must be a bijection, precisely so distinct inputs stay distinct; a non-bijective scramble would reintroduce collisions. Raw IDs within a range are sequential and guessable."
+   }
+  },
+  {
+   "title": "The read path: redirects and caching",
+   "body": "<p>The redirect is an HTTP response with a <code>Location</code> header:</p><ul><li><b>301 Moved Permanently</b>: browsers and proxies may cache it, so repeat clicks never reach you. Cheapest, but you lose click counts and cannot change or expire the target for those clients.</li><li><b>302 Found</b> (or <b>307</b>): not cached by default; every click hits your service. Needed for analytics, expiry, and links you may edit.</li></ul><p>Caching: the mapping is immutable once written, which is the easiest data there is to cache. Put an in-process LRU cache in each redirect server, a shared Redis/Memcached tier, and optionally the CDN edge (a 302 can carry <code>Cache-Control: max-age</code> if you accept losing some click counts). Popularity is skewed (a few links get most clicks), so a modest cache absorbs most reads.</p><p>Negative caching matters too: bots probe random codes. Cache \"not found\" briefly, or put a Bloom filter of existing codes in front of the store.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n participant B as Browser\n participant E as CDN edge\n participant R as Redirect service\n participant C as Redis\n participant K as KV store\n B->>E: GET /2TXa9Qz\n E->>R: miss at edge\n R->>R: local LRU lookup (miss)\n R->>C: GET code\n C-->>R: miss\n R->>K: read code -> URL\n K-->>R: https://example.com/long...\n R->>C: SET code (TTL 24h)\n R-->>B: 302 Location: https://example.com/long...\n R--)R: emit click event to Kafka (async)"
+   },
+   "check": {
+    "q": "Marketing wants accurate per-click analytics and the ability to disable abusive links within minutes. Which statements are true?",
+    "options": [
+     "Use 302/307 so clicks keep reaching the service",
+     "A 301 served to millions of browsers can keep redirecting to a disabled target, because browsers cache it",
+     "Click events should be written synchronously to the analytics DB before redirecting",
+     "If the CDN caches redirects, its TTL bounds how long a disabled link keeps working at the edge",
+     "Redis is unnecessary because the KV store is on SSD"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "A temporary redirect is not cached by default, so every click is counted and you can change the answer. A cached 301 lives in the browser beyond your control. Analytics belong on an async path (emit to Kafka, aggregate later), so the redirect is not delayed by it. Any edge caching keeps serving until its TTL expires (or a purge). An SSD read is fast, but at 100k+ reads/s a cache tier cuts load and tail latency a lot; skewed popularity makes it very effective."
+   }
+  },
+  {
+   "title": "Storage and data model",
+   "body": "<p>The access pattern is a pure key lookup: <code>code → (longUrl, createdAt, expiresAt, ownerId)</code>. No joins, no range scans on the hot path. That points to a partitioned key-value store (DynamoDB, Cassandra, Bigtable) partitioned by <code>code</code>, which spreads load evenly because codes are scrambled.</p><p>Uniqueness must be enforced by the store, not by read-then-write in the app (two servers could both read \"free\" and both write). Use a conditional write: DynamoDB <code>attribute_not_exists(code)</code>, Cassandra <code>INSERT ... IF NOT EXISTS</code> (a lightweight transaction, which runs Paxos and costs several round trips), or a SQL unique constraint.</p><p>Dedupe (same long URL → same code) needs a second table <code>urlHash → code</code>. Decide if you need it: many shorteners create a new code per request, because two users shortening the same URL want separate click stats.</p><p>Size: 182.5 billion rows × ~500 bytes ≈ 91 TB before replication; × 3 replicas ≈ 274 TB. Large for one machine, ordinary for a KV cluster.</p>",
+   "check": {
+    "q": "You chose counter-based codes. Which statements are true?",
+    "options": [
+     "Each insert still needs a Paxos-based lightweight transaction in Cassandra",
+     "A plain insert is enough for counter-based codes, because the range lease already guarantees uniqueness",
+     "A custom alias still needs a conditional write, since a user can pick any string",
+     "In a range-partitioned store such as Bigtable, unscrambled sequential codes spread evenly across tablets",
+     "A B-tree index on longUrl is needed to serve redirects"
+    ],
+    "answer": [
+     1,
+     2
+    ],
+    "why": "Uniqueness from the counter means no collision check per insert, saving the costly LWT. Custom aliases bypass the counter, so they need put-if-absent (and must not land in the generated space, or must be checked against it). In a range-partitioned store (Bigtable, HBase) sequential keys all land at the end of the key space, so one tablet takes every new write: a hot spot. (Hash-partitioned stores like DynamoDB and Cassandra hash the key, so there it would not matter.) Redirects look up by code, never by longUrl."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<ul><li><b>Flickr ticket servers</b> (2010 engineering blog): IDs came from MySQL using <code>REPLACE INTO</code> on a one-row table to bump an auto-increment. Two servers, one handing out odd and one even numbers (<code>auto_increment_increment = 2</code>, different offsets), removed the single point of failure.</li><li><b>Twitter Snowflake</b>: 64-bit IDs from timestamp + worker id + per-millisecond sequence, generated with no coordination at all. Too long for a 7-character code (a 64-bit number needs 11 base62 characters), which is why shorteners prefer a compact counter space.</li><li><b>DynamoDB</b>: a conditional <code>PutItem</code> with <code>attribute_not_exists</code> is checked atomically on the partition's leader, so two writers cannot both claim a code. Cost is one normal write.</li><li><b>Cassandra</b>: <code>IF NOT EXISTS</code> runs Paxos among the replicas, roughly four round trips, and contending LWTs on the same partition serialise. Fine for rare custom aliases, expensive for every insert.</li><li><b>ZooKeeper/etcd</b> for range leases: a sequential znode or a compare-and-swap on a key gives a linearizable counter; clients take a block and work locally.</li><li>Public sources do not describe the internal code-generation scheme of commercial shorteners like Bitly or TinyURL, so treat any specific claim about them with caution.</li></ul>",
+   "check": {
+    "q": "Which statements are true?",
+    "options": [
+     "Snowflake IDs need no coordination per ID, but they need about 11 base62 characters",
+     "Flickr's two ticket servers avoid duplicates by giving each server a different offset with a step of 2",
+     "A Cassandra lightweight transaction costs the same as a plain write",
+     "A DynamoDB conditional put makes check-then-write races between app servers impossible",
+     "ZooKeeper should be called on every single shorten request to get the next ID"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "62^10 ≈ 8.4e17 < 2^63 ≈ 9.2e18 < 62^11, so a full 63-bit positive ID needs 11 characters. Step 2 with offsets 1 and 2 gives disjoint odd/even sequences. A conditional put is atomic in the store. LWTs run Paxos, several round trips, far costlier than a plain write. Calling ZooKeeper per request makes it the bottleneck; lease blocks instead."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements",
+   "prompt": "<p>Clarify scope with the interviewer. List functional and non-functional requirements, and two things you will explicitly leave out.</p>",
+   "hints": [
+    "What does the user do, and what do they click?",
+    "Which path must never go down?",
+    "Custom aliases, expiry, analytics: in or out?"
+   ],
+   "reference": "<p><b>Functional</b>: create short link (optional custom alias, optional expiry); redirect; basic click count per link. <b>Non-functional</b>: 100M creates/day; 100:1 read:write; redirect p99 &lt; 20 ms; 99.99% availability for redirects; codes ≤ 7 chars and not enumerable; links live 5+ years. <b>Out of scope</b>: user accounts and dashboards UI, full analytics (geo, device), link-preview safety scanning beyond a hook.</p>",
+   "rubric": [
+    "separates create and redirect paths",
+    "states read:write ratio and latency target",
+    "requires non-enumerable codes",
+    "names explicit out-of-scope items"
+   ]
+  },
+  {
+   "title": "Capacity estimate (show the arithmetic)",
+   "prompt": "<p>Compute write QPS, read QPS (average and peak), storage for 5 years, code length, and cache size.</p>",
+   "hints": [
+    "1 day ≈ 86,400 s ≈ 10^5 s.",
+    "Assume ~500 bytes per row.",
+    "Peak ≈ 2 to 3× average."
+   ],
+   "reference": "<ul><li>Writes: 100M / 86,400 ≈ <b>1,160/s</b>, peak ~3,000/s.</li><li>Reads: 10B / 86,400 ≈ <b>116,000/s</b>, peak ~300,000/s.</li><li>Rows in 5 years: 1e8 × 365 × 5 = <b>182.5B</b>. × 500 B ≈ <b>91 TB</b>; × 3 replicas ≈ 274 TB.</li><li>Code length: 62^6 ≈ 56.8B &lt; 182.5B ≤ 62^7 ≈ 3.52T → <b>7 chars</b>, ~5% used.</li><li>Cache: if the 100M hottest links serve most clicks, 100M × 500 B = <b>50 GB</b>: a small Redis cluster.</li><li>Bandwidth is small: 300k × ~500 B response ≈ 150 MB/s egress at peak.</li></ul>",
+   "rubric": [
+    "computes ~1,160 writes/s and ~116k reads/s",
+    "computes 182.5B rows and ~91 TB",
+    "justifies 7 characters with 62^6 and 62^7",
+    "sizes the cache from a hot set"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the HTTP API and the tables. Include status codes, idempotency for creates, and how expiry is stored.</p>",
+   "hints": [
+    "POST to create, GET to redirect.",
+    "Which status code for redirect, and why?",
+    "Where does a create retry get deduplicated?"
+   ],
+   "reference": "<ul><li><code>POST /api/v1/links {longUrl, alias?, expiresAt?}</code> with an <code>Idempotency-Key</code> header → <code>201 {code, shortUrl}</code>; <code>409</code> if alias taken; <code>400</code> for invalid URL.</li><li><code>GET /{code}</code> → <code>302 Location: longUrl</code> (or 301 if analytics and editing are not needed); <code>404</code> unknown; <code>410 Gone</code> expired.</li><li>Table <code>links</code>: PK <code>code</code>; <code>longUrl, ownerId, createdAt, expiresAt</code>. Optional <code>idempotency</code> table: key → code, TTL 24 h.</li><li>Expiry: store <code>expiresAt</code> and check on read; use the store's TTL feature (DynamoDB TTL, Cassandra TTL) to delete later.</li></ul><p>Rejected: putting the long URL in the path (<code>GET /shorten?url=...</code>). Creates are not safe/idempotent GETs, and crawlers would create links.</p>",
+   "rubric": [
+    "POST create with idempotency key",
+    "302 vs 301 decision justified",
+    "404 vs 410 distinguished",
+    "PK is the code; expiry stored and enforced on read"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Draw the components for both paths. Show where codes are generated, where caches sit and how clicks are counted.</p>",
+   "hints": [
+    "Separate the create service from the redirect service: different scale and SLOs.",
+    "Range leases for IDs.",
+    "Clicks go through a queue."
+   ],
+   "reference": "<p><b>Create</b>: LB → create service (holds a leased ID range from ZooKeeper/etcd, scrambles and base62-encodes) → KV store (DynamoDB/Cassandra, PK code). Custom aliases use a conditional put.</p><p><b>Redirect</b>: DNS/anycast → CDN edge (optional short TTL) → LB → stateless redirect service with in-process LRU → Redis cluster → KV store read replicas. Emits a click event to Kafka; a stream job aggregates counts per link per hour into an analytics store.</p><p>Rejected: one service for both. A burst of creates (or a slow create dependency) should never add latency to redirects.</p>",
+   "rubric": [
+    "separates create and redirect services",
+    "uses leased ranges or conditional writes for uniqueness",
+    "layers caches (local, Redis, optional CDN)",
+    "counts clicks asynchronously via a queue"
+   ]
+  },
+  {
+   "title": "Deep dive: code generation",
+   "prompt": "<p>Compare hash-and-retry with counter-and-ranges in detail: collision rate at your scale, cost per insert in your store, dedupe, guessability, and behaviour when a server crashes. Pick one.</p>",
+   "hints": [
+    "Collision probability per insert ≈ (codes used) / 62^7.",
+    "What does each insert cost in Cassandra if it must be conditional?",
+    "How do you make counter-based codes unguessable?"
+   ],
+   "reference": "<ul><li><b>Hash + retry</b>: at 5% full, ~5% of inserts collide and retry; every insert must be conditional (Cassandra LWT: Paxos, ~4 round trips) and a collision costs another. Free dedupe if wanted. Unguessable.</li><li><b>Counter + ranges</b>: no collisions, plain writes; ZooKeeper touched once per block. Codes must be scrambled with a bijection (e.g. multiply by an odd constant coprime to 62^7, mod 62^7, or a Feistel permutation) to be unguessable. A crash wastes at most one block. No dedupe unless you add a urlHash table.</li></ul><p><b>Pick</b>: counter + ranges with scrambling for generated codes, conditional put only for custom aliases (rare). Note a subtlety: custom aliases share the namespace, so either reserve a prefix or length for them, or have the generator skip codes already taken.</p>",
+   "rubric": [
+    "quantifies collision rate from fill ratio",
+    "names the per-insert cost of conditional writes",
+    "explains scrambling with a bijection",
+    "handles custom aliases sharing the namespace",
+    "makes a clear choice with reasons"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>Walk through: the ID coordinator is down, Redis is down, one KV partition is hot or slow, a region fails, and abuse (spam links, bots probing codes).</p>",
+   "hints": [
+    "How long can a server keep creating links without the coordinator?",
+    "What happens to the KV store when the cache disappears?",
+    "Reads must survive a region loss; can creates be degraded?"
+   ],
+   "reference": "<ul><li><b>Coordinator down</b>: servers continue on their current block; lease the next block early (at 80% used) so a short outage is invisible. Long outage: creates fail, redirects unaffected.</li><li><b>Redis down</b>: local LRU caches absorb the hottest links; protect the KV store with request coalescing (one fetch per code at a time) and load shedding, so the cold-cache surge does not overload it.</li><li><b>Hot link</b> (viral): local LRU and CDN absorb it; one key cannot overload one partition if it is cached in every redirect server.</li><li><b>Region failure</b>: KV store replicated across regions (DynamoDB global tables, Cassandra multi-DC); redirects served from any region. Give each region its own ID ranges so creates never conflict.</li><li><b>Abuse</b>: rate-limit creates per user/IP; scan long URLs against a malware list asynchronously and disable (needs 302 or short cache TTLs); negative caching or a Bloom filter for probes of random codes.</li></ul>",
+   "rubric": [
+    "leases the next ID block early to ride out coordinator outages",
+    "protects the store from cache loss with coalescing or shedding",
+    "replicates across regions with disjoint ID ranges",
+    "rate-limits creates and handles malicious links",
+    "notes redirects are prioritised over creates"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why is a URL shortener read path so easy to scale compared with most systems?",
+   "rubric": [
+    "mapping is immutable after creation",
+    "no cache invalidation needed (except disable/expiry)",
+    "pure key lookup with skewed popularity, so caches hit well"
+   ],
+   "model": "<p>Once written, code → URL never changes (except rare disables or expiries). Immutable data can be cached anywhere, for a long time, without invalidation logic. Lookups are by one key with no joins, and popularity is highly skewed, so a modest cache absorbs most traffic. The hard parts are only uniqueness on the write path and the rare change (disable, expiry), which is why TTLs stay short where those matter.</p>"
+  },
+  {
+   "q": "What breaks if you generate codes as hash(longUrl) truncated to 7 characters and do a plain (unconditional) write?",
+   "rubric": [
+    "collisions overwrite an existing mapping",
+    "an old link silently redirects to a different site",
+    "birthday bound makes collisions certain at this scale"
+   ],
+   "model": "<p>By the birthday bound the first collision is expected after ~2.35 million links, and at billions of links collisions happen constantly. With a plain write, a colliding insert overwrites the existing row, so a link someone posted years ago now silently redirects to a different, maybe malicious, URL. Every insert must be a conditional write with retry on conflict, or codes must be unique by construction.</p>"
+  },
+  {
+   "q": "When would you choose 301 over 302?",
+   "rubric": [
+    "when analytics and editing are not needed",
+    "to cut load and latency by letting clients cache",
+    "accepting that disabled links keep working in cached browsers"
+   ],
+   "model": "<p>Choose 301 when the link is truly permanent, you do not need per-click counts, and you never need to change or disable it: clients cache it, so repeat clicks cost nothing and are faster. The price is control: a disabled or edited link keeps redirecting in every browser that cached it. Most products that sell analytics or need abuse takedowns use 302/307, optionally with a short cache max-age.</p>"
+  },
+  {
+   "q": "Your interviewer asks: \"Can you avoid ZooKeeper entirely?\" What are the options and their costs?",
+   "rubric": [
+    "static partitioning of the ID space per server or region",
+    "random codes with conditional writes",
+    "Snowflake-style IDs but longer codes"
+   ],
+   "model": "<p>Yes: (1) split the space statically, e.g. the top bits of the counter = server id, with each server persisting its own counter locally (risk: re-using IDs if a server's state is lost and it restarts from an old value; fix by persisting the high-water mark durably). (2) Random 7-character codes with a conditional write and retry: no coordinator, ~5% retries at 5% fill. (3) Snowflake-style IDs: no coordination, but ~11 characters. Each trades the coordinator for either retry cost, longer codes, or care with local state.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Implement the core of the create path:</p><ul><li><code>Base62.encode</code> / <code>decode</code> with alphabet <code>0-9a-zA-Z</code>, rejecting negatives, empty strings and bad characters.</li><li><code>UrlStore.shorten</code>: hash <code>url + \"#\" + salt</code>, take it mod 62^7, base62 and pad to 7; claim it with <code>putIfAbsent</code>; on collision retry with the next salt, up to 5 attempts. Return the existing code for a URL already shortened.</li><li><code>UrlStore.shortenCustom</code>: validate and claim an alias or throw.</li><li><code>RangeAllocator.next</code>: lease blocks from a shared counter and hand out IDs locally; a restart wastes the rest of the block but never reuses an ID.</li></ul><p>The hash function is injected so tests can force collisions deterministically.</p>",
+  "filename": "Shortener.java",
+  "run": "java Shortener.java",
+  "starter": "import java.util.*;\nimport java.util.function.ToLongFunction;\n\npublic class Shortener {\n\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // ---------- base62 ----------\n        failed += check(\"base62 zero\", () -> Base62.encode(0).equals(\"0\") && Base62.decode(\"0\") == 0);\n        failed += check(\"base62 boundaries\", () ->\n            Base62.encode(9).equals(\"9\") && Base62.encode(10).equals(\"a\") && Base62.encode(61).equals(\"Z\")\n            && Base62.encode(62).equals(\"10\") && Base62.encode(3843).equals(\"ZZ\") && Base62.encode(3844).equals(\"100\"));\n        failed += check(\"base62 round trip incl. Long.MAX_VALUE\", () -> {\n            long[] xs = {1, 125, 1_000_000_007L, 3_521_614_606_207L, Long.MAX_VALUE};\n            for (long x : xs) if (Base62.decode(Base62.encode(x)) != x) return false;\n            return true;\n        });\n        failed += check(\"base62 7 chars hold 62^7 - 1\", () ->\n            Base62.encode(3_521_614_606_207L).equals(\"ZZZZZZZ\") && Base62.encode(3_521_614_606_208L).length() == 8);\n        failed += check(\"base62 pad to fixed width\", () -> Base62.pad(Base62.encode(125), 7).equals(\"0000021\"));\n        failed += check(\"base62 rejects bad input\", () -> {\n            for (String bad : new String[]{\"\", \"ab-c\", \"a b\"}) {\n                try { Base62.decode(bad); return false; } catch (IllegalArgumentException e) { /* ok */ }\n            }\n            try { Base62.encode(-1); return false; } catch (IllegalArgumentException e) { return true; }\n        });\n\n        // ---------- hash + collision retry ----------\n        failed += check(\"shorten is deterministic and resolvable\", () -> {\n            UrlStore s = new UrlStore(Shortener::hash64);\n            String c = s.shorten(\"https://example.com/a\");\n            return c.length() == 7 && \"https://example.com/a\".equals(s.resolve(c));\n        });\n        failed += check(\"same long URL returns the same code (dedupe)\", () -> {\n            UrlStore s = new UrlStore(Shortener::hash64);\n            return s.shorten(\"https://x.io/1\").equals(s.shorten(\"https://x.io/1\")) && s.size() == 1;\n        });\n        failed += check(\"collision on attempt 0 retries with a new salt\", () -> {\n            // every input whose salt is 0 hashes to 42, so the second URL collides and must retry\n            ToLongFunction<String> h = in -> in.endsWith(\"#0\") ? 42 : hash64(in);\n            UrlStore s = new UrlStore(h);\n            String a = s.shorten(\"https://a.com\");\n            String b = s.shorten(\"https://b.com\");\n            return a.equals(Base62.pad(Base62.encode(42), 7)) && !a.equals(b)\n                && s.resolve(a).equals(\"https://a.com\") && s.resolve(b).equals(\"https://b.com\");\n        });\n        failed += check(\"gives up after max attempts\", () -> {\n            UrlStore s = new UrlStore(in -> 7);           // everything collides\n            s.shorten(\"https://first.com\");\n            try { s.shorten(\"https://second.com\"); return false; }\n            catch (IllegalStateException e) { return true; }\n        });\n        failed += check(\"custom alias: accepted once, rejected when taken or invalid\", () -> {\n            UrlStore s = new UrlStore(Shortener::hash64);\n            s.shortenCustom(\"https://promo.com\", \"sale2026\");\n            boolean taken = false, invalid = false;\n            try { s.shortenCustom(\"https://other.com\", \"sale2026\"); } catch (IllegalArgumentException e) { taken = true; }\n            try { s.shortenCustom(\"https://other.com\", \"bad/alias\"); } catch (IllegalArgumentException e) { invalid = true; }\n            return taken && invalid && s.resolve(\"sale2026\").equals(\"https://promo.com\");\n        });\n        failed += check(\"unknown code resolves to null\", () -> new UrlStore(Shortener::hash64).resolve(\"abcdefg\") == null);\n        failed += check(\"100k URLs: all codes unique and resolvable\", () -> {\n            UrlStore s = new UrlStore(Shortener::hash64);\n            Set<String> codes = new HashSet<>();\n            for (int i = 0; i < 100_000; i++) codes.add(s.shorten(\"https://site.com/p/\" + i));\n            if (codes.size() != 100_000) return false;\n            for (int i = 0; i < 100_000; i += 997)\n                if (!s.resolve(s.shorten(\"https://site.com/p/\" + i)).equals(\"https://site.com/p/\" + i)) return false;\n            return true;\n        });\n\n        // ---------- range allocator ----------\n        failed += check(\"range allocator: two servers never overlap\", () -> {\n            Counter zk = new Counter();\n            RangeAllocator s1 = new RangeAllocator(zk, 1000), s2 = new RangeAllocator(zk, 1000);\n            Set<Long> ids = new HashSet<>();\n            for (int i = 0; i < 2500; i++) { if (!ids.add(s1.next())) return false; if (!ids.add(s2.next())) return false; }\n            return ids.size() == 5000 && zk.value() == 6000;   // 3 blocks each\n        });\n        failed += check(\"range allocator: crash wastes the rest of the block, no reuse\", () -> {\n            Counter zk = new Counter();\n            RangeAllocator s1 = new RangeAllocator(zk, 100);\n            long first = s1.next();\n            s1 = new RangeAllocator(zk, 100);              // \"restart\": in-memory block lost\n            long afterRestart = s1.next();\n            return first == 0 && afterRestart == 100;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    interface Case { boolean run(); }\n\n    static int check(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n\n    static long hash64(String s) {\n        long h = 0xcbf29ce484222325L;\n        for (int i = 0; i < s.length(); i++) { h ^= s.charAt(i); h *= 0x100000001b3L; }\n        h ^= h >>> 33; h *= 0xff51afd7ed558ccdL; h ^= h >>> 33; h *= 0xc4ceb9fe1a85ec53L; h ^= h >>> 33;\n        return h;\n    }\n\n    // ---------------------------------------------------------------\n    static class Base62 {\n        static final String ALPHABET = \"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\";\n\n        static String encode(long x) {\n            // TODO: reject negatives; 0 -> \"0\"; repeatedly take x % 62 as the next (least significant) digit\n            return \"\";\n        }\n\n        static long decode(String s) {\n            // TODO: reject null/empty and characters outside ALPHABET; x = x * 62 + digit\n            return -1;\n        }\n\n        static String pad(String s, int width) {\n            return \"0\".repeat(Math.max(0, width - s.length())) + s;\n        }\n    }\n\n    // ---------------------------------------------------------------\n    // Hash-based codes: base62 of (hash(url#salt) mod 62^7), retry with the next salt on collision.\n    static class UrlStore {\n        static final long SPACE = 3_521_614_606_208L;   // 62^7\n        static final int MAX_ATTEMPTS = 5;\n        final ToLongFunction<String> hash;\n        final Map<String, String> codeToUrl = new HashMap<>();\n        final Map<String, String> urlToCode = new HashMap<>();\n\n        UrlStore(ToLongFunction<String> hash) { this.hash = hash; }\n\n        String shorten(String url) {\n            // TODO: return the existing code for a URL already shortened.\n            // For salt 0..MAX_ATTEMPTS-1: h = hash(url + \"#\" + salt); code = pad(encode(floorMod(h, SPACE)), 7);\n            // claim it with putIfAbsent; on success record urlToCode and return. Else throw IllegalStateException.\n            throw new UnsupportedOperationException(\"TODO\");\n        }\n\n        String shortenCustom(String url, String alias) {\n            // TODO: alias must match [0-9a-zA-Z]{4,16}; claim it with putIfAbsent; IllegalArgumentException if taken\n            throw new UnsupportedOperationException(\"TODO\");\n        }\n\n        String resolve(String code) { return codeToUrl.get(code); }\n        int size() { return codeToUrl.size(); }\n    }\n\n    // ---------------------------------------------------------------\n    // Stand-in for a strongly consistent counter (ZooKeeper / etcd / a DB row) that hands out blocks.\n    static class Counter {\n        private long next = 0;\n        synchronized long getAndAdd(long n) { long v = next; next += n; return v; }\n        long value() { return next; }\n    }\n\n    static class RangeAllocator {\n        final Counter counter;\n        final long blockSize;\n        long cur = 0, end = 0;   // empty block: [cur, end)\n\n        RangeAllocator(Counter counter, long blockSize) { this.counter = counter; this.blockSize = blockSize; }\n\n        long next() {\n            // TODO: when the local block [cur, end) is used up, grab a new one with counter.getAndAdd(blockSize)\n            return cur++;\n        }\n    }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.ToLongFunction;\n\npublic class Shortener {\n\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // ---------- base62 ----------\n        failed += check(\"base62 zero\", () -> Base62.encode(0).equals(\"0\") && Base62.decode(\"0\") == 0);\n        failed += check(\"base62 boundaries\", () ->\n            Base62.encode(9).equals(\"9\") && Base62.encode(10).equals(\"a\") && Base62.encode(61).equals(\"Z\")\n            && Base62.encode(62).equals(\"10\") && Base62.encode(3843).equals(\"ZZ\") && Base62.encode(3844).equals(\"100\"));\n        failed += check(\"base62 round trip incl. Long.MAX_VALUE\", () -> {\n            long[] xs = {1, 125, 1_000_000_007L, 3_521_614_606_207L, Long.MAX_VALUE};\n            for (long x : xs) if (Base62.decode(Base62.encode(x)) != x) return false;\n            return true;\n        });\n        failed += check(\"base62 7 chars hold 62^7 - 1\", () ->\n            Base62.encode(3_521_614_606_207L).equals(\"ZZZZZZZ\") && Base62.encode(3_521_614_606_208L).length() == 8);\n        failed += check(\"base62 pad to fixed width\", () -> Base62.pad(Base62.encode(125), 7).equals(\"0000021\"));\n        failed += check(\"base62 rejects bad input\", () -> {\n            for (String bad : new String[]{\"\", \"ab-c\", \"a b\"}) {\n                try { Base62.decode(bad); return false; } catch (IllegalArgumentException e) { /* ok */ }\n            }\n            try { Base62.encode(-1); return false; } catch (IllegalArgumentException e) { return true; }\n        });\n\n        // ---------- hash + collision retry ----------\n        failed += check(\"shorten is deterministic and resolvable\", () -> {\n            UrlStore s = new UrlStore(Shortener::hash64);\n            String c = s.shorten(\"https://example.com/a\");\n            return c.length() == 7 && \"https://example.com/a\".equals(s.resolve(c));\n        });\n        failed += check(\"same long URL returns the same code (dedupe)\", () -> {\n            UrlStore s = new UrlStore(Shortener::hash64);\n            return s.shorten(\"https://x.io/1\").equals(s.shorten(\"https://x.io/1\")) && s.size() == 1;\n        });\n        failed += check(\"collision on attempt 0 retries with a new salt\", () -> {\n            // every input whose salt is 0 hashes to 42, so the second URL collides and must retry\n            ToLongFunction<String> h = in -> in.endsWith(\"#0\") ? 42 : hash64(in);\n            UrlStore s = new UrlStore(h);\n            String a = s.shorten(\"https://a.com\");\n            String b = s.shorten(\"https://b.com\");\n            return a.equals(Base62.pad(Base62.encode(42), 7)) && !a.equals(b)\n                && s.resolve(a).equals(\"https://a.com\") && s.resolve(b).equals(\"https://b.com\");\n        });\n        failed += check(\"gives up after max attempts\", () -> {\n            UrlStore s = new UrlStore(in -> 7);           // everything collides\n            s.shorten(\"https://first.com\");\n            try { s.shorten(\"https://second.com\"); return false; }\n            catch (IllegalStateException e) { return true; }\n        });\n        failed += check(\"custom alias: accepted once, rejected when taken or invalid\", () -> {\n            UrlStore s = new UrlStore(Shortener::hash64);\n            s.shortenCustom(\"https://promo.com\", \"sale2026\");\n            boolean taken = false, invalid = false;\n            try { s.shortenCustom(\"https://other.com\", \"sale2026\"); } catch (IllegalArgumentException e) { taken = true; }\n            try { s.shortenCustom(\"https://other.com\", \"bad/alias\"); } catch (IllegalArgumentException e) { invalid = true; }\n            return taken && invalid && s.resolve(\"sale2026\").equals(\"https://promo.com\");\n        });\n        failed += check(\"unknown code resolves to null\", () -> new UrlStore(Shortener::hash64).resolve(\"abcdefg\") == null);\n        failed += check(\"100k URLs: all codes unique and resolvable\", () -> {\n            UrlStore s = new UrlStore(Shortener::hash64);\n            Set<String> codes = new HashSet<>();\n            for (int i = 0; i < 100_000; i++) codes.add(s.shorten(\"https://site.com/p/\" + i));\n            if (codes.size() != 100_000) return false;\n            for (int i = 0; i < 100_000; i += 997)\n                if (!s.resolve(s.shorten(\"https://site.com/p/\" + i)).equals(\"https://site.com/p/\" + i)) return false;\n            return true;\n        });\n\n        // ---------- range allocator ----------\n        failed += check(\"range allocator: two servers never overlap\", () -> {\n            Counter zk = new Counter();\n            RangeAllocator s1 = new RangeAllocator(zk, 1000), s2 = new RangeAllocator(zk, 1000);\n            Set<Long> ids = new HashSet<>();\n            for (int i = 0; i < 2500; i++) { if (!ids.add(s1.next())) return false; if (!ids.add(s2.next())) return false; }\n            return ids.size() == 5000 && zk.value() == 6000;   // 3 blocks each\n        });\n        failed += check(\"range allocator: crash wastes the rest of the block, no reuse\", () -> {\n            Counter zk = new Counter();\n            RangeAllocator s1 = new RangeAllocator(zk, 100);\n            long first = s1.next();\n            s1 = new RangeAllocator(zk, 100);              // \"restart\": in-memory block lost\n            long afterRestart = s1.next();\n            return first == 0 && afterRestart == 100;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    interface Case { boolean run(); }\n\n    static int check(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n\n    static long hash64(String s) {\n        long h = 0xcbf29ce484222325L;\n        for (int i = 0; i < s.length(); i++) { h ^= s.charAt(i); h *= 0x100000001b3L; }\n        h ^= h >>> 33; h *= 0xff51afd7ed558ccdL; h ^= h >>> 33; h *= 0xc4ceb9fe1a85ec53L; h ^= h >>> 33;\n        return h;\n    }\n\n    // ---------------------------------------------------------------\n    static class Base62 {\n        static final String ALPHABET = \"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\";\n\n        static String encode(long x) {\n            if (x < 0) throw new IllegalArgumentException(\"negative\");\n            if (x == 0) return \"0\";\n            StringBuilder sb = new StringBuilder();\n            while (x > 0) {\n                sb.append(ALPHABET.charAt((int) (x % 62)));\n                x /= 62;\n            }\n            return sb.reverse().toString();\n        }\n\n        static long decode(String s) {\n            if (s == null || s.isEmpty()) throw new IllegalArgumentException(\"empty\");\n            long x = 0;\n            for (int i = 0; i < s.length(); i++) {\n                int d = ALPHABET.indexOf(s.charAt(i));\n                if (d < 0) throw new IllegalArgumentException(\"bad char \" + s.charAt(i));\n                x = x * 62 + d;\n            }\n            return x;\n        }\n\n        static String pad(String s, int width) {\n            return \"0\".repeat(Math.max(0, width - s.length())) + s;\n        }\n    }\n\n    // ---------------------------------------------------------------\n    // Hash-based codes: base62 of (hash(url#salt) mod 62^7), retry with the next salt on collision.\n    static class UrlStore {\n        static final long SPACE = 3_521_614_606_208L;   // 62^7\n        static final int MAX_ATTEMPTS = 5;\n        final ToLongFunction<String> hash;\n        final Map<String, String> codeToUrl = new HashMap<>();\n        final Map<String, String> urlToCode = new HashMap<>();\n\n        UrlStore(ToLongFunction<String> hash) { this.hash = hash; }\n\n        String shorten(String url) {\n            String existing = urlToCode.get(url);\n            if (existing != null) return existing;\n            for (int salt = 0; salt < MAX_ATTEMPTS; salt++) {\n                long h = hash.applyAsLong(url + \"#\" + salt);\n                String code = Base62.pad(Base62.encode(Math.floorMod(h, SPACE)), 7);\n                // In a real store this is a conditional insert (put-if-absent), not check-then-put.\n                if (codeToUrl.putIfAbsent(code, url) == null) {\n                    urlToCode.put(url, code);\n                    return code;\n                }\n            }\n            throw new IllegalStateException(\"too many collisions\");\n        }\n\n        String shortenCustom(String url, String alias) {\n            if (alias == null || !alias.matches(\"[0-9a-zA-Z]{4,16}\")) throw new IllegalArgumentException(\"invalid alias\");\n            if (codeToUrl.putIfAbsent(alias, url) != null) throw new IllegalArgumentException(\"alias taken\");\n            return alias;\n        }\n\n        String resolve(String code) { return codeToUrl.get(code); }\n        int size() { return codeToUrl.size(); }\n    }\n\n    // ---------------------------------------------------------------\n    // Stand-in for a strongly consistent counter (ZooKeeper / etcd / a DB row) that hands out blocks.\n    static class Counter {\n        private long next = 0;\n        synchronized long getAndAdd(long n) { long v = next; next += n; return v; }\n        long value() { return next; }\n    }\n\n    static class RangeAllocator {\n        final Counter counter;\n        final long blockSize;\n        long cur = 0, end = 0;   // empty block: [cur, end)\n\n        RangeAllocator(Counter counter, long blockSize) { this.counter = counter; this.blockSize = blockSize; }\n\n        long next() {\n            if (cur >= end) {\n                cur = counter.getAndAdd(blockSize);\n                end = cur + blockSize;\n            }\n            return cur++;\n        }\n    }\n}\n",
+  "rubric": [
+   "base62 handles 0, boundaries and Long.MAX_VALUE",
+   "decode rejects empty input and invalid characters",
+   "uses an atomic put-if-absent, not check-then-put",
+   "retries with a new salt and gives up after a bound",
+   "custom alias validated and rejected when taken",
+   "range allocator never hands out an ID twice across servers or restarts"
+  ]
+ },
+ "test": [
+  {
+   "q": "How many base62 characters do you need for 182.5 billion codes?",
+   "options": [
+    "6",
+    "7",
+    "8",
+    "11"
+   ],
+   "answer": 1,
+   "why": "62^6 ≈ 56.8B is too small; 62^7 ≈ 3.52T is enough."
+  },
+  {
+   "q": "What is base62(125) with alphabet 0-9a-zA-Z?",
+   "options": [
+    "\"21\"",
+    "\"1z\"",
+    "\"2a\"",
+    "\"12\""
+   ],
+   "answer": 0,
+   "why": "125 = 2 × 62 + 1, so digits are 2 and 1: \"21\"."
+  },
+  {
+   "q": "Hash-and-truncate codes, 3.52 trillion space, 176 billion codes already used. Roughly what fraction of new inserts collide on the first try?",
+   "options": [
+    "About 0.05%",
+    "About 5%",
+    "About 50%",
+    "Never, hashes are unique"
+   ],
+   "answer": 1,
+   "why": "Collision probability ≈ used / space = 1.76e11 / 3.52e12 = 5%."
+  },
+  {
+   "q": "Which redirect status lets you count every click and disable links later?",
+   "options": [
+    "301",
+    "302",
+    "200 with a meta refresh",
+    "404"
+   ],
+   "answer": 1,
+   "why": "302 is not cached by default, so clicks reach the service and its answer can change."
+  },
+  {
+   "q": "Why do app servers lease ID ranges instead of asking the coordinator for each ID?",
+   "options": [
+    "Coordinators cannot count",
+    "To remove the coordinator from the hot path: one call per block",
+    "To make codes random",
+    "To avoid base62"
+   ],
+   "answer": 1,
+   "why": "Leasing amortises the coordination call over many IDs, so the coordinator is not a bottleneck or a per-request dependency."
+  },
+  {
+   "q": "Which ways of guaranteeing a code is not taken are safe under concurrent writers? Select all that apply.",
+   "options": [
+    "DynamoDB PutItem with attribute_not_exists(code)",
+    "Cassandra INSERT ... IF NOT EXISTS",
+    "Read the key; if absent, write it",
+    "Codes from disjoint leased counter ranges"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Conditional writes are atomic in the store, and disjoint ranges are unique by construction. Read-then-write has a race between the read and the write."
+  },
+  {
+   "q": "Redis is lost and all redirect traffic falls on the KV store at once. What helps most immediately?",
+   "options": [
+    "Switching to 301",
+    "Request coalescing and local in-process LRU caches in redirect servers",
+    "Raising the code length to 8",
+    "Disabling the CDN"
+   ],
+   "answer": 1,
+   "why": "Local caches absorb the hottest keys, and coalescing collapses concurrent misses for the same code into one store read."
+  },
+  {
+   "q": "Why scramble counter values with a bijection before base62 encoding?",
+   "options": [
+    "To compress the code",
+    "To make codes non-sequential, so they cannot be enumerated, while staying unique",
+    "To avoid collisions between ranges",
+    "To support custom aliases"
+   ],
+   "answer": 1,
+   "why": "A bijection maps distinct inputs to distinct outputs, keeping uniqueness while hiding the order."
+  },
+  {
+   "q": "Storage for 182.5 billion links at 500 bytes, replicated 3 times?",
+   "options": [
+    "About 9 TB",
+    "About 91 TB",
+    "About 274 TB",
+    "About 2.7 PB"
+   ],
+   "answer": 2,
+   "why": "1.825e11 × 500 B = 91 TB raw; × 3 ≈ 274 TB."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Code length rule for base62?",
+   "a": "<p>62^6 ≈ 56.8 billion, 62^7 ≈ 3.52 trillion. 7 characters for hundreds of billions of links.</p>"
+  },
+  {
+   "q": "Three ways to generate codes?",
+   "a": "<p>Hash and truncate (collisions, conditional write + retry), counter + base62 (unique, needs ranges and scrambling), random (collisions, no dedupe).</p>"
+  },
+  {
+   "q": "Birthday bound for 7-char codes?",
+   "a": "<p>First collision expected after ~√(πN/2) ≈ 2.35 million codes, so collisions must be handled.</p>"
+  },
+  {
+   "q": "301 vs 302?",
+   "a": "<p>301 is cached by clients: cheap, but no click counts and no takedowns. 302/307 reaches you every time.</p>"
+  },
+  {
+   "q": "Why is the read path easy to cache?",
+   "a": "<p>The mapping is immutable once written, lookups are by one key, and popularity is skewed.</p>"
+  },
+  {
+   "q": "How do you enforce uniqueness in the store?",
+   "a": "<p>Conditional write: DynamoDB attribute_not_exists, Cassandra IF NOT EXISTS (Paxos, costly), SQL unique constraint.</p>"
+  },
+  {
+   "q": "What happens to a leased ID range when a server crashes?",
+   "a": "<p>The unused IDs are wasted (gaps), never reused. Harmless in a 3.52 trillion space.</p>"
+  }
+ ]
+}

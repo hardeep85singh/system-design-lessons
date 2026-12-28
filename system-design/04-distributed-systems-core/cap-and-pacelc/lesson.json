@@ -1,0 +1,510 @@
+{
+ "id": "sd-cap-and-pacelc-v1",
+ "title": "CAP and PACELC: what you really give up, during and between partitions",
+ "kind": "system-design",
+ "level": "medium",
+ "category": "04-distributed-systems-core",
+ "minutes": 55,
+ "learner": "cloud engineer on a MapR team, strong in replication, distributed file systems and failure handling, codes Java; angle: replace the '2 of 3' slogan with precise definitions, then classify Dynamo, Cassandra, Spanner, ZooKeeper, etcd and Kafka by what they actually do under a partition and in normal operation",
+ "why": "<p>Every replicated system eventually has a network partition: a switch fails, a cross-region link drops, a GC pause makes a node look dead. At that moment a replica that cannot reach the others must choose: answer the request with what it has (and maybe return or accept data the other side contradicts), or refuse (and be unavailable). CAP says you cannot have both.</p><p>Most of the time, though, there is no partition, and the real cost is different: every synchronous replica you wait for adds latency. PACELC names that second trade-off. Interviewers use both to test whether you can say exactly what your design does when the network misbehaves, not to hear \"I'll pick AP\".</p>",
+ "analogy": "<p>Two bank branches sharing one account ledger by phone. The line goes dead. Branch A can keep paying out cash (available, but the two ledgers may disagree and the account can be overdrawn twice), or stop all withdrawals until the line returns (consistent, but customers are turned away). Even with the phone working, calling the other branch before every withdrawal makes each one slower: that is the PACELC 'else' case. Where it breaks: real networks cannot tell 'line dead' from 'other branch slow', so a system must decide using timeouts, and it may treat a slow peer as partitioned.</p>",
+ "steps": [
+  {
+   "title": "CAP stated precisely",
+   "body": "<p>Brewer posed it as a conjecture in 2000; Gilbert and Lynch proved it in 2002 with precise definitions:</p><ul><li><b>C, consistency</b> = linearizability: every operation appears to take effect at one instant between its start and end, so any read returns the latest completed write. Not the C in ACID.</li><li><b>A, availability</b>: every request received by a non-failed node gets a (non-error) response. Not \"99.99% uptime\": a node that answers 'try later' is unavailable in the CAP sense.</li><li><b>P, partition tolerance</b>: the system keeps its guarantees even if the network drops arbitrary messages between nodes.</li></ul><p>The proof is short. Split nodes into G1 and G2 with all messages between them lost. A client writes x = 1 to G1. Another client then reads x from G2. To be available G2 must answer, but it never heard of the write, so it returns the old value, violating linearizability. Since partitions happen whether you like it or not, the real choice is: <b>when partitioned, choose C or A</b>. A 'CA' distributed system just means one that has not been tested with a partition yet.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n  participant C1 as Client 1\n  participant G1 as Node in G1\n  participant G2 as Node in G2\n  participant C2 as Client 2\n  Note over G1,G2: partition: all messages G1 <-> G2 lost\n  C1->>G1: write x = 1\n  G1-->>C1: ok\n  G1--xG2: replicate (lost)\n  C2->>G2: read x\n  alt choose A\n    G2-->>C2: x = 0 (stale, not linearizable)\n  else choose C\n    G2-->>C2: error or wait (not available)\n  end"
+   },
+   "check": {
+    "q": "Which statements about CAP are correct?",
+    "options": [
+     "The C in CAP is linearizability, not ACID consistency",
+     "A system that rejects requests on the minority side of a partition violates CAP availability",
+     "CAP says a system must always give up one of the three properties, even when the network is healthy",
+     "Partitions cannot be prevented in practice, so the meaningful choice is C or A during one",
+     "A single-node database is 'CA' in a trivial sense, because there is no network between replicas to partition"
+    ],
+    "answer": [
+     0,
+     1,
+     3,
+     4
+    ],
+    "why": "Options 0, 1, 3 and 4 follow from the definitions: C means linearizable; refusing a request on a live node breaks A; partitions are a fact of networks; and with one node there is no replica-to-replica partition (it simply stops if it fails). Option 2 is the common misreading: CAP only constrains behaviour while a partition exists; with a healthy network you can have both C and A, which is why PACELC is needed to describe the remaining trade-off."
+   }
+  },
+  {
+   "title": "What CP and AP systems actually do",
+   "body": "<p><b>CP behaviour:</b> require a majority (a quorum) for writes and for linearizable reads. Only one side of a partition can have a majority, so only it keeps serving; the minority refuses or blocks. This is Raft and Paxos: etcd, ZooKeeper, Consul, Spanner's Paxos groups, CockroachDB ranges. With 5 nodes split 2/3, the side with 3 serves. With 4 nodes split 2/2, nobody serves, which is one reason clusters use odd sizes.</p><p><b>AP behaviour:</b> any reachable replica accepts reads and writes. The sides diverge, and when the partition heals they must reconcile: last-writer-wins by timestamp (Cassandra; it silently drops the losing write), keeping siblings for the application to merge (Riak, the original Dynamo's shopping cart), or CRDTs that merge without conflicts.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "v1",
+       "v1",
+       "v1",
+       "v1",
+       "v1"
+      ],
+      "hot": [],
+      "pointers": {
+       "n0": 0,
+       "n4": 4
+      },
+      "state": "5 nodes, value v1 (version 1)\nno partition",
+      "note": "All replicas agree."
+     },
+     {
+      "cells": [
+       "v1",
+       "v1",
+       "v1",
+       "v1",
+       "v1"
+      ],
+      "hot": [
+       0,
+       1
+      ],
+      "pointers": {
+       "n0": 0,
+       "n4": 4
+      },
+      "state": "partition {n0, n1} | {n2, n3, n4}",
+      "note": "Left side has 2 of 5 nodes: a minority. Right side has 3: a majority."
+     },
+     {
+      "cells": [
+       "v1",
+       "v1",
+       "v2",
+       "v2",
+       "v2"
+      ],
+      "hot": [
+       2,
+       3,
+       4
+      ],
+      "pointers": {
+       "n0": 0,
+       "n4": 4
+      },
+      "state": "CP: write at n0 -> refused (2 <= 5/2)\nwrite v2 at n4 -> ok, version 2",
+      "note": "CP: only the majority side changes the value. Readers on the left get errors, never v1 as if it were current."
+     },
+     {
+      "cells": [
+       "L",
+       "L",
+       "R2",
+       "R2",
+       "R2"
+      ],
+      "hot": [
+       0,
+       1,
+       2,
+       3,
+       4
+      ],
+      "pointers": {
+       "n0": 0,
+       "n4": 4
+      },
+      "state": "AP instead: n0 writes L (version 2) on the left\nn3 writes R1 (version 2), then n4 writes R2 (version 3) on the right",
+      "note": "AP: both sides accept writes. Readers see different values depending on which side they reach."
+     },
+     {
+      "cells": [
+       "R2",
+       "R2",
+       "R2",
+       "R2",
+       "R2"
+      ],
+      "hot": [
+       0,
+       1,
+       2,
+       3,
+       4
+      ],
+      "pointers": {
+       "n0": 0,
+       "n4": 4
+      },
+      "state": "heal: last-writer-wins on highest version\nL is silently discarded",
+      "note": "Convergence, but a write that clients were told succeeded is gone. That is the price of AP with LWW."
+     }
+    ]
+   },
+   "check": {
+    "q": "A 3-node etcd cluster loses one node to a partition. A client connected to the isolated node asks for a linearizable read. What happens?",
+    "options": [
+     "The isolated node serves the read from its local copy",
+     "The read fails or times out, because the isolated node cannot confirm with a quorum that its data is current",
+     "The two connected nodes keep serving reads and writes",
+     "All three nodes stop serving writes",
+     "A serializable (non-linearizable) read on the isolated node can still return possibly stale local data"
+    ],
+    "answer": [
+     1,
+     2,
+     4
+    ],
+    "why": "etcd's default reads are linearizable and need the leader to confirm leadership with a quorum (ReadIndex), which the isolated node cannot do (option 1, so option 0 is false). The 2-node side is a majority of 3, so it keeps working (option 2; option 3 is false). etcd also offers serializable reads that any member answers locally, trading staleness for availability (option 4)."
+   }
+  },
+  {
+   "title": "PACELC: the trade-off you pay every day",
+   "body": "<p>Daniel Abadi (2010 blog, 2012 IEEE Computer paper) pointed out that CAP is silent about the normal case. PACELC: <b>if Partition, choose Availability or Consistency; Else, choose Latency or Consistency</b>. Synchronous replication to a quorum means each write waits for the k-th fastest replica; asynchronous replication answers immediately and lets replicas lag.</p><p>Arithmetic: replicas in one region answer in 1 to 2 ms, but a cross-region replica is 70 to 150 ms away. A write that must reach a majority of 3 replicas in 3 regions waits for the second-fastest acknowledgement (the leader's own plus one), so at least one cross-region round trip, about 70 ms. Waiting for all 3 makes the slowest region your latency. A single-region asynchronous write takes about 2 ms.</p><p>Abadi's classification: Dynamo, Cassandra and Riak are <b>PA/EL</b> (default settings). BigTable/HBase, VoltDB and Megastore are <b>PC/EC</b>. MongoDB was listed as PA/EC in that paper (its behaviour depends heavily on write and read concern). Yahoo's PNUTS is <b>PC/EL</b>. Spanner is PC/EC: it pays commit wait and Paxos round trips for external consistency.</p>",
+   "check": {
+    "q": "A write waits for acknowledgements from k of 5 replicas with latencies 2, 3, 70, 85 and 140 ms. Which are correct?",
+    "options": [
+     "k = 1 returns after 2 ms",
+     "k = 3 (a majority) returns after 70 ms",
+     "k = 5 returns after 140 ms",
+     "k = 3 returns after the average of the three fastest, 25 ms",
+     "Putting a third replica in the local region would bring the majority write down to a few milliseconds"
+    ],
+    "answer": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "why": "A coordinator waiting for k answers is done when the k-th fastest arrives: 2, 70 and 140 ms for k = 1, 3, 5 (options 0, 1, 2). Latency is the k-th order statistic, not an average (option 3). With three local replicas the majority completes locally (option 4), which is why some systems place a majority in one region, at the cost of losing quorum if that region fails."
+   }
+  },
+  {
+   "title": "Tunable consistency: quorums in Dynamo-style stores",
+   "body": "<p>With N replicas, a write waits for W acknowledgements and a read queries R replicas. If <b>R + W &gt; N</b>, every read set overlaps every write set in at least one replica, so the read sees the latest acknowledged write (with versions to pick the newest). Cassandra exposes this per request: <code>ONE</code>, <code>QUORUM</code>, <code>LOCAL_QUORUM</code>, <code>ALL</code>. N = 3, W = 2, R = 2 overlaps; W = 1, R = 1 does not.</p><p>Caveats that interviewers probe:</p><ul><li>Overlap is not linearizability. Without read repair that writes back before returning, two readers can see a write in different orders while it is in flight; and LWW with skewed clocks can still order writes wrongly.</li><li><b>Sloppy quorums</b> (Dynamo): during failures, writes go to any N healthy nodes, with hinted handoff later. Availability goes up, but R + W &gt; N no longer guarantees overlap because the 'W' nodes may not be the home replicas.</li><li>A failed QUORUM write may still have been applied on some replicas, and can surface later. A timeout is not a rollback.</li></ul><p>DynamoDB offers a simpler knob: eventually consistent reads by default, strongly consistent reads on request (at twice the read capacity cost, and not on global secondary indexes).</p>",
+   "check": {
+    "q": "N = 3 replicas, strict quorums. Which setting gives read-write overlap and still lets both reads and writes succeed with one replica down?",
+    "options": [
+     "W = 2, R = 2",
+     "W = 1, R = 3",
+     "W = 3, R = 1",
+     "W = 1, R = 1",
+     "W = 2, R = 1"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "Overlap needs R + W > 3. W = 2, R = 2 overlaps (4) and each needs only 2 of 3 replicas, so one can be down. W = 1, R = 3 overlaps but reads fail if any replica is down; W = 3, R = 1 overlaps but writes fail if any replica is down. W = 1, R = 1 (2) and W = 2, R = 1 (3) do not exceed 3, so a read can reach only replicas that missed the write."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<ul><li><b>Amazon Dynamo (2007 paper)</b>: AP by design for the shopping cart: 'always writeable'. Sloppy quorums with hinted handoff, vector clocks to detect conflicting versions, and the application merges siblings (a deleted cart item could reappear). Cassandra and Riak inherited the design; Cassandra replaced vector clocks with per-cell timestamps and last-writer-wins.</li><li><b>ZooKeeper</b>: writes go through the leader with the ZAB protocol and commit on a majority; a server that loses contact with the quorum stops serving clients (an optional read-only mode exists). Reads are served locally and can be stale; a client calls <code>sync</code> before a read when it needs the latest value.</li><li><b>etcd</b>: Raft; linearizable reads by default using ReadIndex, serializable local reads on request.</li><li><b>Kafka</b>: per topic you choose. <code>acks=all</code> with <code>min.insync.replicas=2</code> makes producers fail when too few replicas are in sync (C over A). <code>unclean.leader.election.enable=true</code> lets an out-of-sync replica become leader to restore availability, losing committed messages (A over C); it defaults to false.</li><li><b>Google Spanner</b>: Paxos per shard plus TrueTime. Brewer (2017) wrote that Spanner is technically CP, but Google's private network makes partitions rare enough that it is 'effectively CA' in practice (over five nines availability). The lesson: CAP describes behaviour during a partition; engineering can make partitions rare, not impossible.</li><li><b>MongoDB</b>: a primary that loses its majority steps down; writes with <code>w: majority</code> survive failover, writes with <code>w: 1</code> can be rolled back.</li></ul>",
+   "check": {
+    "q": "A Kafka topic has replication factor 3 and min.insync.replicas = 2. Two brokers holding replicas crash. A producer sends with acks=all. What happens?",
+    "options": [
+     "The write succeeds on the one surviving replica",
+     "The producer gets an error (not enough in-sync replicas): Kafka chooses consistency",
+     "The write succeeds and is replicated later",
+     "Consumers can still read messages that were committed before the crash",
+     "Setting unclean.leader.election.enable=true would make this write succeed"
+    ],
+    "answer": [
+     1,
+     3
+    ],
+    "why": "With only 1 in-sync replica and min.insync.replicas = 2, acks=all produce requests are rejected (option 1; options 0 and 2 are false). Already committed messages on the surviving leader remain readable (option 3). Unclean leader election governs which replica may become leader when no in-sync replica is available; it does not lower min.insync.replicas, so option 4 is false."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements: one platform, two kinds of data",
+   "prompt": "<p>A global retailer runs in three regions. It stores shopping carts and inventory reservations at checkout. For each, state what must happen during a cross-region partition and what latency is acceptable normally.</p>",
+   "hints": [
+    "Is a duplicated cart item worse than an error?",
+    "Is selling the last item twice acceptable?"
+   ],
+   "reference": "<p>Carts: must always accept add and remove, even during a partition; a merged cart with a duplicate is acceptable; p99 write under 20 ms. So PA/EL. Inventory reservation for scarce items: must not oversell; an error ('try again') is acceptable during a partition; p99 up to about 200 ms is fine at checkout. So PC/EC for that operation. Also: the user who adds an item must see it on the next page load (read-your-writes) even though carts are eventually consistent globally.</p>",
+   "rubric": [
+    "chooses per data type, not one global choice",
+    "states the partition behaviour for each",
+    "states normal-case latency targets",
+    "names a session guarantee for carts"
+   ]
+  },
+  {
+   "title": "Capacity and latency estimate",
+   "prompt": "<p>Estimate write latency for each design. Regions: us-east, us-west, eu-west. RTTs: us-east to us-west 70 ms, us-east to eu 80 ms, us-west to eu 140 ms, in-region 1 ms. Show the arithmetic.</p>",
+   "hints": [
+    "Majority of 3 = leader plus one.",
+    "Where is the leader?",
+    "Where is the client?"
+   ],
+   "reference": "<p>Cart, local-region write, async cross-region replication: about 1 to 2 ms (a LOCAL_QUORUM of 2 of 3 in-region replicas). Inventory with one Raft group spanning the three regions, leader in us-east: a client in us-east pays 1 ms to the leader plus the second-fastest acknowledgement = 70 ms (us-west), so about 71 ms. A client in eu pays 80 ms to reach the leader plus 70 ms = about 150 ms; a client in us-west 70 + 70 = about 140 ms. Load: 50,000 cart writes/s, 2,000 reservations/s. Raft throughput is bounded by the leader's batching, not RTT, so 2,000/s per shard is feasible; shard inventory by SKU to scale.</p>",
+   "rubric": [
+    "computes majority latency as the k-th fastest acknowledgement",
+    "includes the client-to-leader hop",
+    "compares with the local async path",
+    "notes throughput comes from batching and sharding"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the operations and the consistency each one requests.</p>",
+   "hints": [
+    "Make the consistency level visible in the API.",
+    "How do carts merge?"
+   ],
+   "reference": "<p><code>addToCart(user, sku, qty)</code> at LOCAL_QUORUM; cart stored as an add/remove set per item (an OR-Set CRDT, or per-item rows with timestamps) so concurrent edits merge rather than overwrite. <code>getCart(user)</code> at LOCAL_QUORUM, routed to the user's home region for read-your-writes. <code>reserve(sku, qty, orderId)</code> is a linearizable conditional decrement in the SKU's Raft group, idempotent on orderId; it returns OK, SOLD_OUT, or UNAVAILABLE (retry). Rejected: one whole-cart blob with last-writer-wins, because concurrent edits from two devices would silently drop items.</p>",
+   "rubric": [
+    "consistency level per operation",
+    "cart model merges concurrent edits",
+    "reserve is conditional and idempotent",
+    "UNAVAILABLE is an explicit outcome"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Sketch the components and where each kind of data lives.</p>",
+   "hints": [
+    "Two stores or one with two modes?",
+    "How is read-your-writes for carts ensured?"
+   ],
+   "reference": "<p>Carts: a Cassandra-style store with replication factor 3 in each region, LOCAL_QUORUM reads and writes, asynchronous cross-region replication, and users pinned to a home region by the edge router. Inventory: a Raft- or Paxos-based store (Spanner, CockroachDB or etcd-style), sharded by SKU, five replicas across three regions (2 + 2 + 1) so any one region can fail. Checkout service calls reserve, then payment, with a saga to release reservations on failure. Alternative rejected: running everything PC/EC, which would put 70 to 150 ms on every cart click and make carts unavailable during a partition.</p>",
+   "rubric": [
+    "separate stores or modes per requirement",
+    "replica placement survives a region loss",
+    "pins users to a home region",
+    "explains the rejected single-mode alternative"
+   ]
+  },
+  {
+   "title": "Deep dive: what happens during a us-west partition",
+   "prompt": "<p>us-west is cut off from the other two regions for 10 minutes. Walk through carts, reservations and what users see. Then describe the heal.</p>",
+   "hints": [
+    "Which side has the inventory majority?",
+    "How do carts reconcile?"
+   ],
+   "reference": "<p>Inventory: with replicas 2 (us-east) + 2 (eu) + 1 (us-west), the us-east plus eu side holds 4 of 5, so reservations continue there. us-west checkout calls either fail with UNAVAILABLE or are routed over another path if one exists. Carts: us-west users keep editing at LOCAL_QUORUM; replication to other regions queues. A us-west user who travels to the other side sees an older cart. Heal: hints and anti-entropy (Merkle-tree repair) ship the queued cart updates; the OR-Set merges them, so no edit is lost; a removed item could reappear only if the remove was not tracked, which is why the model records removals. Monitoring: alert on replication lag and on the reservation error rate.</p>",
+   "rubric": [
+    "identifies which side keeps an inventory majority",
+    "carts stay writable in the isolated region",
+    "heal uses anti-entropy and a merge that keeps both sides' edits",
+    "describes the user-visible effects"
+   ]
+  },
+  {
+   "title": "Failure handling and the timeout problem",
+   "prompt": "<p>A node cannot tell a partition from a slow peer. How does each store decide, and what can go wrong?</p>",
+   "hints": [
+    "Election timeouts.",
+    "What happens to an old leader that does not know it was replaced?"
+   ],
+   "reference": "<p>Raft side: followers start an election after an election timeout (hundreds of ms); a deposed leader that is merely slow may still think it leads, so it must not serve reads without confirming a quorum (ReadIndex or leases with bounded clock drift), and storage must reject writes with an old term (fencing). Too short a timeout causes needless elections during GC pauses; too long delays failover. Cassandra side: the coordinator times out after a configured interval and reports failure, but the write may have landed on some replicas; clients retry idempotently. Gossip-based failure detection (phi accrual) adapts to observed latency rather than a fixed timeout. Reservation calls that time out are retried with the same orderId so a duplicate is detected.</p>",
+   "rubric": [
+    "explains partitions are detected by timeouts",
+    "addresses stale leaders with quorum-confirmed reads or fencing",
+    "notes a timed-out write may have been applied",
+    "uses idempotency keys on retry"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why is 'we chose CA' not a valid answer for a multi-node system?",
+   "rubric": [
+    "partitions are not optional in a network",
+    "CA only means behaviour under partition is undefined",
+    "when one happens the system ends up choosing C or A anyway, often badly",
+    "single-node systems are the trivial exception"
+   ],
+   "model": "<p>You do not get to opt out of message loss between machines. Claiming CA just means you have not decided what happens when it occurs, so the system will do something accidental: split-brain (both sides accept writes and lose C) or a hang (lose A). The honest answer names the behaviour: under a partition the minority refuses writes, or both sides accept and reconcile with this rule.</p>"
+  },
+  {
+   "q": "Is a system with R + W > N quorums linearizable? Explain.",
+   "rubric": [
+    "overlap guarantees a read sees the latest acknowledged write's replica",
+    "concurrent reads during an in-flight write can see new then old",
+    "read repair before returning (blocking) is needed",
+    "LWW with clock skew can misorder writes",
+    "sloppy quorums break the overlap"
+   ],
+   "model": "<p>Not by itself. Overlap means a read contacts at least one replica that has the last acknowledged write. But while a write is in progress, reader A may hit the one replica that has it and return the new value, then reader B hits two that do not and returns the old one: new then old is not linearizable. Fixes: the reader writes the newest value back to a quorum before returning (as in the ABD algorithm), and versions must come from a sound source, not skewed wall clocks. Sloppy quorums remove the overlap guarantee entirely.</p>"
+  },
+  {
+   "q": "When would you deliberately choose EL (latency) over EC for data that matters?",
+   "rubric": [
+    "when the data can be merged or compensated",
+    "when user-perceived latency drives the business",
+    "when conflicts are rare and detectable",
+    "with a stronger path for the few operations that need it"
+   ],
+   "model": "<p>When the data tolerates temporary divergence and can be merged or repaired: carts, likes, profile edits, presence. If conflicts are rare and you can detect them (versions, CRDTs), you buy low latency on every request and pay only on the rare conflict. Keep a strongly consistent path for the few operations that cannot be compensated, like taking the last unit of stock or moving money.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Simulate one replicated register on n nodes and watch CAP happen. <code>Cluster</code> runs in CP mode (strict majority for reads and writes) or AP mode (always answer; last-writer-wins by version with node-id tie-break on heal). <code>partition</code> splits the nodes; <code>heal</code> reconciles. <code>Quorum</code> holds the two numbers behind PACELC: whether R + W &gt; N overlaps, and the latency of waiting for k of n replicas (the k-th fastest). Fully deterministic. Needs Java 21.</p>",
+  "filename": "CapLab.java",
+  "run": "java CapLab.java",
+  "starter": "import java.util.*;\n\npublic class CapLab {\n    public static void main(String[] args) {\n        int failed = 0;\n        failed += t(\"no partition: CP write at one node is read at another\", () -> {\n            Cluster c = new Cluster(3, Mode.CP);\n            return c.write(0, \"a\").ok() && c.read(2).equals(new Resp(true, \"a\"));\n        });\n        failed += t(\"read before any write returns ok with null\", () ->\n            new Cluster(3, Mode.CP).read(1).equals(new Resp(true, null))\n            && new Cluster(3, Mode.AP).read(1).equals(new Resp(true, null)));\n        failed += t(\"CP: minority side refuses reads and writes, majority side works\", () -> {\n            Cluster c = new Cluster(5, Mode.CP);\n            c.write(0, \"v1\");\n            c.partition(Set.of(0, 1));\n            Resp w0 = c.write(0, \"minority\"), w3 = c.write(3, \"v2\");\n            Resp r1 = c.read(1), r4 = c.read(4);\n            return !w0.ok() && w3.ok() && !r1.ok() && r4.equals(new Resp(true, \"v2\"));\n        });\n        failed += t(\"CP: after heal every node reads the majority's value\", () -> {\n            Cluster c = new Cluster(5, Mode.CP);\n            c.write(0, \"v1\");\n            c.partition(Set.of(0, 1));\n            c.write(2, \"v2\");\n            c.heal();\n            return c.read(0).equals(new Resp(true, \"v2\")) && c.read(1).equals(new Resp(true, \"v2\"));\n        });\n        failed += t(\"CP: an even split leaves no side with a majority\", () -> {\n            Cluster c = new Cluster(4, Mode.CP);\n            c.partition(Set.of(0, 1));\n            return !c.write(0, \"x\").ok() && !c.write(3, \"y\").ok() && !c.read(2).ok();\n        });\n        failed += t(\"AP: both sides accept writes and reads diverge\", () -> {\n            Cluster c = new Cluster(5, Mode.AP);\n            c.write(0, \"v1\");\n            c.partition(Set.of(0, 1));\n            boolean a = c.write(0, \"left\").ok(), b = c.write(4, \"right\").ok();\n            return a && b && c.read(1).value().equals(\"left\") && c.read(3).value().equals(\"right\");\n        });\n        failed += t(\"AP: heal converges by last-writer-wins and one write is lost\", () -> {\n            Cluster c = new Cluster(5, Mode.AP);\n            c.write(0, \"v1\");                      // version 1\n            c.partition(Set.of(0, 1));\n            c.write(0, \"left\");                    // version 2 on the left\n            c.write(3, \"right-1\");                 // version 2 on the right\n            c.write(4, \"right-2\");                 // version 3 on the right\n            c.heal();\n            for (int i = 0; i < 5; i++) if (!c.read(i).value().equals(\"right-2\")) return false;\n            return true;\n        });\n        failed += t(\"AP: equal versions tie-break on the higher node id\", () -> {\n            Cluster c = new Cluster(4, Mode.AP);\n            c.partition(Set.of(0, 1));\n            c.write(1, \"from-1\");                  // version 1, node 1\n            c.write(2, \"from-2\");                  // version 1, node 2\n            c.heal();\n            return c.read(0).value().equals(\"from-2\") && c.read(3).value().equals(\"from-2\");\n        });\n        failed += t(\"single node: always a majority of one\", () -> {\n            Cluster c = new Cluster(1, Mode.CP);\n            c.partition(Set.of(0));\n            return c.write(0, \"solo\").ok() && c.read(0).equals(new Resp(true, \"solo\"));\n        });\n        failed += t(\"quorum overlap rule R + W > N\", () ->\n            Quorum.overlaps(3, 2, 2) && !Quorum.overlaps(3, 1, 1) && Quorum.overlaps(5, 3, 3)\n            && !Quorum.overlaps(5, 2, 3) && Quorum.overlaps(3, 1, 3) && Quorum.overlaps(1, 1, 1));\n        failed += t(\"latency of waiting for k of n replicas is the k-th fastest\", () -> {\n            int[] lat = {5, 80, 12, 30, 7};\n            return Quorum.latency(lat, 1) == 5 && Quorum.latency(lat, 3) == 12 && Quorum.latency(lat, 5) == 80\n                && Quorum.latency(lat, 6) == -1 && Quorum.latency(new int[]{}, 1) == -1 && Quorum.latency(lat, 0) == -1\n                && lat[0] == 5 && lat[1] == 80; // input not modified\n        });\n        failed += t(\"latency with duplicates and a large replica set\", () -> {\n            if (Quorum.latency(new int[]{9, 9, 9, 1}, 3) != 9) return false;\n            int n = 100_001;\n            int[] lat = new int[n];\n            for (int i = 0; i < n; i++) lat[i] = (int) ((i * 7919L) % n);\n            return Quorum.latency(lat, n / 2 + 1) == n / 2;\n        });\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    interface Case { boolean run(); }\n\n    static int t(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n}\n\nenum Mode { CP, AP }\n\nrecord Resp(boolean ok, String value) {}\n\n// A replicated register on n nodes (ids 0..n-1). A write is applied synchronously to every node\n// the writer can reach (its side of the partition). Each node stores (value, version, writerId).\n//  CP: a read or write succeeds only if the node's side holds a strict majority (> n/2).\n//      A write's version = max version on the side + 1. A read returns the highest-version value on the side.\n//  AP: reads and writes always succeed. A write's version = max version on the side + 1, writerId = node.\n//      A read returns the local node's value.\n//  heal(): the partition ends and every node adopts the winner: highest version, ties to the higher writerId.\nclass Cluster {\n    private final int n;\n    private final Mode mode;\n\n    Cluster(int n, Mode mode) { this.n = n; this.mode = mode; }\n\n    // Nodes in sideA can only reach each other; all other nodes form the second side.\n    void partition(Set<Integer> sideA) { throw new UnsupportedOperationException(\"TODO\"); }\n    void heal() { throw new UnsupportedOperationException(\"TODO\"); }\n    Resp write(int node, String v) { throw new UnsupportedOperationException(\"TODO\"); }\n    Resp read(int node) { throw new UnsupportedOperationException(\"TODO\"); }\n}\n\nclass Quorum {\n    // Do every read quorum of size r and write quorum of size w among n replicas intersect?\n    static boolean overlaps(int n, int r, int w) { throw new UnsupportedOperationException(\"TODO\"); }\n\n    // A coordinator that waits for k of the replicas returns when the k-th fastest answers.\n    // Return -1 if k < 1 or k > number of replicas. Do not modify the input.\n    static int latency(int[] replicaLatencies, int k) { throw new UnsupportedOperationException(\"TODO\"); }\n}\n",
+  "solution": "import java.util.*;\n\npublic class CapLab {\n    public static void main(String[] args) {\n        int failed = 0;\n        failed += t(\"no partition: CP write at one node is read at another\", () -> {\n            Cluster c = new Cluster(3, Mode.CP);\n            return c.write(0, \"a\").ok() && c.read(2).equals(new Resp(true, \"a\"));\n        });\n        failed += t(\"read before any write returns ok with null\", () ->\n            new Cluster(3, Mode.CP).read(1).equals(new Resp(true, null))\n            && new Cluster(3, Mode.AP).read(1).equals(new Resp(true, null)));\n        failed += t(\"CP: minority side refuses reads and writes, majority side works\", () -> {\n            Cluster c = new Cluster(5, Mode.CP);\n            c.write(0, \"v1\");\n            c.partition(Set.of(0, 1));\n            Resp w0 = c.write(0, \"minority\"), w3 = c.write(3, \"v2\");\n            Resp r1 = c.read(1), r4 = c.read(4);\n            return !w0.ok() && w3.ok() && !r1.ok() && r4.equals(new Resp(true, \"v2\"));\n        });\n        failed += t(\"CP: after heal every node reads the majority's value\", () -> {\n            Cluster c = new Cluster(5, Mode.CP);\n            c.write(0, \"v1\");\n            c.partition(Set.of(0, 1));\n            c.write(2, \"v2\");\n            c.heal();\n            return c.read(0).equals(new Resp(true, \"v2\")) && c.read(1).equals(new Resp(true, \"v2\"));\n        });\n        failed += t(\"CP: an even split leaves no side with a majority\", () -> {\n            Cluster c = new Cluster(4, Mode.CP);\n            c.partition(Set.of(0, 1));\n            return !c.write(0, \"x\").ok() && !c.write(3, \"y\").ok() && !c.read(2).ok();\n        });\n        failed += t(\"AP: both sides accept writes and reads diverge\", () -> {\n            Cluster c = new Cluster(5, Mode.AP);\n            c.write(0, \"v1\");\n            c.partition(Set.of(0, 1));\n            boolean a = c.write(0, \"left\").ok(), b = c.write(4, \"right\").ok();\n            return a && b && c.read(1).value().equals(\"left\") && c.read(3).value().equals(\"right\");\n        });\n        failed += t(\"AP: heal converges by last-writer-wins and one write is lost\", () -> {\n            Cluster c = new Cluster(5, Mode.AP);\n            c.write(0, \"v1\");                      // version 1\n            c.partition(Set.of(0, 1));\n            c.write(0, \"left\");                    // version 2 on the left\n            c.write(3, \"right-1\");                 // version 2 on the right\n            c.write(4, \"right-2\");                 // version 3 on the right\n            c.heal();\n            for (int i = 0; i < 5; i++) if (!c.read(i).value().equals(\"right-2\")) return false;\n            return true;\n        });\n        failed += t(\"AP: equal versions tie-break on the higher node id\", () -> {\n            Cluster c = new Cluster(4, Mode.AP);\n            c.partition(Set.of(0, 1));\n            c.write(1, \"from-1\");                  // version 1, node 1\n            c.write(2, \"from-2\");                  // version 1, node 2\n            c.heal();\n            return c.read(0).value().equals(\"from-2\") && c.read(3).value().equals(\"from-2\");\n        });\n        failed += t(\"single node: always a majority of one\", () -> {\n            Cluster c = new Cluster(1, Mode.CP);\n            c.partition(Set.of(0));\n            return c.write(0, \"solo\").ok() && c.read(0).equals(new Resp(true, \"solo\"));\n        });\n        failed += t(\"quorum overlap rule R + W > N\", () ->\n            Quorum.overlaps(3, 2, 2) && !Quorum.overlaps(3, 1, 1) && Quorum.overlaps(5, 3, 3)\n            && !Quorum.overlaps(5, 2, 3) && Quorum.overlaps(3, 1, 3) && Quorum.overlaps(1, 1, 1));\n        failed += t(\"latency of waiting for k of n replicas is the k-th fastest\", () -> {\n            int[] lat = {5, 80, 12, 30, 7};\n            return Quorum.latency(lat, 1) == 5 && Quorum.latency(lat, 3) == 12 && Quorum.latency(lat, 5) == 80\n                && Quorum.latency(lat, 6) == -1 && Quorum.latency(new int[]{}, 1) == -1 && Quorum.latency(lat, 0) == -1\n                && lat[0] == 5 && lat[1] == 80; // input not modified\n        });\n        failed += t(\"latency with duplicates and a large replica set\", () -> {\n            if (Quorum.latency(new int[]{9, 9, 9, 1}, 3) != 9) return false;\n            int n = 100_001;\n            int[] lat = new int[n];\n            for (int i = 0; i < n; i++) lat[i] = (int) ((i * 7919L) % n);\n            return Quorum.latency(lat, n / 2 + 1) == n / 2;\n        });\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    interface Case { boolean run(); }\n\n    static int t(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n}\n\nenum Mode { CP, AP }\n\nrecord Resp(boolean ok, String value) {}\n\n// A replicated register on n nodes (ids 0..n-1). A write is applied synchronously to every node\n// the writer can reach (its side of the partition). Each node stores (value, version, writerId).\n//  CP: a read or write succeeds only if the node's side holds a strict majority (> n/2).\n//      A write's version = max version on the side + 1. A read returns the highest-version value on the side.\n//  AP: reads and writes always succeed. A write's version = max version on the side + 1, writerId = node.\n//      A read returns the local node's value.\n//  heal(): the partition ends and every node adopts the winner: highest version, ties to the higher writerId.\nclass Cluster {\n    private final int n;\n    private final Mode mode;\n    private final String[] value;\n    private final long[] version;\n    private final int[] writer;\n    private Set<Integer> sideA = null; // null = no partition\n\n    Cluster(int n, Mode mode) {\n        this.n = n; this.mode = mode;\n        value = new String[n]; version = new long[n]; writer = new int[n];\n        Arrays.fill(writer, -1);\n    }\n\n    void partition(Set<Integer> sideA) { this.sideA = new HashSet<>(sideA); }\n\n    void heal() {\n        int best = 0;\n        for (int i = 1; i < n; i++) if (wins(i, best)) best = i;\n        for (int i = 0; i < n; i++) { value[i] = value[best]; version[i] = version[best]; writer[i] = writer[best]; }\n        sideA = null;\n    }\n\n    Resp write(int node, String v) {\n        List<Integer> side = side(node);\n        if (mode == Mode.CP && side.size() * 2 <= n) return new Resp(false, null);\n        long max = 0;\n        for (int i : side) max = Math.max(max, version[i]);\n        for (int i : side) { value[i] = v; version[i] = max + 1; writer[i] = node; }\n        return new Resp(true, v);\n    }\n\n    Resp read(int node) {\n        if (mode == Mode.AP) return new Resp(true, value[node]);\n        List<Integer> side = side(node);\n        if (side.size() * 2 <= n) return new Resp(false, null);\n        int best = side.get(0);\n        for (int i : side) if (wins(i, best)) best = i;\n        return new Resp(true, value[best]);\n    }\n\n    private boolean wins(int a, int b) {\n        return version[a] > version[b] || (version[a] == version[b] && writer[a] > writer[b]);\n    }\n\n    private List<Integer> side(int node) {\n        List<Integer> s = new ArrayList<>();\n        for (int i = 0; i < n; i++) {\n            boolean same = sideA == null || sideA.contains(i) == sideA.contains(node);\n            if (same) s.add(i);\n        }\n        return s;\n    }\n}\n\nclass Quorum {\n    // Do every read quorum of size r and write quorum of size w among n replicas intersect?\n    static boolean overlaps(int n, int r, int w) { return r + w > n; }\n\n    // A coordinator that waits for k of the replicas returns when the k-th fastest answers.\n    // Return -1 if k < 1 or k > number of replicas. Do not modify the input.\n    static int latency(int[] replicaLatencies, int k) {\n        if (k < 1 || k > replicaLatencies.length) return -1;\n        int[] copy = replicaLatencies.clone();\n        Arrays.sort(copy);\n        return copy[k - 1];\n    }\n}\n",
+  "rubric": [
+   "majority test uses strict more-than-half",
+   "an even split leaves both sides unavailable in CP",
+   "AP heal picks the highest version with a deterministic tie-break",
+   "quorum latency is the k-th order statistic and does not mutate input",
+   "out-of-range k returns -1"
+  ]
+ },
+ "test": [
+  {
+   "q": "In the Gilbert-Lynch proof, what does C mean?",
+   "options": [
+    "ACID consistency",
+    "Linearizability",
+    "Eventual consistency",
+    "Causal consistency"
+   ],
+   "answer": 1,
+   "why": "CAP's consistency is atomic (linearizable) reads and writes."
+  },
+  {
+   "q": "A 5-node Raft cluster splits 3/2. Which side can commit writes?",
+   "options": [
+    "Both",
+    "The 3-node side",
+    "The 2-node side, if the old leader is there",
+    "Neither"
+   ],
+   "answer": 1,
+   "why": "Commit needs a majority (3 of 5). An old leader on the 2-node side can no longer commit."
+  },
+  {
+   "q": "What does the 'ELC' in PACELC describe?",
+   "options": [
+    "Behaviour during a partition",
+    "The trade-off between latency and consistency when there is no partition",
+    "Election, leader, commit",
+    "Eventual, linearizable, causal"
+   ],
+   "answer": 1,
+   "why": "Else (no partition), choose Latency or Consistency."
+  },
+  {
+   "q": "Waiting for 2 of 3 replicas with latencies 1, 75 and 140 ms. Write latency?",
+   "options": [
+    "1 ms",
+    "72 ms",
+    "75 ms",
+    "140 ms"
+   ],
+   "answer": 2,
+   "why": "The second-fastest acknowledgement arrives at 75 ms."
+  },
+  {
+   "q": "Which are PA/EL in Abadi's classification (default configurations)?",
+   "options": [
+    "Cassandra",
+    "Dynamo",
+    "HBase",
+    "Riak"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Dynamo and its descendants Cassandra and Riak favour availability and latency. HBase (like BigTable) is PC/EC."
+  },
+  {
+   "q": "N = 5. Which pair guarantees read-write quorum overlap?",
+   "options": [
+    "R = 2, W = 3",
+    "R = 1, W = 4",
+    "R = 3, W = 3",
+    "R = 2, W = 2"
+   ],
+   "answer": 2,
+   "why": "Only 3 + 3 = 6 > 5. The others sum to 5 or 4."
+  },
+  {
+   "q": "Why do Dynamo's sloppy quorums weaken the R + W > N guarantee?",
+   "options": [
+    "They lower N",
+    "Writes may land on substitute nodes outside the key's preference list, so reads of the home replicas may miss them",
+    "They disable versioning",
+    "They require clocks"
+   ],
+   "answer": 1,
+   "why": "During failures the W acknowledgements can come from stand-in nodes holding hints, which the R home replicas do not yet include."
+  },
+  {
+   "q": "What does Kafka's unclean.leader.election.enable = true trade?",
+   "options": [
+    "Latency for throughput",
+    "Consistency (committed messages may be lost) for availability",
+    "Availability for consistency",
+    "Nothing; it only affects consumers"
+   ],
+   "answer": 1,
+   "why": "An out-of-sync replica becomes leader, so the partition is writable again but messages it never received are lost."
+  },
+  {
+   "q": "Brewer's 2017 note on Spanner says which of the following?",
+   "options": [
+    "Spanner is AP",
+    "Spanner is technically CP but partitions are rare enough that it is effectively CA in practice",
+    "Spanner disproves CAP",
+    "Spanner uses last-writer-wins"
+   ],
+   "answer": 1,
+   "why": "It chooses C during partitions; Google's network makes them rare, so users experience high availability."
+  },
+  {
+   "q": "A ZooKeeper client must read the value another client just wrote. What should it do?",
+   "options": [
+    "Nothing; ZooKeeper reads are always linearizable",
+    "Call sync() before the read",
+    "Read from the leader by IP",
+    "Use an ephemeral node"
+   ],
+   "answer": 1,
+   "why": "ZooKeeper reads are served by the connected server and may lag; sync makes that server catch up with the leader first."
+  }
+ ],
+ "recall": [
+  {
+   "q": "CAP in one sentence?",
+   "a": "<p>During a network partition, a replicated system must either refuse some requests (keep linearizability) or answer them with possibly inconsistent data (keep availability).</p>"
+  },
+  {
+   "q": "PACELC?",
+   "a": "<p>If Partition: Availability or Consistency. Else: Latency or Consistency.</p>"
+  },
+  {
+   "q": "Why odd cluster sizes?",
+   "a": "<p>A strict majority needs more than half; an even split leaves no side with a majority, and an even size adds a node without raising fault tolerance.</p>"
+  },
+  {
+   "q": "Quorum overlap rule?",
+   "a": "<p>R + W &gt; N, with strict (not sloppy) quorums.</p>"
+  },
+  {
+   "q": "Latency of waiting for k replicas?",
+   "a": "<p>The k-th fastest acknowledgement, not the average.</p>"
+  },
+  {
+   "q": "What does AP with last-writer-wins lose?",
+   "a": "<p>Concurrent writes on the losing side, silently, even though clients were told they succeeded.</p>"
+  },
+  {
+   "q": "How does etcd serve a linearizable read?",
+   "a": "<p>The leader confirms it still has a quorum (ReadIndex) and waits until its state machine has applied up to the commit index before answering.</p>"
+  },
+  {
+   "q": "Abadi's PC/EL example?",
+   "a": "<p>Yahoo PNUTS: consistent per-record master during partitions, but low-latency reads from local, possibly stale replicas normally.</p>"
+  }
+ ]
+}

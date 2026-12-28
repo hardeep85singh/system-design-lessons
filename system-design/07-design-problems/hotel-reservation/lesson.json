@@ -1,0 +1,513 @@
+{
+ "id": "sd-hotel-reservation-v1",
+ "title": "Design a hotel reservation system: inventory counts, overbooking, concurrency control",
+ "kind": "system-design",
+ "level": "medium",
+ "category": "07-design-problems",
+ "minutes": 60,
+ "learner": "cloud engineer strong in distributed storage and OS internals, codes Java, preparing for L5/SD3 and building deep knowledge; angle: fungible inventory counters, multi-row atomic updates and choosing a concurrency-control scheme",
+ "why": "<p>A hotel chain sells rooms through its own site, mobile apps and online travel agencies. Two guests book the last King room for the same night at the same moment; one books a five-night stay where only the third night is full; a guest double-clicks <b>Book</b>. Without care you get an oversold night beyond what the hotel planned, a stay that is half-booked, or two reservations for one click.</p><p>The interesting part is that this is <i>not</i> the ticketing problem: rooms of one type are interchangeable, so you sell <b>counts per night</b>, not specific objects. That changes the data model, the lock granularity and even the business rules (hotels deliberately overbook).</p>",
+ "analogy": "<p>A room-type night is a <b>counting semaphore</b>: initialised to the number of rooms, decremented by each booking, and a booking blocks (fails) when it would go below zero. A multi-night stay must take several semaphores at once, like acquiring several locks: all of them or none.</p><p>Where it breaks: an OS semaphore makes the caller wait; a booking must fail fast and tell the guest. And a semaphore never goes deliberately negative, while a hotel's overbooking lets the count go a few percent past the physical rooms on the bet that some guests will not show up.</p>",
+ "steps": [
+  {
+   "title": "Rooms are fungible: count, do not assign",
+   "body": "<p>A guest books \"a King room for 12 to 15 March\", not room 417. The front desk assigns the actual room at check-in, when it knows which rooms are clean and who checked out late. So the booking path stores one row per <b>(hotel, room type, night)</b>:</p><pre>room_type_inventory(hotel_id, room_type_id, date, total_inventory, total_reserved, version)\n   PK (hotel_id, room_type_id, date)</pre><p>A stay from 12 to 15 March touches the rows for the 12th, 13th and 14th; the checkout day (15th) is not a night and stays free for the next guest. Compare a seat-level model: 500 rooms x 365 days = 182,500 room-night rows per hotel, and the booking must <i>choose</i> a room, which contends on popular rooms for no business reason. The count model has 365 rows per room type per year and nothing to choose.</p>",
+   "check": {
+    "q": "A hotel has 5,000 properties, 20 room types each, and sells 2 years ahead. Which statements about the count model are true?",
+    "options": [
+     "It needs about 73 million inventory rows (5,000 x 20 x 730)",
+     "A 3-night stay updates exactly 4 rows because the checkout day is included",
+     "Two guests booking the same room type and night contend on the same row",
+     "It cannot handle a guest who requests a specific room number"
+    ],
+    "answer": [
+     0,
+     2
+    ],
+    "why": "5,000 x 20 x 730 = 73,000,000 rows, small for a relational database (a few GB). Two guests on the same type and night update the same counter, so that row is the contention point. A 3-night stay updates 3 rows; the checkout day is not a night. A specific-room request is handled as a preference attached to the reservation and resolved at assignment time (or as its own room type), so the model is not incapable of it."
+   }
+  },
+  {
+   "title": "A multi-night booking must be all or nothing",
+   "body": "<p>Booking 12 to 15 March means incrementing three counters, each only if it stays within the limit. Either all three succeed or none change. Put them in one transaction and use a conditional update per row:</p><pre>BEGIN;\nUPDATE room_type_inventory\n   SET total_reserved = total_reserved + 1\n WHERE hotel_id=? AND room_type_id=? AND date BETWEEN '03-12' AND '03-14'\n   AND total_reserved + 1 &lt;= total_inventory * 1.10;\n-- rows affected must equal 3 (nights); otherwise ROLLBACK and return SOLD_OUT\nINSERT INTO reservation(...);\nCOMMIT;</pre><p>Because all nights of one hotel live in one database shard (partition by hotel_id), this is a local transaction. The trace shows a stay that fails on its middle night.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "9/11",
+       "10/11",
+       "11/11",
+       "7/11",
+       "5/11"
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "KING, nights 10..14 March, reserved/capacity (10 rooms + 10%)",
+      "note": "Request: check in 11 March, check out 14 March, so nights 11, 12, 13."
+     },
+     {
+      "cells": [
+       "9/11",
+       "11/11",
+       "11/11",
+       "7/11",
+       "5/11"
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "night": 1
+      },
+      "state": "txn: night 11 updated (1 row)",
+      "note": "10 + 1 <= 11, so the conditional update matches and the counter becomes 11. The row is now locked by this transaction."
+     },
+     {
+      "cells": [
+       "9/11",
+       "11/11",
+       "11/11",
+       "7/11",
+       "5/11"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "night": 2
+      },
+      "state": "txn: night 12 matched 0 rows",
+      "note": "11 + 1 > 11, so the WHERE clause does not match. Rows affected so far: 1 of the 3 needed."
+     },
+     {
+      "cells": [
+       "9/11",
+       "10/11",
+       "11/11",
+       "7/11",
+       "5/11"
+      ],
+      "hot": [
+       1,
+       2,
+       3
+      ],
+      "pointers": {},
+      "state": "ROLLBACK -> SOLD_OUT",
+      "note": "Rows affected (1) is not equal to nights (3), so the transaction rolls back and night 11 returns to 10. Nothing partial remains."
+     },
+     {
+      "cells": [
+       "9/11",
+       "10/11",
+       "11/11",
+       "7/11",
+       "5/11"
+      ],
+      "hot": [
+       3,
+       4
+      ],
+      "pointers": {
+       "night": 3
+      },
+      "state": "alternative: offer 13..15",
+      "note": "The search service can suggest other dates or room types; the reservation service only answers yes or no."
+     }
+    ]
+   },
+   "check": {
+    "q": "The single UPDATE above covers three nights and returns 2 rows affected. Which statements are true?",
+    "options": [
+     "One night was full, so the application must roll back",
+     "Committing would leave a partial booking: two nights counted with no matching reservation for the third",
+     "The database rolls back automatically because the WHERE clause failed",
+     "Rows affected is the right signal because the WHERE clause encodes the capacity check"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "A WHERE clause that matches fewer rows is not an error, so nothing rolls back by itself; the application compares rows affected with the number of nights and issues ROLLBACK. Committing would leave two counters incremented for a stay that cannot exist. The capacity check sits inside the WHERE clause, so the row count is exactly the number of nights that had room."
+   }
+  },
+  {
+   "title": "Choosing a concurrency-control scheme",
+   "body": "<p>Four ways to stop two guests both taking the last room on a night:</p><ul><li><b>Pessimistic</b>: <code>SELECT ... FOR UPDATE</code> the night rows, check in the app, update. Correct and simple; the lock is held for the whole transaction, so keep it short and lock rows in date order to avoid deadlocks between overlapping stays.</li><li><b>Optimistic</b>: read <code>version</code>, then <code>UPDATE ... WHERE version = ?</code>. No locks while thinking; on conflict, re-read and retry. Excellent when conflicts are rare, which is true for most hotels on most nights.</li><li><b>Conditional update or a CHECK constraint</b>: put the invariant in the database, <code>CHECK (total_reserved &lt;= total_inventory * 1.1)</code>, or in the WHERE clause. One round trip, no retry loop.</li><li><b>SERIALIZABLE isolation</b>: write naive read-then-write code and let the database abort one of two conflicting transactions. PostgreSQL implements it with Serializable Snapshot Isolation (since 9.1); you must retry on serialization failures.</li></ul><p>Hotel booking QPS is low and conflicts are rare except on peak nights, so optimistic control or a conditional update is the usual answer. Contrast ticketing, where one flash sale makes conflicts the norm.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n participant A as Guest A\n participant B as Guest B\n participant DB as Inventory row (night 12, v=41, reserved 10/11)\n A->>DB: read reserved=10, version=41\n B->>DB: read reserved=10, version=41\n A->>DB: UPDATE reserved=11, version=42 WHERE version=41\n DB-->>A: 1 row (wins)\n B->>DB: UPDATE reserved=11, version=42 WHERE version=41\n DB-->>B: 0 rows (stale)\n B->>DB: re-read reserved=11, version=42\n B-->>B: 11+1 > 11, SOLD_OUT"
+   },
+   "check": {
+    "q": "On a conference week, 300 people try to book the same 40 remaining rooms within a minute. Which statements are true?",
+    "options": [
+     "Optimistic retries waste more work here than on an ordinary night",
+     "A conditional update that checks capacity in the WHERE clause avoids the retry loop for the losers",
+     "Running at READ COMMITTED with a plain read-then-write in the app is safe because each statement sees committed data",
+     "Under SERIALIZABLE in PostgreSQL, the application must be ready to retry on serialization failure",
+     "Locking night rows in ascending date order prevents deadlocks between overlapping stays"
+    ],
+    "answer": [
+     0,
+     1,
+     3,
+     4
+    ],
+    "why": "Many conflicts mean many failed optimistic attempts. A conditional update makes the database decide in one step; losers get 0 rows and an immediate answer. READ COMMITTED does not prevent two transactions reading 10 and both writing 11 (a lost update), so plain read-then-write is unsafe. SSI aborts one transaction of a dangerous pair, so retries are mandatory. A consistent lock order removes the wait cycle needed for deadlock."
+   }
+  },
+  {
+   "title": "Overbooking is a feature",
+   "body": "<p>Hotels know from history that a few percent of reservations cancel late or do not show up. An empty room is revenue lost forever, so they sell more than they have: capacity per night = <code>total_inventory x (1 + overbook%)</code>. If everyone shows up, the hotel \"walks\" a guest: books them a room elsewhere and pays for it.</p><p>Design consequences:</p><ul><li>The overbook percentage is <b>per hotel, room type and date</b> (more on conference nights with known no-show patterns, zero on nights the hotel wants safe), so store it in the inventory row, not in code.</li><li>The limit is still a hard limit enforced by the database. Overbooking changes the number, not the need for concurrency control.</li><li>Use integer arithmetic. In IEEE doubles <code>200 x 1.15</code> is 229.99999999999997, so <code>floor(total * 1.15)</code> sells 229 rooms, not 230. Store an explicit <code>max_sellable</code> integer instead.</li><li>Room assignment at check-in must handle the case where reservations exceed physical rooms.</li></ul>",
+   "check": {
+    "q": "A hotel has 200 King rooms and overbooks Kings by 5%. Which statements are true?",
+    "options": [
+     "The sellable limit per night is 210",
+     "Once 200 Kings are booked, the conditional update should stop checking capacity",
+     "If all 210 guests arrive, 10 must be walked or upgraded",
+     "Overbooking removes the need to prevent concurrent bookings"
+    ],
+    "answer": [
+     0,
+     2
+    ],
+    "why": "200 x 1.05 = 210. If 210 show up for 200 rooms, 10 need another room (upgrade or walk). The capacity check still applies all the way to 210; the limit moved, it did not disappear, and two concurrent bookings at 209 must still not both succeed."
+   }
+  },
+  {
+   "title": "Idempotency and the reservation lifecycle",
+   "body": "<p>The guest double-clicks, or the mobile app retries after a timeout. Without protection each request creates a reservation and increments the counters.</p><p>Fix: the client generates a <b>reservation id</b> (or the server issues one when the booking form is rendered) and sends it with the request. The reservation table has <code>reservation_id</code> as its primary key, so the second insert fails inside the same transaction as the counter updates, and the server returns the first result. A retry with the same id but different dates is a client bug: reject it rather than guess.</p><p>A reservation moves through states, and cancellation must reverse exactly the counters it took.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "stateDiagram-v2\n [*] --> PENDING: create (id from client)\n PENDING --> CONFIRMED: counters updated + payment ok\n PENDING --> REJECTED: SOLD_OUT or payment declined\n CONFIRMED --> CANCELLED: guest cancels, counters decremented\n CONFIRMED --> CHECKED_IN: room assigned at desk\n CONFIRMED --> NO_SHOW: day after arrival\n CHECKED_IN --> CHECKED_OUT\n CANCELLED --> [*]\n CHECKED_OUT --> [*]"
+   },
+   "check": {
+    "q": "A guest cancels, then the app's earlier timed-out 'create' request with the same reservation id is retried by a proxy. What should happen?",
+    "options": [
+     "The reservation is re-created because it is no longer active",
+     "The request is rejected or returns the cancelled reservation, and the counters do not change",
+     "The counters are incremented, then a background job fixes them",
+     "Delete cancelled reservations so their ids can be reused"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "Only the second is right. The id has been used; a late retry must not resurrect a booking the guest cancelled, so it gets the existing (cancelled) record or an error and touches no counter. Re-creating or incrementing and fixing later both produce bookings the guest did not want, and deleting cancelled rows destroys the very record that makes retries safe."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<p><b>Search vs booking paths</b>. Availability search (\"hotels in Lisbon, 3 nights, 2 guests\") is read-heavy and tolerates staleness: it is served from a cache or a search index fed by inventory change events. Only the booking call touches the authoritative inventory rows. A stale search result costs a \"sorry, just sold out\" at booking time, never an oversell.</p><p><b>Distribution channels</b>. Hotels sell through their own site, online travel agencies and the global distribution systems (Sabre, Amadeus, Travelport) via a <b>channel manager</b> that pushes availability and rates out and pulls reservations in. Those pushes are asynchronous, so two channels can sell the last room within the sync lag. Hotels handle this with allotments (a fixed number of rooms per channel), the overbooking margin, and the hotel's own system as the source of truth that confirms or rejects.</p><p><b>Databases</b>. Large booking companies commonly run sharded relational databases for this (Booking.com is publicly known as a large MySQL user). Defaults matter: MySQL InnoDB defaults to REPEATABLE READ and PostgreSQL to READ COMMITTED, and neither prevents a lost update from app-level read-then-write. InnoDB's <code>SELECT ... FOR UPDATE</code> takes next-key locks on the index range, which can lock more than you expect on range predicates such as a date range. Public engineering material does not describe any specific chain's inventory schema in detail; the counter-per-night model is the standard textbook approach.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n G[\"Guest apps / web\"] --> API[\"API gateway\"]\n OTA[\"OTAs and GDS\"] <--> CM[\"Channel manager\"]\n CM --> API\n API --> S[\"Search service\"]\n S --> IDX[(\"Availability cache / index\")]\n API --> R[\"Reservation service\"]\n R --> DB[(\"Inventory + reservations, sharded by hotel_id\")]\n DB --> CDC[\"Change stream\"]\n CDC --> IDX\n CDC --> CM\n R --> P[\"Payment service\"]"
+   },
+   "check": {
+    "q": "Which statements about the real-world setup are true?",
+    "options": [
+     "A stale availability cache can cause a booking attempt to fail, but not an oversell, if booking checks the authoritative rows",
+     "Channel manager sync lag is one reason hotels keep an overbooking margin or per-channel allotments",
+     "MySQL's default REPEATABLE READ prevents two app-level read-then-write transactions from both incrementing the counter from the same value",
+     "Search traffic should hit the inventory table directly so results are always exact"
+    ],
+    "answer": [
+     0,
+     1
+    ],
+    "why": "The booking path re-checks, so staleness only costs a failed attempt. Async channel sync lets two channels sell the last room, and allotments or margin absorb that. REPEATABLE READ gives each transaction a consistent snapshot, so both read the same old value and both write it plus one: a lost update, unless the write is a locking read or a conditional update. Pointing search at the inventory table would let read traffic, many times the booking traffic, starve the write path."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements",
+   "prompt": "<p>Design the reservation system for a chain of 5,000 hotels. List functional and non-functional requirements and what is out of scope.</p>",
+   "hints": [
+    "What does the guest book: a room or a room type?",
+    "Which reads may be stale and which write must be exact?"
+   ],
+   "reference": "<p><b>Functional</b>: search availability and prices by city and dates; view hotel and room types; reserve a room type for a date range; pay (now or at the hotel); cancel; configurable overbooking; admin updates inventory and rates.</p><p><b>Non-functional</b>: no booking beyond the per-night sellable limit; no partial multi-night bookings; idempotent create; search may be seconds stale; booking latency under a second; high availability for search; strong consistency for the inventory update.</p><p><b>Out of scope</b>: dynamic pricing algorithm, loyalty points, room assignment optimisation. Rejected: modelling individual rooms in the booking path, which adds contention and a choice the guest does not make.</p>",
+   "rubric": [
+    "books room types, not specific rooms",
+    "states the sellable-limit invariant including overbooking",
+    "requires all-or-nothing multi-night bookings",
+    "requires idempotent create",
+    "allows stale search",
+    "states something out of scope"
+   ]
+  },
+  {
+   "title": "Capacity estimate",
+   "prompt": "<p>Estimate bookings per second, search QPS and inventory storage. Show the arithmetic and say what it implies.</p>",
+   "hints": [
+    "Rooms x occupancy / average stay length gives check-ins per day.",
+    "Lookers outnumber bookers."
+   ],
+   "reference": "<p>Assume 5,000 hotels x 200 rooms = 1,000,000 rooms, 70% occupancy, average stay 3 nights.</p><ul><li>Room-nights sold per day = 1,000,000 x 0.7 = 700,000; reservations per day = 700,000 / 3 = about 233,000.</li><li>Bookings per second = 233,000 / 86,400 = about 3 per second average; peak 10x = 30/s.</li><li>Search: assume 100 views per booking at the search and detail level: 3 x 100 = 300 QPS average, about 3,000 at peak.</li><li>Inventory rows: 5,000 hotels x 20 types x 730 days = 73 million rows x about 50 bytes = about 3.7 GB.</li><li>Reservations: 233,000/day x 365 x 500 bytes = about 43 GB/year.</li></ul><p>Implication: writes are tiny and fit one relational cluster; correctness, not scale, is the hard part. Search is 100x the writes, so it gets its own cache. Rejected: a NoSQL store for inventory chosen for scale, which gives up multi-row transactions that the all-or-nothing booking needs, to solve a scale problem that does not exist.</p>",
+   "rubric": [
+    "states rooms, occupancy and stay-length assumptions",
+    "derives bookings per second with arithmetic",
+    "estimates search QPS relative to bookings",
+    "estimates inventory row count and size",
+    "concludes writes are small and correctness is the hard part"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the API and the tables. Where is the idempotency key, and how is overbooking stored?</p>",
+   "hints": [
+    "Inventory per (hotel, type, date).",
+    "Reservation id from the client."
+   ],
+   "reference": "<pre>GET  /hotels/search?city=&amp;in=&amp;out=&amp;guests=      -&gt; hotels + types + price (cached)\nGET  /hotels/{id}/availability?in=&amp;out=\nPOST /reservations {reservationId, hotelId, roomTypeId, checkIn, checkOut, guest, paymentToken}\n     -&gt; {status: CONFIRMED | SOLD_OUT}\nDELETE /reservations/{id}</pre><pre>hotel(hotel_id PK, name, city, ...)\nroom_type(hotel_id, room_type_id, name, ..)  PK (hotel_id, room_type_id)\nroom_type_inventory(hotel_id, room_type_id, date,\n     total_inventory, max_sellable, total_reserved, version)\n     PK (hotel_id, room_type_id, date)\n     CHECK (total_reserved &lt;= max_sellable)\nreservation(reservation_id PK, hotel_id, room_type_id, check_in, check_out,\n     guest_id, status, amount, created_at)\nrate(hotel_id, room_type_id, date, price)</pre><p>Shard by hotel_id so one stay is a local transaction. <code>max_sellable</code> is an integer computed when the hotel sets its overbooking policy, avoiding floating point in the hot path.</p>",
+   "rubric": [
+    "inventory keyed by hotel, room type and date",
+    "reservation id supplied by the client as the primary key",
+    "sellable limit stored per row as an integer or check constraint",
+    "shards by hotel_id",
+    "separates search API from reservation API"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Sketch the services and data flow for search, booking and channel sync.</p>",
+   "hints": [
+    "How does search learn about bookings?",
+    "Where does payment happen relative to the inventory update?"
+   ],
+   "reference": "<p>Clients -&gt; gateway -&gt; <b>search service</b> (reads an availability cache or search index, updated from the inventory change stream) and <b>reservation service</b> (authoritative inventory in a sharded relational DB with synchronous replicas). The reservation service writes inventory and reservation in one transaction plus an outbox row; a CDC pipeline publishes changes to the search index, the channel manager (OTAs, GDS) and notifications. <b>Payment</b>: authorise before committing the reservation or take the card as a guarantee for pay-at-hotel. <b>Hotel admin</b> service updates inventory and overbooking settings.</p><p>Rejected: a cache-first booking (decrement in Redis, write DB later), which risks losing confirmed bookings on cache failure for a write rate of 30/s that the database handles easily.</p>",
+   "rubric": [
+    "separates search and reservation services",
+    "keeps inventory authoritative in a transactional store",
+    "propagates changes by CDC or outbox to search and channels",
+    "places payment relative to the commit",
+    "rejects an alternative with a reason"
+   ]
+  },
+  {
+   "title": "Deep dive: concurrency control for the booking transaction",
+   "prompt": "<p>Write the booking transaction and justify the concurrency-control choice against the alternatives.</p>",
+   "hints": [
+    "Compare pessimistic, optimistic, conditional update and SERIALIZABLE on this workload.",
+    "How do you detect a partial match?"
+   ],
+   "reference": "<pre>BEGIN;\nINSERT INTO reservation(reservation_id, ..., status) VALUES (?, ..., 'PENDING');\n   -- duplicate key -&gt; return the existing reservation (idempotent)\nUPDATE room_type_inventory SET total_reserved = total_reserved + 1, version = version + 1\n WHERE hotel_id=? AND room_type_id=? AND date &gt;= :in AND date &lt; :out\n   AND total_reserved &lt; max_sellable;\n-- if rows != nights: ROLLBACK, return SOLD_OUT\nUPDATE reservation SET status='CONFIRMED' WHERE reservation_id=?;\nCOMMIT;</pre><p>Why the conditional update: one round trip; the row lock is held only for the transaction; losers get an answer, not a retry loop; the invariant also sits in a CHECK constraint as a safety net. Optimistic versioning is fine too at 30 bookings/s but needs retry code; SERIALIZABLE works but every caller must handle serialization failures and the database tracks more read dependencies; app-level read-then-write at READ COMMITTED is a lost-update bug. A range UPDATE on the primary key usually visits rows in index order (date ascending), so overlapping stays lock in the same order; if you need a guarantee, lock first with <code>SELECT ... ORDER BY date FOR UPDATE</code>.</p>",
+   "rubric": [
+    "checks rows affected equals number of nights",
+    "inserts the reservation id in the same transaction for idempotency",
+    "compares at least three concurrency-control options",
+    "identifies read-then-write at READ COMMITTED as a lost update",
+    "addresses deadlock or lock ordering"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>What fails and what happens? Cover payment, retries, database failover, cache staleness and channel conflicts.</p>",
+   "hints": [
+    "What if the response is lost after commit?",
+    "Two channels sell the last room."
+   ],
+   "reference": "<ul><li><b>Lost response after commit</b>: client retries with the same reservation id, gets the existing reservation.</li><li><b>Payment declined after inventory taken</b>: authorise first; if the authorisation fails, never commit. If you commit first, a compensating cancel must decrement.</li><li><b>Primary DB fails</b>: synchronous replica promoted; no confirmed booking lost. With async replication, recent bookings can vanish while the guest holds a confirmation email; accept the latency cost of sync replication for this table.</li><li><b>Stale search cache</b>: booking says SOLD_OUT; search is refreshed from the change stream.</li><li><b>Channel double-sell</b>: the hotel system rejects the second reservation from the channel; overbooking margin and allotments absorb the sync window; walk policy for the rare real excess.</li><li><b>Counter drift</b> (a bug or a manual edit): a nightly job recomputes total_reserved from active reservations and alerts on mismatch.</li></ul>",
+   "rubric": [
+    "idempotent retry after lost response",
+    "orders payment and commit safely",
+    "discusses synchronous vs asynchronous replica loss",
+    "handles stale search",
+    "handles channel double-sell",
+    "reconciles counters against reservations"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why model inventory as counters per room type and night instead of rows per physical room?",
+   "rubric": [
+    "guests book types, not rooms",
+    "far fewer rows",
+    "no artificial contention on choosing a room",
+    "assignment happens at check-in with better information",
+    "trade-off: specific-room requests need extra handling"
+   ],
+   "model": "<p>The product sold is \"a King for these nights\", so the invariant is a count. Per-room rows force the booking path to pick a room, which creates contention on the same popular rooms and fragments availability (a 3-night stay may not fit any single room even though enough rooms are free each night, requiring room changes). Counters keep 365 rows per type per year and let the desk assign rooms at check-in with knowledge of late checkouts. The cost: special requests become preferences, not guarantees, unless modelled as their own room type.</p>"
+  },
+  {
+   "q": "What breaks if the booking code reads total_reserved, checks it in Java, then writes total_reserved + 1, at READ COMMITTED?",
+   "rubric": [
+    "two transactions read the same value",
+    "both write the same incremented value",
+    "lost update: one booking not counted",
+    "nights can exceed the limit",
+    "fix with locking read, conditional update or atomic increment with a check"
+   ],
+   "model": "<p>Both transactions read 10, both pass the check against 11, both write 11. Two reservations exist but the counter says 11 when it should be 12, so a third guest can book too: the limit is silently exceeded and the counter drifts from the reservation table. READ COMMITTED only guarantees you see committed data; it does not stop a lost update. Use <code>SELECT ... FOR UPDATE</code>, a version check, or put the increment and the check in one conditional UPDATE.</p>"
+  },
+  {
+   "q": "When would you choose optimistic concurrency, and when not, for hotel inventory?",
+   "rubric": [
+    "optimistic when conflicts are rare",
+    "most hotel nights have low contention",
+    "not when conflicts are frequent: retries waste work",
+    "requires retry logic and bounded retries",
+    "conditional update is often simpler than either"
+   ],
+   "model": "<p>Optimistic control shines when most transactions do not conflict, which is true for most hotels on most nights at about 3 bookings per second worldwide. It avoids holding locks while the app thinks. It degrades on hot nights (a big conference, New Year's Eve) where many requests target the same rows and most fail and retry. Since the check is simple arithmetic, a conditional UPDATE gives the same no-lock-while-thinking benefit without a retry loop, which is why it is often the best default.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Implement <code>Inventory</code>, the per-night room-type counters behind a hotel's reservation service.</p><ul><li>Capacity per night = <code>total + floor(total x overbookPercent / 100)</code>.</li><li><code>reserve(id, type, checkIn, checkOut)</code>: nights are <code>[checkIn, checkOut)</code>. All nights or none. Returns <code>CONFIRMED</code>, <code>SOLD_OUT</code>, <code>INVALID</code> (unknown type, checkOut &lt;= checkIn) or <code>CONFLICT</code> (id already used for a different request, or cancelled). Same id and same request is an idempotent retry.</li><li><code>cancel(id)</code> frees every night once.</li><li><code>version</code> and <code>tryReserveNight(type, day, expectedVersion)</code>: optimistic concurrency on one night; every change to a night bumps its version.</li></ul><p>Run with JDK 21: <code>java HotelInventory.java</code>.</p>",
+  "filename": "HotelInventory.java",
+  "run": "java HotelInventory.java",
+  "starter": "import java.util.*;\n\npublic class HotelInventory {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // 10 KING rooms, 2 SUITE rooms, 10% overbooking -> KING capacity 11, SUITE capacity 2 (floor(0.2) = 0 extra)\n        Inventory inv = new Inventory(Map.of(\"KING\", 10, \"SUITE\", 2), 10);\n        failed += check(\"capacity with overbooking\", inv.capacity(\"KING\") == 11 && inv.capacity(\"SUITE\") == 2);\n\n        // basic multi-night stay: nights 100, 101, 102 (checkout day 103 not counted)\n        failed += check(\"reserve 3 nights\", inv.reserve(\"r1\", \"KING\", 100, 103).equals(\"CONFIRMED\"));\n        failed += check(\"nights counted\", inv.reserved(\"KING\", 100) == 1 && inv.reserved(\"KING\", 102) == 1);\n        failed += check(\"checkout day not counted\", inv.reserved(\"KING\", 103) == 0);\n\n        // idempotency: same id + same request is a retry; same id + different request is a conflict\n        failed += check(\"retry returns CONFIRMED\", inv.reserve(\"r1\", \"KING\", 100, 103).equals(\"CONFIRMED\"));\n        failed += check(\"retry does not double count\", inv.reserved(\"KING\", 101) == 1);\n        failed += check(\"reused id with other dates\", inv.reserve(\"r1\", \"KING\", 200, 201).equals(\"CONFLICT\"));\n\n        // invalid input\n        failed += check(\"checkout before checkin\", inv.reserve(\"bad1\", \"KING\", 105, 105).equals(\"INVALID\"));\n        failed += check(\"unknown room type\", inv.reserve(\"bad2\", \"PENTHOUSE\", 1, 2).equals(\"INVALID\"));\n        failed += check(\"invalid requests reserve nothing\", inv.reserved(\"KING\", 105) == 0);\n\n        // overbooking limit: SUITE has exactly 2, and a 3rd fails\n        failed += check(\"suite 1\", inv.reserve(\"s1\", \"SUITE\", 50, 52).equals(\"CONFIRMED\"));\n        failed += check(\"suite 2\", inv.reserve(\"s2\", \"SUITE\", 51, 53).equals(\"CONFIRMED\"));\n        failed += check(\"suite full on night 51\", inv.reserve(\"s3\", \"SUITE\", 51, 52).equals(\"SOLD_OUT\"));\n        failed += check(\"back-to-back stay uses the freed night\", inv.reserve(\"s4\", \"SUITE\", 52, 54).equals(\"CONFIRMED\"));\n\n        // all-or-nothing across nights: night 53 is full, so a 50..54 stay changes nothing\n        inv.reserve(\"s5\", \"SUITE\", 53, 54);\n        failed += check(\"one full night blocks the stay\", inv.reserve(\"s6\", \"SUITE\", 49, 54).equals(\"SOLD_OUT\"));\n        failed += check(\"no partial increments\", inv.reserved(\"SUITE\", 49) == 0 && inv.reserved(\"SUITE\", 50) == 1);\n\n        // cancel frees every night; second cancel is a no-op\n        failed += check(\"cancel\", inv.cancel(\"s2\"));\n        failed += check(\"nights freed\", inv.reserved(\"SUITE\", 51) == 1 && inv.reserved(\"SUITE\", 52) == 1);\n        failed += check(\"cancel twice\", !inv.cancel(\"s2\"));\n        failed += check(\"cancel unknown\", !inv.cancel(\"nope\"));\n        failed += check(\"after cancel the id is still taken\", inv.reserve(\"s2\", \"SUITE\", 51, 53).equals(\"CONFLICT\"));\n\n        // KING fills to 11 (10% overbooking), the 12th fails\n        int ok = 0;\n        for (int i = 0; i < 12; i++) if (inv.reserve(\"k\" + i, \"KING\", 300, 301).equals(\"CONFIRMED\")) ok++;\n        failed += check(\"overbook to 11, not 12\", ok == 11 && inv.reserved(\"KING\", 300) == 11);\n\n        // optimistic concurrency on one night: two clients read the same version\n        Inventory o = new Inventory(Map.of(\"TWIN\", 1), 0);\n        long v1 = o.version(\"TWIN\", 7);\n        long v2 = o.version(\"TWIN\", 7);\n        failed += check(\"first CAS wins\", o.tryReserveNight(\"TWIN\", 7, v1));\n        failed += check(\"second CAS with stale version loses\", !o.tryReserveNight(\"TWIN\", 7, v2));\n        failed += check(\"version advanced\", o.version(\"TWIN\", 7) == v1 + 1);\n        long v3 = o.version(\"TWIN\", 7);\n        failed += check(\"fresh version but no room left\", !o.tryReserveNight(\"TWIN\", 7, v3) && o.reserved(\"TWIN\", 7) == 1);\n\n        // large: 100 rooms, 0% overbooking, 2,000 one-week stays over a year\n        Inventory big = new Inventory(Map.of(\"STD\", 100), 0);\n        int confirmed = 0;\n        for (int i = 0; i < 2_000; i++) {\n            int in = (i * 37) % 358;\n            if (big.reserve(\"b\" + i, \"STD\", in, in + 7).equals(\"CONFIRMED\")) confirmed++;\n        }\n        int maxNight = 0;\n        for (int d = 0; d < 366; d++) maxNight = Math.max(maxNight, big.reserved(\"STD\", d));\n        failed += check(\"large: never above capacity\", maxNight <= 100);\n        failed += check(\"large: all fit (about 38 per night on average)\", confirmed == 2_000);\n        for (int i = 0; i < 2_000; i += 2) big.cancel(\"b\" + i);\n        int total = 0;\n        for (int d = 0; d < 366; d++) total += big.reserved(\"STD\", d);\n        failed += check(\"large: half cancelled leaves 7,000 room-nights\", total == 7_000);\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    /**\n     * Room-type inventory per night, like room_type_inventory(hotel, type, date, total, reserved, version).\n     * Rooms of one type are interchangeable, so count them; do not assign room numbers.\n     * Nights are [checkIn, checkOut): the checkout day is free for the next guest.\n     * Capacity per night = total + floor(total * overbookPercent / 100).\n     */\n    static final class Inventory {\n        Inventory(Map<String, Integer> totalRooms, int overbookPercent) {\n            // TODO\n        }\n\n        int capacity(String type) { return 0; /* TODO */ }\n\n        int reserved(String type, int day) { return -1; /* TODO */ }\n\n        /** Starts at 0 for a night never touched; +1 on every change to that night. */\n        long version(String type, int day) { return -1; /* TODO */ }\n\n        /** CONFIRMED, SOLD_OUT, INVALID, or CONFLICT (id reused for a different request or after cancel).\n         *  All nights or none. Same id + same request = idempotent retry. */\n        String reserve(String id, String type, int checkIn, int checkOut) {\n            return \"TODO\";\n        }\n\n        /** Frees every night of the stay. False if unknown or already cancelled. */\n        boolean cancel(String id) {\n            return false; // TODO\n        }\n\n        /** Optimistic concurrency on one night: succeed only if the version still matches and a room is left. */\n        boolean tryReserveNight(String type, int day, long expectedVersion) {\n            return false; // TODO\n        }\n    }\n}\n",
+  "solution": "import java.util.*;\n\npublic class HotelInventory {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // 10 KING rooms, 2 SUITE rooms, 10% overbooking -> KING capacity 11, SUITE capacity 2 (floor(0.2) = 0 extra)\n        Inventory inv = new Inventory(Map.of(\"KING\", 10, \"SUITE\", 2), 10);\n        failed += check(\"capacity with overbooking\", inv.capacity(\"KING\") == 11 && inv.capacity(\"SUITE\") == 2);\n\n        // basic multi-night stay: nights 100, 101, 102 (checkout day 103 not counted)\n        failed += check(\"reserve 3 nights\", inv.reserve(\"r1\", \"KING\", 100, 103).equals(\"CONFIRMED\"));\n        failed += check(\"nights counted\", inv.reserved(\"KING\", 100) == 1 && inv.reserved(\"KING\", 102) == 1);\n        failed += check(\"checkout day not counted\", inv.reserved(\"KING\", 103) == 0);\n\n        // idempotency: same id + same request is a retry; same id + different request is a conflict\n        failed += check(\"retry returns CONFIRMED\", inv.reserve(\"r1\", \"KING\", 100, 103).equals(\"CONFIRMED\"));\n        failed += check(\"retry does not double count\", inv.reserved(\"KING\", 101) == 1);\n        failed += check(\"reused id with other dates\", inv.reserve(\"r1\", \"KING\", 200, 201).equals(\"CONFLICT\"));\n\n        // invalid input\n        failed += check(\"checkout before checkin\", inv.reserve(\"bad1\", \"KING\", 105, 105).equals(\"INVALID\"));\n        failed += check(\"unknown room type\", inv.reserve(\"bad2\", \"PENTHOUSE\", 1, 2).equals(\"INVALID\"));\n        failed += check(\"invalid requests reserve nothing\", inv.reserved(\"KING\", 105) == 0);\n\n        // overbooking limit: SUITE has exactly 2, and a 3rd fails\n        failed += check(\"suite 1\", inv.reserve(\"s1\", \"SUITE\", 50, 52).equals(\"CONFIRMED\"));\n        failed += check(\"suite 2\", inv.reserve(\"s2\", \"SUITE\", 51, 53).equals(\"CONFIRMED\"));\n        failed += check(\"suite full on night 51\", inv.reserve(\"s3\", \"SUITE\", 51, 52).equals(\"SOLD_OUT\"));\n        failed += check(\"back-to-back stay uses the freed night\", inv.reserve(\"s4\", \"SUITE\", 52, 54).equals(\"CONFIRMED\"));\n\n        // all-or-nothing across nights: night 53 is full, so a 50..54 stay changes nothing\n        inv.reserve(\"s5\", \"SUITE\", 53, 54);\n        failed += check(\"one full night blocks the stay\", inv.reserve(\"s6\", \"SUITE\", 49, 54).equals(\"SOLD_OUT\"));\n        failed += check(\"no partial increments\", inv.reserved(\"SUITE\", 49) == 0 && inv.reserved(\"SUITE\", 50) == 1);\n\n        // cancel frees every night; second cancel is a no-op\n        failed += check(\"cancel\", inv.cancel(\"s2\"));\n        failed += check(\"nights freed\", inv.reserved(\"SUITE\", 51) == 1 && inv.reserved(\"SUITE\", 52) == 1);\n        failed += check(\"cancel twice\", !inv.cancel(\"s2\"));\n        failed += check(\"cancel unknown\", !inv.cancel(\"nope\"));\n        failed += check(\"after cancel the id is still taken\", inv.reserve(\"s2\", \"SUITE\", 51, 53).equals(\"CONFLICT\"));\n\n        // KING fills to 11 (10% overbooking), the 12th fails\n        int ok = 0;\n        for (int i = 0; i < 12; i++) if (inv.reserve(\"k\" + i, \"KING\", 300, 301).equals(\"CONFIRMED\")) ok++;\n        failed += check(\"overbook to 11, not 12\", ok == 11 && inv.reserved(\"KING\", 300) == 11);\n\n        // optimistic concurrency on one night: two clients read the same version\n        Inventory o = new Inventory(Map.of(\"TWIN\", 1), 0);\n        long v1 = o.version(\"TWIN\", 7);\n        long v2 = o.version(\"TWIN\", 7);\n        failed += check(\"first CAS wins\", o.tryReserveNight(\"TWIN\", 7, v1));\n        failed += check(\"second CAS with stale version loses\", !o.tryReserveNight(\"TWIN\", 7, v2));\n        failed += check(\"version advanced\", o.version(\"TWIN\", 7) == v1 + 1);\n        long v3 = o.version(\"TWIN\", 7);\n        failed += check(\"fresh version but no room left\", !o.tryReserveNight(\"TWIN\", 7, v3) && o.reserved(\"TWIN\", 7) == 1);\n\n        // large: 100 rooms, 0% overbooking, 2,000 one-week stays over a year\n        Inventory big = new Inventory(Map.of(\"STD\", 100), 0);\n        int confirmed = 0;\n        for (int i = 0; i < 2_000; i++) {\n            int in = (i * 37) % 358;\n            if (big.reserve(\"b\" + i, \"STD\", in, in + 7).equals(\"CONFIRMED\")) confirmed++;\n        }\n        int maxNight = 0;\n        for (int d = 0; d < 366; d++) maxNight = Math.max(maxNight, big.reserved(\"STD\", d));\n        failed += check(\"large: never above capacity\", maxNight <= 100);\n        failed += check(\"large: all fit (about 38 per night on average)\", confirmed == 2_000);\n        for (int i = 0; i < 2_000; i += 2) big.cancel(\"b\" + i);\n        int total = 0;\n        for (int d = 0; d < 366; d++) total += big.reserved(\"STD\", d);\n        failed += check(\"large: half cancelled leaves 7,000 room-nights\", total == 7_000);\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    /**\n     * Room-type inventory per night, like room_type_inventory(hotel, type, date, total, reserved, version).\n     * Rooms of one type are interchangeable, so we count; we do not assign room numbers.\n     * Nights are [checkIn, checkOut): the checkout day is free for the next guest.\n     */\n    static final class Inventory {\n        private record Key(String type, int day) {}\n        private record Res(String type, int in, int out) {}\n\n        private final Map<String, Integer> capacity = new HashMap<>();\n        private final Map<Key, Integer> reserved = new HashMap<>();\n        private final Map<Key, Long> version = new HashMap<>();\n        private final Map<String, Res> reservations = new HashMap<>();\n        private final Set<String> cancelled = new HashSet<>();\n\n        Inventory(Map<String, Integer> totalRooms, int overbookPercent) {\n            for (var e : totalRooms.entrySet())\n                capacity.put(e.getKey(), e.getValue() + e.getValue() * overbookPercent / 100); // floor\n        }\n\n        int capacity(String type) { return capacity.getOrDefault(type, 0); }\n\n        int reserved(String type, int day) { return reserved.getOrDefault(new Key(type, day), 0); }\n\n        long version(String type, int day) { return version.getOrDefault(new Key(type, day), 0L); }\n\n        /** CONFIRMED, SOLD_OUT, INVALID, or CONFLICT (id reused for a different request). */\n        String reserve(String id, String type, int checkIn, int checkOut) {\n            Res want = new Res(type, checkIn, checkOut);\n            Res prev = reservations.get(id);\n            if (prev != null) return prev.equals(want) && !cancelled.contains(id) ? \"CONFIRMED\" : \"CONFLICT\";\n            if (!capacity.containsKey(type) || checkOut <= checkIn) return \"INVALID\";\n            // Check every night first: like one transaction doing a conditional update per row,\n            // rolling back if any row reports 0 rows affected.\n            for (int d = checkIn; d < checkOut; d++)\n                if (reserved(type, d) + 1 > capacity(type)) return \"SOLD_OUT\";\n            for (int d = checkIn; d < checkOut; d++) bump(new Key(type, d), +1);\n            reservations.put(id, want);\n            return \"CONFIRMED\";\n        }\n\n        boolean cancel(String id) {\n            Res r = reservations.get(id);\n            if (r == null || !cancelled.add(id)) return false;\n            for (int d = r.in(); d < r.out(); d++) bump(new Key(r.type(), d), -1);\n            return true; // the id stays recorded, so a late retry cannot resurrect the booking\n        }\n\n        /** Optimistic concurrency: UPDATE ... SET reserved=reserved+1, version=version+1\n         *  WHERE key=? AND version=? AND reserved+1 <= capacity */\n        boolean tryReserveNight(String type, int day, long expectedVersion) {\n            Key k = new Key(type, day);\n            if (version(type, day) != expectedVersion) return false;\n            if (reserved(type, day) + 1 > capacity(type)) return false;\n            bump(k, +1);\n            return true;\n        }\n\n        private void bump(Key k, int delta) {\n            reserved.merge(k, delta, Integer::sum);\n            version.merge(k, 1L, Long::sum);\n        }\n    }\n}\n",
+  "rubric": [
+   "uses integer arithmetic for the overbooking limit",
+   "checks all nights before changing any",
+   "checkout day is not reserved",
+   "idempotent retry and CONFLICT on reuse",
+   "cancel frees all nights exactly once",
+   "stale version loses the CAS",
+   "passes the large case"
+  ]
+ },
+ "test": [
+  {
+   "q": "A stay checks in on the 3rd and out on the 7th. Which nights are reserved?",
+   "options": [
+    "3, 4, 5, 6, 7",
+    "4, 5, 6, 7",
+    "3, 4, 5, 6",
+    "3 and 7"
+   ],
+   "answer": 2,
+   "why": "Nights are [checkIn, checkOut): the 3rd through the 6th. The 7th is the departure day and the room is free that night."
+  },
+  {
+   "q": "Why is the inventory table partitioned by hotel_id?",
+   "options": [
+    "Every night of a stay is in one hotel, so the booking is a single-shard transaction",
+    "Hotel ids are random so load spreads evenly",
+    "Search queries filter by hotel id",
+    "It keeps each shard under 1 GB"
+   ],
+   "answer": 0,
+   "why": "All rows a booking touches share the hotel id, so the atomic multi-night update needs no distributed transaction."
+  },
+  {
+   "q": "A conditional UPDATE over 4 nights returns 3 rows affected. What should the service do?",
+   "options": [
+    "Commit and email the guest",
+    "Retry the same UPDATE until it returns 4",
+    "Commit and book the 4th night at another hotel",
+    "Roll back and return SOLD_OUT"
+   ],
+   "answer": 3,
+   "why": "One night lacked capacity. Committing would leave a partial booking; retrying blindly will not create a room. Roll back and offer alternatives."
+  },
+  {
+   "q": "Which approaches prevent two concurrent bookings from both taking the last room on a night?",
+   "options": [
+    "SELECT ... FOR UPDATE on the row, then check and update",
+    "UPDATE ... WHERE version = ? and retry on 0 rows",
+    "Read the value at READ COMMITTED, check in Java, then UPDATE SET reserved = ?",
+    "UPDATE ... SET reserved = reserved + 1 WHERE reserved < max_sellable"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Locking read, optimistic version check and conditional update all make the check and the write atomic. A plain read then absolute write at READ COMMITTED is a lost update."
+  },
+  {
+   "q": "200 rooms with 8% overbooking. What is the sellable limit, computed with integer floor?",
+   "options": [
+    "208",
+    "216",
+    "200",
+    "217"
+   ],
+   "answer": 1,
+   "why": "200 + floor(200 x 8 / 100) = 200 + 16 = 216."
+  },
+  {
+   "q": "A guest's app times out and retries the booking with the same reservation id. The first request had committed. What makes this safe?",
+   "options": [
+    "A unique index on (hotel_id, check_in)",
+    "A Redis lock on the guest id for 10 seconds",
+    "Running at SERIALIZABLE",
+    "The reservation id as primary key, inserted in the same transaction as the counter updates"
+   ],
+   "answer": 3,
+   "why": "The second insert hits the primary key and the transaction rolls back, so counters are not touched again; the server returns the existing reservation. A lock on the guest blocks legitimate second bookings and expires; SERIALIZABLE only orders concurrent transactions; a retry arriving after the first committed looks like a new, valid booking."
+  },
+  {
+   "q": "Why does availability search read from a cache or index rather than the inventory table?",
+   "options": [
+    "Search QPS is about 100x booking QPS and may be slightly stale, while booking re-checks the authoritative rows",
+    "The inventory table cannot answer date-range queries",
+    "Caches are always consistent with the database",
+    "To enforce the overbooking limit"
+   ],
+   "answer": 0,
+   "why": "Search volume would starve the write path, and staleness costs only an occasional failed booking, because the booking transaction re-checks."
+  },
+  {
+   "q": "In PostgreSQL at SERIALIZABLE, a booking transaction gets a serialization failure. What is the correct response?",
+   "options": [
+    "Report SOLD_OUT to the guest",
+    "Switch to READ UNCOMMITTED",
+    "Retry the whole transaction",
+    "Ignore the error and commit"
+   ],
+   "answer": 2,
+   "why": "SSI aborted one of a conflicting pair; the room may still be available. Retrying the transaction from the start re-reads current state and gets the right answer."
+  },
+  {
+   "q": "Why do hotels overbook at all?",
+   "options": [
+    "To force guests to upgrade",
+    "Because late cancellations and no-shows would otherwise leave paid-for rooms empty",
+    "Because the database cannot enforce an exact limit",
+    "Because OTAs require it"
+   ],
+   "answer": 1,
+   "why": "Expected no-shows make a slightly oversold night more profitable on average than an exactly sold one; the walk cost is the downside."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Primary key of the inventory table?",
+   "a": "<p>(hotel_id, room_type_id, date), one counter row per room type per night.</p>"
+  },
+  {
+   "q": "Which nights does a stay [in, out) reserve?",
+   "a": "<p>in through out - 1; the checkout day is free for the next guest.</p>"
+  },
+  {
+   "q": "How do you detect a partial multi-night match with one UPDATE?",
+   "a": "<p>Compare rows affected with the number of nights; if fewer, roll back.</p>"
+  },
+  {
+   "q": "What is a lost update?",
+   "a": "<p>Two transactions read the same value and both write a value derived from it, so one change disappears. READ COMMITTED and REPEATABLE READ (MySQL) do not stop it for app-level read-then-write.</p>"
+  },
+  {
+   "q": "When is optimistic concurrency a good fit?",
+   "a": "<p>When conflicts are rare, as on most hotel nights; it wastes work when conflicts are frequent.</p>"
+  },
+  {
+   "q": "Where should the overbooking limit live?",
+   "a": "<p>As an integer max_sellable per inventory row (and a CHECK constraint), set by hotel policy, not a float in code.</p>"
+  },
+  {
+   "q": "What makes a booking retry idempotent?",
+   "a": "<p>A client-supplied reservation id as primary key, inserted in the same transaction as the counter updates.</p>"
+  },
+  {
+   "q": "Why can two channels sell the last room?",
+   "a": "<p>Channel managers sync availability asynchronously; the hotel system is the source of truth and overbooking margin or allotments cover the lag.</p>"
+  }
+ ]
+}

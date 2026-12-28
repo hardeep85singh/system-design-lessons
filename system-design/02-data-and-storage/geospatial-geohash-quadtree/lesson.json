@@ -1,0 +1,531 @@
+{
+ "id": "sd-geospatial-geohash-quadtree-v1",
+ "title": "Geospatial indexing: geohash, quadtrees, S2 and H3 for nearby search",
+ "kind": "system-design",
+ "level": "medium",
+ "category": "02-data-and-storage",
+ "minutes": 60,
+ "learner": "cloud engineer on a MapR team, strong in distributed systems, sorted key-value stores and file systems, codes Java; angle: turn 2-D proximity into 1-D sorted-key range scans, see where that breaks, and compare geohash, quadtrees, S2 and H3 as used by Redis, Lucene, MongoDB and Uber",
+ "why": "<p>\"Show restaurants within 2 km\" or \"find the 10 nearest free drivers\" is a 2-D question, but almost every storage engine you know (B-trees, LSM trees, Bigtable/HBase row keys, Redis sorted sets) indexes <b>one sorted dimension</b>. An index on latitude alone returns a band that circles the whole planet.</p><p>Geospatial indexing is the craft of mapping 2-D space onto 1-D keys so that <b>nearby points usually get nearby keys</b>, then repairing the cases where they do not. Geohash, quadtrees, Google's S2 and Uber's H3 are four answers with different trade-offs in uniformity, adaptivity and ease of use.</p>",
+ "analogy": "<p>Postal codes. The country is split into regions, each region into districts, each district into streets, and each level adds digits to the code. Two addresses sharing the first four digits are definitely close, so a sorter can bucket mail by prefix without any map.</p><p>Where it breaks: two houses facing each other across a district border can have completely different codes, so \"same prefix\" means near, but \"different prefix\" does not mean far. Every geospatial index has to handle that border problem explicitly.</p>",
+ "steps": [
+  {
+   "title": "Why an ordinary index fails on two dimensions",
+   "body": "<p>Store places in a table with a B-tree on <code>lat</code> and another on <code>lon</code>. The query \"within 2 km of (12.97, 77.59)\" becomes <code>lat BETWEEN 12.95 AND 12.99 AND lon BETWEEN 77.57 AND 77.61</code>.</p><ul><li>The <code>lat</code> range alone matches a thin band around the entire globe, every place at that latitude in Africa, Asia and the Americas.</li><li>The database scans one band, then filters by the other, or intersects two large id sets. Either way the work is proportional to a band, not to the small box you care about.</li><li>A composite index <code>(lat, lon)</code> does not help much: it is sorted by lat first, so the lon condition is checked row by row inside the lat range.</li></ul><p>What we want is a <b>single sortable key</b> in which a small square on the map corresponds to a few short key ranges. Predict: what property must that key have?</p>",
+   "check": {
+    "q": "There are 200 million places worldwide, and you query a 4 km × 4 km box with a B-tree on latitude only. Which statements are true?",
+    "options": [
+     "The latitude range matches a band that wraps around the whole planet",
+     "Rows read grow with the number of places at that latitude worldwide, not with the number in the box",
+     "Adding a second, separate B-tree on longitude makes the query read only the rows in the box",
+     "A key that keeps nearby points close in sort order would let a small box map to a few short range scans",
+     "A composite (lat, lon) B-tree turns the box into one contiguous key range"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "A latitude range is a global band, so the work tracks the band's population. A locality-preserving single key (a space-filling curve) is exactly what fixes this. Two separate indexes give two large candidate sets to intersect; you still read both bands. A composite (lat, lon) index is sorted by lat first, so one lat range contains interleaved lon values: the box is many separate pieces, not one range."
+   }
+  },
+  {
+   "title": "Geohash: interleave the bits",
+   "body": "<p>Geohash (Gustavo Niemeyer, 2008) is a <b>Z-order curve</b> on latitude and longitude:</p><ol><li>Bisect longitude [-180, 180]: 1 if the point is in the upper half, else 0. Keep that half.</li><li>Bisect latitude [-90, 90] the same way.</li><li>Alternate, longitude first. Every 5 bits become one base32 character (<code>0-9, b-z</code> without a, i, l, o).</li></ol><p>Properties that matter for systems:</p><ul><li><b>Prefix = containment.</b> Cell <code>u4pru</code> contains every cell starting with <code>u4pru</code>, so \"all points in this cell\" is one <b>range scan</b> in any sorted store: Redis sorted sets, HBase/Bigtable row keys, a B-tree.</li><li><b>Each extra character shrinks the cell by 32×.</b> At the equator: 5 chars ≈ 4.9 km × 4.9 km, 6 chars ≈ 1.2 km × 0.61 km, 7 chars ≈ 153 m × 153 m. Cells shrink in width (in km) toward the poles because lines of longitude converge.</li></ul>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       1,
+       "-",
+       "-",
+       "-",
+       "-"
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "lon": 0
+      },
+      "state": "point (57.649, 10.407)\nlon 10.407 in [-180, 180], mid 0 -> upper -> 1\nlon range now [0, 180]",
+      "note": "Bit 1 comes from longitude."
+     },
+     {
+      "cells": [
+       1,
+       1,
+       "-",
+       "-",
+       "-"
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "lat": 1
+      },
+      "state": "lat 57.649 in [-90, 90], mid 0 -> upper -> 1\nlat range now [0, 90]",
+      "note": "Bit 2 from latitude. Alternate from here."
+     },
+     {
+      "cells": [
+       1,
+       1,
+       0,
+       "-",
+       "-"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "lon": 2
+      },
+      "state": "lon 10.407 in [0, 180], mid 90 -> lower -> 0\nlon range now [0, 90]",
+      "note": "Lower half gives 0."
+     },
+     {
+      "cells": [
+       1,
+       1,
+       0,
+       1,
+       "-"
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "lat": 3
+      },
+      "state": "lat 57.649 in [0, 90], mid 45 -> upper -> 1\nlat range now [45, 90]",
+      "note": "Upper half gives 1."
+     },
+     {
+      "cells": [
+       1,
+       1,
+       0,
+       1,
+       0
+      ],
+      "hot": [
+       4
+      ],
+      "pointers": {
+       "lon": 4
+      },
+      "state": "lon 10.407 in [0, 90], mid 45 -> lower -> 0\nbits 11010 = 26 -> base32[26] = 'u'",
+      "note": "First character 'u'. Continuing gives u4pruydqqvj at 11 characters."
+     }
+    ]
+   },
+   "check": {
+    "q": "You store geohash strings as keys in a sorted store. Which statements are true?",
+    "options": [
+     "All points inside cell u4pru can be fetched with one range scan from u4pru to the next prefix",
+     "Two points whose geohashes share 6 characters are in the same cell of about 1.2 km × 0.6 km (at the equator)",
+     "Two points whose geohashes share no characters must be thousands of kilometres apart",
+     "Going from 6 to 7 characters makes each cell 32 times smaller in area",
+     "At 60° latitude a 5-character cell is still about 4.9 km wide"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Prefix means containment, so one cell is one key range, and a shared 6-character prefix puts both points in the same 6-character cell. Each character adds 5 bits, splitting a cell 2^5 = 32 ways. But points a few metres apart on either side of the equator or the prime meridian can differ in the very first character, so a different prefix says nothing about distance. Cell width in km shrinks with cos(latitude): about half as wide at 60°."
+   }
+  },
+  {
+   "title": "The border problem and the 9-cell query",
+   "body": "<p>The Z-order curve jumps. Neighbouring cells can be far apart in key order, and two points 20 m apart across a cell border share no prefix at all. So never search only the query's own cell.</p><p>The standard recipe (it is what Redis GEOSEARCH does):</p><ol><li><b>Pick a precision</b> whose cells are at least as tall and as wide as the search radius at this latitude.</li><li>Take the query's cell and its <b>8 neighbours</b>. Because the circle's radius is no larger than one cell, the circle cannot leave this 3×3 block.</li><li>Range-scan each of the 9 cells (merge adjacent ranges where possible).</li><li><b>Filter</b> candidates by exact great-circle (haversine) distance, sort, and cut to the limit.</li></ol><p>The 9 cells cover an area much larger than the circle (with the radius equal to the cell side, a 3r × 3r block for a circle of area πr², about 3× more), so you read extra candidates and filter them. Finer precision reads fewer extras but needs more cells to cover the circle; that is the knob.</p><p>Special cases: near the <b>antimeridian</b> (±180°) neighbours wrap around; near the <b>poles</b> cells become slivers and a circle can contain the pole, so fall back to a coarser search.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart TB\n subgraph Row1[\" \"]\n direction LR\n NW[\"NW\"] --- N[\"N\"] --- NE[\"NE\"]\n end\n subgraph Row2[\" \"]\n direction LR\n W[\"W\"] --- C[\"query cell + point\"] --- E[\"E\"]\n end\n subgraph Row3[\" \"]\n direction LR\n SW[\"SW\"] --- S[\"S\"] --- SE[\"SE\"]\n end\n Row1 --- Row2 --- Row3\n C -. \"radius no larger than one cell, so the circle stays inside the 3x3 block\" .-> F[\"range-scan 9 cells, then haversine filter\"]"
+   },
+   "check": {
+    "q": "Your nearby query only scans the cell that contains the user. Which bugs will users see?",
+    "options": [
+     "A café 30 m away across a cell border is missing from results",
+     "Missing results happen mainly for users standing near the edge of their cell",
+     "Queries near the equator and prime meridian can miss places only metres away",
+     "Some returned places are farther than the radius, because the cell is larger than the circle, unless you also filter by distance",
+     "The query becomes slower than scanning all 9 cells"
+    ],
+    "answer": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "why": "Points near a border have their close neighbours in other cells, and at the equator/prime meridian those cells differ from the first character, so close places go missing. A user in the middle of a cell has a search circle that may fit entirely inside it, so the missing results cluster near edges. A cell is a square, not a circle, so without a haversine filter its corners return places outside the radius. Scanning one cell reads fewer rows than nine, so it is faster, just wrong."
+   }
+  },
+  {
+   "title": "Quadtrees: let density decide the cell size",
+   "body": "<p>A fixed geohash precision is wrong somewhere: a 1 km cell in Manhattan holds thousands of places, the same cell in the Sahara holds none. A <b>quadtree</b> adapts:</p><ul><li>Start with one node covering the map. When a node holds more than K points (say 100), split it into 4 children (NW, NE, SW, SE) and push its points down.</li><li>Dense cities become deep subtrees of small cells; oceans stay as one big leaf. Every leaf holds at most K points.</li><li><b>Search</b>: descend to leaves whose boxes intersect the query circle, test points. For k-nearest, visit nodes in order of distance from the query (best-first with a priority queue) and stop when the next box is farther than the k-th best point.</li></ul><p>Trade-offs: a quadtree is a pointer-based structure, normally <b>built in memory</b> (rebuild at startup or load a snapshot) rather than living in a sorted KV store. Moving points cause splits and merges, so it suits places that change slowly better than drivers updating every few seconds. A geohash is a quadtree with a fixed depth whose path is written down as the key. For polygons and shapes, databases use <b>R-trees</b> (bounding-box hierarchies), as in PostGIS's GiST indexes.</p><p>Memory check for 200M places: about 200M × 32 bytes (id + lat/lon + overhead) ≈ 6.4 GB of points plus ~2M leaves at K = 100: it fits on one large server, which is why read replicas, not sharding, often suffice for static places.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart TB\n R[\"world: 450 points, K = 100 -> split\"] --> A[\"NW: 20 (leaf)\"]\n R --> B[\"NE: 380 -> split\"]\n R --> Cc[\"SW: 40 (leaf)\"]\n R --> D[\"SE: 10 (leaf)\"]\n B --> B1[\"NE.NW: 90 (leaf)\"]\n B --> B2[\"NE.NE: 95 (leaf)\"]\n B --> B3[\"NE.SW: 100 (leaf)\"]\n B --> B4[\"NE.SE: 95 (leaf)\"]"
+   },
+   "check": {
+    "q": "You need nearby search over 200 million restaurants that rarely move, with very uneven density. What is the strongest reason to choose a quadtree over fixed-precision geohash cells?",
+    "options": [
+     "A quadtree can be stored directly as row keys in HBase with no extra work",
+     "Leaves adapt to density, so every leaf holds at most K points whether it covers a city block or an ocean",
+     "A quadtree does not need any distance filtering after finding candidate leaves",
+     "A quadtree handles millions of location updates per second more cheaply than geohash keys",
+     "A quadtree avoids the border problem, so neighbouring leaves never need checking"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "Adaptivity is the point: dense areas get small cells and sparse areas big ones, so the work per query stays bounded. A quadtree is a pointer structure normally held in memory, not a natural row key (a geohash is the row-key form). Leaves are boxes, so you still filter by exact distance. Frequent moves cause splits and merges, which a geohash key update avoids. Circles still cross leaf borders, so neighbouring leaves must be searched. Only one option holds."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<ul><li><b>Redis GEO</b> (GEOADD, GEOSEARCH): a member's score in a sorted set is a <b>52-bit interleaved geohash</b>. A radius search picks a precision from the radius, computes the centre cell and its 8 neighbours, range-scans the sorted set for each, then filters by haversine distance. The lab you will build is this algorithm.</li><li><b>Google S2</b>: projects the sphere onto the <b>6 faces of a cube</b>, orders each face with a <b>Hilbert curve</b> (no big jumps, unlike Z-order), and gives 31 levels (0 to 30) of cells with <b>64-bit ids</b>; a level-30 cell is about 1 cm². A <b>region coverer</b> approximates any circle or polygon with a handful of cells at mixed levels, each one id range. Used by Google Maps, MongoDB's <code>2dsphere</code> index and CockroachDB's geospatial indexes.</li><li><b>Uber H3</b>: tiles the globe with <b>hexagons</b> (plus 12 pentagons per resolution, an unavoidable consequence of tiling a sphere) at 16 resolutions (0 to 15). Every hexagon's 6 neighbours are the same distance away, which makes \"rings\" around a cell and smoothing of supply/demand (surge pricing) simple. Hexagons do not nest exactly into parents, so H3 is less convenient for exact containment than S2 or geohash.</li><li><b>Lucene / Elasticsearch</b> index <code>geo_point</code> with <b>BKD trees</b>, a disk-friendly k-d tree that recursively splits the data at medians into blocks, so it adapts to density like a quadtree.</li><li><b>PostGIS</b>: GiST-based <b>R-tree</b> over bounding boxes, which handles shapes as well as points.</li></ul>",
+   "check": {
+    "q": "Which statements are true?",
+    "options": [
+     "Redis stores each GEO member as a sorted-set member whose score is an interleaved geohash",
+     "S2 uses a Hilbert curve, whose consecutive cells are always adjacent, unlike the jumps in a Z-order curve",
+     "Every H3 cell at a resolution is a hexagon",
+     "In H3, all 6 neighbours of a hexagon are at the same distance from its centre, which suits ring-based smoothing",
+     "BKD trees split at fixed coordinate midpoints regardless of the data"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Redis GEO is a sorted set with geohash scores, and S2 orders cells along a Hilbert curve, which moves only between adjacent cells. H3's equidistant neighbours are why it is popular for grid analytics like surge pricing. Each H3 resolution also has 12 pentagons, so not every cell is a hexagon. BKD trees split at the data's medians, which is what makes them adapt to density."
+   }
+  },
+  {
+   "title": "Moving objects and sharding by space",
+   "body": "<p>Restaurants barely move; drivers send a location every few seconds. With 1 million active drivers updating every 4 s, that is <b>250,000 writes/s</b>, and each location is worthless after about 30 s.</p><ul><li>Keep live locations <b>in memory</b> (Redis GEO or a custom grid of cell → set of driver ids). An update is: compute the new cell; if it changed, remove from the old cell and add to the new one. Store a timestamp and drop entries older than a TTL so a driver whose phone died does not get dispatched.</li><li><b>Shard by geography</b>: cell id (an S2 or H3 cell at city scale) → shard. A query and the drivers near it then live on the same shard. Hot spots are real (Manhattan at 6 pm vs rural Montana), so split hot cells into finer cells across more shards, or shard by finer cells with a lookup table. Queries near a shard border must ask both shards.</li><li>Rejected: <b>sharding by driver id</b>. Writes spread perfectly, but every nearby query has to fan out to all shards.</li><li>Durability is cheap here: if a location shard dies, drivers re-send their location within seconds, so replication can be asynchronous or even skipped.</li></ul><p>Uber's 2015 public talks described dispatch sharded by S2 cells with Ringpop (consistent hashing plus gossip) routing; the exact current design is not public.</p>",
+   "check": {
+    "q": "A ride app shards live driver locations by city-scale geographic cell. Which statements are true?",
+    "options": [
+     "A nearby query is usually answered by a single shard",
+     "A query close to a cell boundary may need to ask two or more shards",
+     "Load is automatically even because every cell covers the same area",
+     "A driver crossing into a new cell needs a remove from the old shard and an insert into the new one",
+     "Losing a shard's memory loses driver locations permanently, so synchronous replication is required"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Sharding by space keeps a query and nearby drivers together, except near borders where the search circle spans shards. Moving across cells is a delete on one shard plus an insert on another. Equal area is not equal load: dense downtowns are hot, which is why hot cells are split. Locations are refreshed every few seconds, so a lost shard refills itself quickly; synchronous replication is usually not worth its latency."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "1. Requirements",
+   "prompt": "<p>Interview prompt: <b>\"Design a nearby-places service (like Yelp or Google Maps 'restaurants near me').\"</b> List functional and non-functional requirements, and what you treat separately.</p>",
+   "hints": [
+    "Inputs: location, radius, maybe category and open-now. Output: ranked list.",
+    "How often do places change compared with how often they are searched?",
+    "Is 'nearby drivers' the same problem? Say how it differs."
+   ],
+   "reference": "<p><b>Functional:</b> search(lat, lon, radius up to ~25 km, filters: category, open now, rating), return up to N places sorted by distance or a relevance score; business owners add/update places (seen by searchers within minutes is fine); place details page.</p><p><b>Non-functional:</b> p99 &lt; 100 ms; read-heavy (~100:1); highly available; global coverage including dense cities and empty regions; correct near cell borders and the antimeridian.</p><p><b>Separate:</b> real-time moving objects (drivers) have a different write profile; reviews, photos and ranking models are other services.</p>",
+   "rubric": [
+    "defines inputs including radius and filters",
+    "states read/write ratio and freshness tolerance",
+    "states a latency target",
+    "mentions border and antimeridian correctness",
+    "separates moving-object tracking from static places"
+   ]
+  },
+  {
+   "title": "2. Capacity estimate",
+   "prompt": "<p>200 million places; 100 million daily users doing 5 searches a day; peak = 3× average. Estimate QPS, storage for place records, and the size of the geo index. Does the index need sharding?</p>",
+   "hints": [
+    "QPS = searches per day ÷ 86,400, then the peak factor.",
+    "Place records (name, address, hours) versus the index entry (id, lat, lon, cell).",
+    "Compare the index size with one server's RAM."
+   ],
+   "reference": "<p><b>QPS:</b> 10<sup>8</sup> × 5 = 5×10<sup>8</sup>/day ÷ 86,400 ≈ 5,800/s average, ≈ <b>17,000/s peak</b>.</p><p><b>Place records:</b> 2×10<sup>8</sup> × ~1 KB = 200 GB in the primary database (sharded or not, it is a plain key-value lookup by id).</p><p><b>Geo index:</b> id 8 B + lat/lon 16 B + cell/geohash 8 B ≈ 32 B → 2×10<sup>8</sup> × 32 B = <b>6.4 GB</b>, ~10 GB with structure overhead. That fits in RAM on one server, so <b>no sharding</b> for size; use replicas for throughput: at ~5,000 queries/s per node, 17,000 / 5,000 ≈ 4, so run ~6 replicas per region for headroom and failures.</p>",
+   "rubric": [
+    "computes peak QPS around 17k",
+    "separates place records from index entries",
+    "computes index size in single-digit GB",
+    "concludes replication rather than sharding for the index",
+    "sizes replicas from per-node QPS"
+   ]
+  },
+  {
+   "title": "3. API and data model",
+   "prompt": "<p>Define the search API, the place table and the geo index entry. Which cell scheme do you pick, and what do you reject?</p>",
+   "hints": [
+    "What key makes 'all places in this cell' a range scan?",
+    "Filters like category: index them with the cell, or filter after?",
+    "Geohash, quadtree, S2: pick one for this read-heavy, mostly static workload and justify it."
+   ],
+   "reference": "<pre>GET /v1/places/nearby?lat=12.9716&amp;lon=77.5946&amp;radius_m=2000&amp;category=cafe&amp;limit=20\n-> [{placeId, name, lat, lon, distance_m, rating}]\n\nplaces(place_id PK, name, lat, lon, category, hours, rating, updated_at)\ngeo_index(cell_key, place_id) -- cell_key = geohash(12) or S2 cell id</pre><p><b>Choice:</b> geohash (or S2 ids) as a sorted key: one cell = one range scan, works in Redis, a B-tree or an in-memory sorted array, simple to reason about. Optionally a composite key <code>(category, geohash)</code> for the hottest filters.</p><p><b>Rejected:</b> a quadtree as the primary store, since it must live in memory and be rebuilt; fine as an in-memory accelerator. Rejected: separate lat and lon B-trees (band scans).</p>",
+   "rubric": [
+    "API includes location, radius, filters and limit",
+    "index key is a sortable cell id",
+    "explains one cell = one range scan",
+    "handles category filters (composite key or post-filter)",
+    "rejects lat/lon B-trees with reason"
+   ]
+  },
+  {
+   "title": "4. High-level design",
+   "prompt": "<p>Sketch the components: write path for business updates and read path for searches.</p>",
+   "hints": [
+    "Where is the source of truth, and how does the index learn about changes?",
+    "What does a search server hold in memory?",
+    "What can be cached, and with what key?"
+   ],
+   "reference": "<p><b>Write path:</b> business API → places DB (source of truth) → change stream (CDC/Kafka) → index builders update the geo index (or rebuild nightly + apply the stream). Freshness of minutes is acceptable.</p><p><b>Read path:</b> client → load balancer → stateless <b>location-search service</b> holding the full geo index in memory (replicated per region) → compute precision and 9 cells → candidate ids → haversine filter + rank → fetch place details from a <b>cache</b> (Redis/Memcached) backed by the places DB → respond.</p><p><b>Caching:</b> results keyed by (cell at precision p, filters) are reusable for everyone in that cell; place details cache well because places change rarely.</p><p><b>Rejected:</b> querying the primary DB with spatial predicates on every search (fine at small scale, a bottleneck at 17k QPS).</p>",
+   "rubric": [
+    "separates source of truth from the derived geo index",
+    "propagates changes via a stream or rebuild",
+    "keeps the index in memory on replicated search servers",
+    "describes the 9-cell + filter read path",
+    "proposes a cache keyed by cell"
+   ]
+  },
+  {
+   "title": "5. Deep dive: choosing precision and handling density",
+   "prompt": "<p>A query for radius 500 m in Manhattan touches 9 cells with 40,000 candidates; the same query in rural Montana finds nothing until radius 30 km. Fix both.</p>",
+   "hints": [
+    "How does the radius decide the precision, and what does a dense cell do to candidate counts?",
+    "Could the index adapt cell size to density?",
+    "For 'nothing found', what does the product actually want?"
+   ],
+   "reference": "<p><b>Precision rule:</b> pick the finest precision whose cell height and width (at this latitude) are at least the radius; 500 m → 6-character geohash (~1.2 × 0.6 km at the equator, narrower farther north). Dense cells still hold too many candidates, so: (1) cover the circle with more, finer cells (S2 region coverer style) instead of a fixed 3×3; (2) use an adaptive structure (quadtree with K = 100 per leaf, or Lucene's BKD tree) so dense areas have small leaves; (3) pre-filter by category in the key; (4) stop early for k-nearest with best-first traversal.</p><p><b>Sparse areas:</b> the product usually means \"nearest N\", not \"within r\": expand the radius in steps (or rings of cells) until N results are found, with a cap.</p>",
+   "rubric": [
+    "derives precision from radius and latitude",
+    "recognises dense cells blow up candidate counts",
+    "proposes adaptive cells (quadtree/BKD) or finer coverings",
+    "uses best-first or early stopping for k-nearest",
+    "expands the radius in sparse areas"
+   ]
+  },
+  {
+   "title": "6. Failure handling and edge cases",
+   "prompt": "<p>Handle: a search replica crashes; the index is stale after a bad deploy; queries at the antimeridian and near the poles; a hot cell during a stadium event.</p>",
+   "hints": [
+    "What does a replica need to come back?",
+    "How do you know the index is stale, and how do you roll back?",
+    "Which geometric cases break the 9-cell recipe?"
+   ],
+   "reference": "<ul><li><b>Replica crash:</b> the load balancer health-checks and removes it; a new replica loads the latest index snapshot from object storage and replays the change stream from the snapshot's offset before taking traffic.</li><li><b>Stale or bad index:</b> version each snapshot; monitor stream lag and the count of places per region against the DB; roll back by pointing replicas at the previous snapshot.</li><li><b>Antimeridian:</b> neighbour computation wraps longitude, so cells at +179.99° and -179.99° are neighbours. <b>Poles:</b> when the circle would include a pole, fall back to a coarse precision or a latitude-band scan.</li><li><b>Hot cell:</b> cache results per (cell, filters) with a short TTL; add replicas; for moving objects, split the hot cell into finer cells across shards.</li><li><b>DB down:</b> search keeps serving from the in-memory index and cached details; only updates pause.</li></ul>",
+   "rubric": [
+    "rebuilds replicas from snapshot plus stream replay",
+    "detects and rolls back a bad index version",
+    "handles antimeridian wrap",
+    "handles poles explicitly",
+    "mitigates hot cells with caching or splitting"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why can a geohash range scan return all points in a cell, yet two points 10 m apart may have no common prefix?",
+   "rubric": [
+    "prefix encodes the path of bisections, so a cell is a contiguous key range",
+    "the first bits split the world at the equator and prime meridian",
+    "points on opposite sides of any split differ from that bit on",
+    "Z-order curve jumps at cell borders, so near does not imply same prefix"
+   ],
+   "model": "<p>A geohash records which half the point fell into at every bisection. All points inside a cell share that path, so they share a prefix, and in sorted order every key with that prefix is contiguous: one range scan. But the splits are fixed lines. Two points 10 m apart straddling the equator or the prime meridian fall on different sides of the very first split, so they differ from the first character on. Containment implies a shared prefix, but nearness does not, which is why queries also scan neighbour cells.</p>"
+  },
+  {
+   "q": "When would you choose a quadtree (or BKD tree) over fixed geohash cells, and when not?",
+   "rubric": [
+    "quadtree adapts to uneven density",
+    "bounded points per leaf keeps query work predictable",
+    "geohash fits sorted KV stores and cheap updates",
+    "frequent moves favour fixed cells"
+   ],
+   "model": "<p>Choose an adaptive tree when density varies wildly and data changes slowly: each leaf holds at most K points, so work per query is bounded in Manhattan and the Sahara alike, and k-nearest search can stop early. Choose fixed cells when you want to live in a sorted key-value store (Redis, HBase, DynamoDB), when points move constantly (an update is a key change, not a tree rebalance), or when you need simple sharding by cell id.</p>"
+  },
+  {
+   "q": "Why do Uber and other marketplace systems like hexagons (H3) for analytics, while S2 is popular for indexing?",
+   "rubric": [
+    "hexagons have equidistant neighbours",
+    "rings and smoothing are uniform",
+    "S2 cells nest exactly and map to 64-bit Hilbert-ordered ids",
+    "S2 covers arbitrary regions with id ranges"
+   ],
+   "model": "<p>In a hexagonal grid all 6 neighbours are the same distance from the centre, so k-ring neighbourhoods, gradients and smoothing of supply and demand look the same in every direction; square grids have diagonal neighbours farther away. S2's square cells nest exactly into parents and children, have 64-bit Hilbert-curve ids, and a region coverer turns any shape into a few id ranges, which is what an index on a sorted store needs. H3 hexagons do not nest exactly, so containment queries are approximate.</p>"
+  },
+  {
+   "q": "What breaks if you shard live driver locations by driver id instead of by geography?",
+   "rubric": [
+    "writes spread evenly",
+    "every nearby query must fan out to all shards",
+    "tail latency and load grow with shard count",
+    "geography sharding keeps queries local at the cost of hot spots"
+   ],
+   "model": "<p>Sharding by driver id spreads 250k updates/s perfectly, but a driver near you can be on any shard, so every nearby query is scatter-gather to all shards: per-query cost grows with the cluster, and latency is set by the slowest shard. Sharding by geographic cell keeps a query on one shard (two near borders); you pay with hot spots, handled by splitting dense cells.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build Redis-GEO-style nearby search in Java 21.</p><ul><li><b>Geohash</b>: <code>encode</code> (interleave bits, longitude first), <code>decodeBox</code>, and <code>neighbor</code> (with antimeridian wrap and pole cut-off).</li><li><b>GeoIndex</b>: a <code>TreeMap</code> from 12-character geohash to places (a stand-in for a sorted set); <code>add</code> moves an existing id; <code>precisionFor</code> chooses the finest cell that covers the radius; <code>nearby</code> range-scans the 3×3 cells by prefix, filters by haversine distance and sorts by distance, then id.</li></ul><p>The large test compares your results with brute force over 30,000 points, including a dense city cluster and global queries. Run <code>java GeoIndexLab.java</code>.</p>",
+  "filename": "GeoIndexLab.java",
+  "run": "java GeoIndexLab.java",
+  "starter": "import java.util.*;\nimport java.util.function.BooleanSupplier;\n\npublic class GeoIndexLab {\n    static int failures = 0;\n\n    static void test(String name, BooleanSupplier t) {\n        boolean ok;\n        try { ok = t.getAsBoolean(); }\n        catch (RuntimeException e) { ok = false; name += \" (threw \" + e + \")\"; }\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        if (!ok) failures++;\n    }\n\n    static boolean near(double a, double b) { return Math.abs(a - b) < 1e-9; }\n\n    static List<String> ids(List<GeoIndex.Place> ps) {\n        List<String> out = new ArrayList<>();\n        for (GeoIndex.Place p : ps) out.add(p.id());\n        return out;\n    }\n\n    static List<String> brute(Collection<GeoIndex.Place> all, double lat, double lon, double r, int limit) {\n        List<GeoIndex.Place> hits = new ArrayList<>();\n        for (GeoIndex.Place p : all) if (GeoIndex.haversineKm(lat, lon, p.lat(), p.lon()) <= r) hits.add(p);\n        hits.sort(Comparator.comparingDouble((GeoIndex.Place p) -> GeoIndex.haversineKm(lat, lon, p.lat(), p.lon()))\n            .thenComparing(GeoIndex.Place::id));\n        return ids(hits.subList(0, Math.min(limit, hits.size())));\n    }\n\n    public static void main(String[] args) {\n        test(\"encode matches the reference geohash u4pruydqqvj\", () ->\n            Geohash.encode(57.64911, 10.40744, 11).equals(\"u4pruydqqvj\"));\n        test(\"encode (0, 0) starts with s; precision 1 cells\", () ->\n            Geohash.encode(0, 0, 5).equals(\"s0000\") && Geohash.encode(-45, -100, 1).equals(\"3\")\n            && Geohash.encode(89.9, 179.9, 1).equals(\"z\") && Geohash.encode(-89.9, -179.9, 1).equals(\"0\"));\n        test(\"prefix property: a shorter hash is a prefix of a longer one for the same point\", () ->\n            Geohash.encode(37.7749, -122.4194, 9).startsWith(Geohash.encode(37.7749, -122.4194, 5)));\n        test(\"decodeBox contains the point and has the right size\", () -> {\n            double[] b = Geohash.decodeBox(Geohash.encode(57.64911, 10.40744, 5)); // minLat, minLon, maxLat, maxLon\n            return b[0] <= 57.64911 && 57.64911 < b[2] && b[1] <= 10.40744 && 10.40744 < b[3]\n                && near(b[2] - b[0], 180.0 / (1 << 12)) && near(b[3] - b[1], 360.0 / (1 << 13));\n        });\n        test(\"neighbors share an edge; east of the antimeridian wraps; north of the pole is null\", () -> {\n            String h = Geohash.encode(40.0, 116.0, 6);\n            double[] c = Geohash.decodeBox(h), n = Geohash.decodeBox(Geohash.neighbor(h, 1, 0)),\n                     e = Geohash.decodeBox(Geohash.neighbor(h, 0, 1));\n            String edge = Geohash.encode(10.0, 179.999, 4);\n            double[] w = Geohash.decodeBox(Geohash.neighbor(edge, 0, 1));\n            return near(n[0], c[2]) && near(n[1], c[1]) && near(e[1], c[3]) && near(e[0], c[0])\n                && near(w[1], -180.0) && Geohash.neighbor(Geohash.encode(89.99, 0, 3), 1, 0) == null;\n        });\n        test(\"precisionFor picks the finest cell that still covers the radius\", () ->\n            GeoIndex.precisionFor(0, 1.0) == 5 && GeoIndex.precisionFor(0, 0.5) == 6\n            && GeoIndex.precisionFor(0, 0.0) == 12 && GeoIndex.precisionFor(89.95, 20) == 0);\n        test(\"empty index returns nothing\", () -> new GeoIndex().nearby(0, 0, 10, 5).isEmpty());\n        test(\"boundary: points 22 m apart across the prime meridian share no prefix but are found\", () -> {\n            GeoIndex ix = new GeoIndex();\n            ix.add(new GeoIndex.Place(\"west\", 0.0001, -0.0001));\n            ix.add(new GeoIndex.Place(\"east\", 0.0001, 0.0001));\n            boolean noPrefix = Geohash.encode(0.0001, -0.0001, 12).charAt(0) != Geohash.encode(0.0001, 0.0001, 12).charAt(0);\n            return noPrefix && ids(ix.nearby(0.0001, 0.00011, 1.0, 10)).equals(List.of(\"east\", \"west\"));\n        });\n        test(\"radius filter, distance order and limit\", () -> {\n            GeoIndex ix = new GeoIndex();\n            ix.add(new GeoIndex.Place(\"cafe\", 12.9716, 77.5946));\n            ix.add(new GeoIndex.Place(\"park\", 12.9760, 77.5946));  // ~0.49 km north\n            ix.add(new GeoIndex.Place(\"mall\", 12.9716, 77.6050));  // ~1.13 km east\n            ix.add(new GeoIndex.Place(\"lake\", 12.9900, 77.5946));  // ~2.05 km north\n            return ids(ix.nearby(12.9716, 77.5946, 1.5, 10)).equals(List.of(\"cafe\", \"park\", \"mall\"))\n                && ids(ix.nearby(12.9716, 77.5946, 1.5, 2)).equals(List.of(\"cafe\", \"park\"));\n        });\n        test(\"re-adding an id moves it (driver location update), no duplicates\", () -> {\n            GeoIndex ix = new GeoIndex();\n            ix.add(new GeoIndex.Place(\"driver-7\", 51.5007, -0.1246));\n            ix.add(new GeoIndex.Place(\"driver-7\", 48.8584, 2.2945));\n            return ix.size() == 1 && ix.nearby(51.5007, -0.1246, 5, 10).isEmpty()\n                && ids(ix.nearby(48.8584, 2.2945, 5, 10)).equals(List.of(\"driver-7\"));\n        });\n        test(\"antimeridian: a query at 179.99 finds a point at -179.99\", () -> {\n            GeoIndex ix = new GeoIndex();\n            ix.add(new GeoIndex.Place(\"fiji\", -17.0, -179.99));\n            return ids(ix.nearby(-17.0, 179.99, 5, 10)).equals(List.of(\"fiji\"));\n        });\n        test(\"large: 30,000 seeded points, 300 queries match brute force\", () -> {\n            GeoIndex ix = new GeoIndex();\n            Random rnd = new Random(2026);\n            List<GeoIndex.Place> all = new ArrayList<>();\n            for (int i = 0; i < 30_000; i++) {\n                // dense cluster near (12.97, 77.59) plus points spread over the globe\n                GeoIndex.Place p = i % 2 == 0\n                    ? new GeoIndex.Place(\"p\" + i, 12.9 + rnd.nextDouble() * 0.2, 77.5 + rnd.nextDouble() * 0.2)\n                    : new GeoIndex.Place(\"p\" + i, -70 + rnd.nextDouble() * 140, -180 + rnd.nextDouble() * 360);\n                all.add(p);\n                ix.add(p);\n            }\n            for (int q = 0; q < 300; q++) {\n                boolean local = q % 2 == 0;\n                double lat = local ? 12.9 + rnd.nextDouble() * 0.2 : -70 + rnd.nextDouble() * 140;\n                double lon = local ? 77.5 + rnd.nextDouble() * 0.2 : -180 + rnd.nextDouble() * 360;\n                double r = local ? 0.2 + rnd.nextDouble() * 3 : 50 + rnd.nextDouble() * 400;\n                if (!ids(ix.nearby(lat, lon, r, 25)).equals(brute(all, lat, lon, r, 25))) return false;\n            }\n            return ix.nearby(0, 0, 8000, 100_000).size() == brute(all, 0, 0, 8000, 100_000).size();\n        });\n\n        System.out.println(failures == 0 ? \"ALL PASSED\" : failures + \" FAILED\");\n        System.exit(failures == 0 ? 0 : 1);\n    }\n}\n\nclass Geohash {\n    static final String BASE32 = \"0123456789bcdefghjkmnpqrstuvwxyz\";\n\n    /** Interleave bits, longitude first: each bit halves the current range (1 = upper half). 5 bits per base32 char. */\n    static String encode(double lat, double lon, int precision) {\n        // TODO: bisect lon in [-180, 180] and lat in [-90, 90] alternately (lon first); value >= mid -> bit 1 and keep the upper half.\n        return \"\";\n    }\n\n    /** {minLat, minLon, maxLat, maxLon} of the cell. */\n    static double[] decodeBox(String hash) {\n        // TODO: replay the bits of each char (most significant first), narrowing lon and lat alternately.\n        return new double[4];\n    }\n\n    /** Cell dLat rows north and dLon columns east (each -1, 0 or 1), same precision. Longitude wraps; past a pole -> null. */\n    static String neighbor(String hash, int dLat, int dLon) {\n        // TODO: move the cell centre by whole cell sizes, wrap longitude into [-180, 180), return null beyond +-90, re-encode.\n        return null;\n    }\n}\n\nclass GeoIndex {\n    record Place(String id, double lat, double lon) {}\n\n    static final int INDEX_PRECISION = 12;\n    static final double EARTH_RADIUS_KM = 6371.0;\n\n    private final TreeMap<String, List<Place>> byHash = new TreeMap<>(); // full geohash -> places (sorted, like a Redis ZSET)\n    private final Map<String, Place> byId = new HashMap<>();\n\n    static double haversineKm(double lat1, double lon1, double lat2, double lon2) {\n        double p1 = Math.toRadians(lat1), p2 = Math.toRadians(lat2);\n        double dp = p2 - p1, dl = Math.toRadians(lon2 - lon1);\n        double a = Math.sin(dp / 2) * Math.sin(dp / 2) + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) * Math.sin(dl / 2);\n        return 2 * EARTH_RADIUS_KM * Math.asin(Math.min(1, Math.sqrt(a)));\n    }\n\n    int size() { return byId.size(); }\n\n    /** Insert, or move an existing id to its new position. */\n    void add(Place p) {\n        // TODO: remove the old entry for this id if present, then file the place under its INDEX_PRECISION geohash.\n    }\n\n    /**\n     * Finest precision p (1..12) whose cells are at least as tall and as wide as the search circle around lat,\n     * so the 3x3 block of cells around the query cell must contain the whole circle. Return 0 if even p = 1 cannot\n     * (huge radius or circle reaching a pole). Use the angular radius d = radiusKm / EARTH_RADIUS_KM (radians):\n     * latitude reach = d; longitude reach = asin(sin d / cos lat), valid only when d < 90 deg - |lat|.\n     * Cell height = 180 / 2^floor(5p/2) degrees, width = 360 / 2^ceil(5p/2) degrees.\n     */\n    static int precisionFor(double lat, double radiusKm) {\n        // TODO: compute the reach in degrees, then return the largest p whose cell height and width both cover it.\n        return -1;\n    }\n\n    /** Places within radiusKm (great-circle), nearest first, ties by id, at most limit. */\n    List<Place> nearby(double lat, double lon, double radiusKm, int limit) {\n        // TODO: pick p; collect candidates from the 3x3 cells via prefix ranges (or all places if p == 0); filter, sort, cut.\n        return new ArrayList<>();\n    }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.BooleanSupplier;\n\npublic class GeoIndexLab {\n    static int failures = 0;\n\n    static void test(String name, BooleanSupplier t) {\n        boolean ok;\n        try { ok = t.getAsBoolean(); }\n        catch (RuntimeException e) { ok = false; name += \" (threw \" + e + \")\"; }\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        if (!ok) failures++;\n    }\n\n    static boolean near(double a, double b) { return Math.abs(a - b) < 1e-9; }\n\n    static List<String> ids(List<GeoIndex.Place> ps) {\n        List<String> out = new ArrayList<>();\n        for (GeoIndex.Place p : ps) out.add(p.id());\n        return out;\n    }\n\n    static List<String> brute(Collection<GeoIndex.Place> all, double lat, double lon, double r, int limit) {\n        List<GeoIndex.Place> hits = new ArrayList<>();\n        for (GeoIndex.Place p : all) if (GeoIndex.haversineKm(lat, lon, p.lat(), p.lon()) <= r) hits.add(p);\n        hits.sort(Comparator.comparingDouble((GeoIndex.Place p) -> GeoIndex.haversineKm(lat, lon, p.lat(), p.lon()))\n            .thenComparing(GeoIndex.Place::id));\n        return ids(hits.subList(0, Math.min(limit, hits.size())));\n    }\n\n    public static void main(String[] args) {\n        test(\"encode matches the reference geohash u4pruydqqvj\", () ->\n            Geohash.encode(57.64911, 10.40744, 11).equals(\"u4pruydqqvj\"));\n        test(\"encode (0, 0) starts with s; precision 1 cells\", () ->\n            Geohash.encode(0, 0, 5).equals(\"s0000\") && Geohash.encode(-45, -100, 1).equals(\"3\")\n            && Geohash.encode(89.9, 179.9, 1).equals(\"z\") && Geohash.encode(-89.9, -179.9, 1).equals(\"0\"));\n        test(\"prefix property: a shorter hash is a prefix of a longer one for the same point\", () ->\n            Geohash.encode(37.7749, -122.4194, 9).startsWith(Geohash.encode(37.7749, -122.4194, 5)));\n        test(\"decodeBox contains the point and has the right size\", () -> {\n            double[] b = Geohash.decodeBox(Geohash.encode(57.64911, 10.40744, 5)); // minLat, minLon, maxLat, maxLon\n            return b[0] <= 57.64911 && 57.64911 < b[2] && b[1] <= 10.40744 && 10.40744 < b[3]\n                && near(b[2] - b[0], 180.0 / (1 << 12)) && near(b[3] - b[1], 360.0 / (1 << 13));\n        });\n        test(\"neighbors share an edge; east of the antimeridian wraps; north of the pole is null\", () -> {\n            String h = Geohash.encode(40.0, 116.0, 6);\n            double[] c = Geohash.decodeBox(h), n = Geohash.decodeBox(Geohash.neighbor(h, 1, 0)),\n                     e = Geohash.decodeBox(Geohash.neighbor(h, 0, 1));\n            String edge = Geohash.encode(10.0, 179.999, 4);\n            double[] w = Geohash.decodeBox(Geohash.neighbor(edge, 0, 1));\n            return near(n[0], c[2]) && near(n[1], c[1]) && near(e[1], c[3]) && near(e[0], c[0])\n                && near(w[1], -180.0) && Geohash.neighbor(Geohash.encode(89.99, 0, 3), 1, 0) == null;\n        });\n        test(\"precisionFor picks the finest cell that still covers the radius\", () ->\n            GeoIndex.precisionFor(0, 1.0) == 5 && GeoIndex.precisionFor(0, 0.5) == 6\n            && GeoIndex.precisionFor(0, 0.0) == 12 && GeoIndex.precisionFor(89.95, 20) == 0);\n        test(\"empty index returns nothing\", () -> new GeoIndex().nearby(0, 0, 10, 5).isEmpty());\n        test(\"boundary: points 22 m apart across the prime meridian share no prefix but are found\", () -> {\n            GeoIndex ix = new GeoIndex();\n            ix.add(new GeoIndex.Place(\"west\", 0.0001, -0.0001));\n            ix.add(new GeoIndex.Place(\"east\", 0.0001, 0.0001));\n            boolean noPrefix = Geohash.encode(0.0001, -0.0001, 12).charAt(0) != Geohash.encode(0.0001, 0.0001, 12).charAt(0);\n            return noPrefix && ids(ix.nearby(0.0001, 0.00011, 1.0, 10)).equals(List.of(\"east\", \"west\"));\n        });\n        test(\"radius filter, distance order and limit\", () -> {\n            GeoIndex ix = new GeoIndex();\n            ix.add(new GeoIndex.Place(\"cafe\", 12.9716, 77.5946));\n            ix.add(new GeoIndex.Place(\"park\", 12.9760, 77.5946));  // ~0.49 km north\n            ix.add(new GeoIndex.Place(\"mall\", 12.9716, 77.6050));  // ~1.13 km east\n            ix.add(new GeoIndex.Place(\"lake\", 12.9900, 77.5946));  // ~2.05 km north\n            return ids(ix.nearby(12.9716, 77.5946, 1.5, 10)).equals(List.of(\"cafe\", \"park\", \"mall\"))\n                && ids(ix.nearby(12.9716, 77.5946, 1.5, 2)).equals(List.of(\"cafe\", \"park\"));\n        });\n        test(\"re-adding an id moves it (driver location update), no duplicates\", () -> {\n            GeoIndex ix = new GeoIndex();\n            ix.add(new GeoIndex.Place(\"driver-7\", 51.5007, -0.1246));\n            ix.add(new GeoIndex.Place(\"driver-7\", 48.8584, 2.2945));\n            return ix.size() == 1 && ix.nearby(51.5007, -0.1246, 5, 10).isEmpty()\n                && ids(ix.nearby(48.8584, 2.2945, 5, 10)).equals(List.of(\"driver-7\"));\n        });\n        test(\"antimeridian: a query at 179.99 finds a point at -179.99\", () -> {\n            GeoIndex ix = new GeoIndex();\n            ix.add(new GeoIndex.Place(\"fiji\", -17.0, -179.99));\n            return ids(ix.nearby(-17.0, 179.99, 5, 10)).equals(List.of(\"fiji\"));\n        });\n        test(\"large: 30,000 seeded points, 300 queries match brute force\", () -> {\n            GeoIndex ix = new GeoIndex();\n            Random rnd = new Random(2026);\n            List<GeoIndex.Place> all = new ArrayList<>();\n            for (int i = 0; i < 30_000; i++) {\n                // dense cluster near (12.97, 77.59) plus points spread over the globe\n                GeoIndex.Place p = i % 2 == 0\n                    ? new GeoIndex.Place(\"p\" + i, 12.9 + rnd.nextDouble() * 0.2, 77.5 + rnd.nextDouble() * 0.2)\n                    : new GeoIndex.Place(\"p\" + i, -70 + rnd.nextDouble() * 140, -180 + rnd.nextDouble() * 360);\n                all.add(p);\n                ix.add(p);\n            }\n            for (int q = 0; q < 300; q++) {\n                boolean local = q % 2 == 0;\n                double lat = local ? 12.9 + rnd.nextDouble() * 0.2 : -70 + rnd.nextDouble() * 140;\n                double lon = local ? 77.5 + rnd.nextDouble() * 0.2 : -180 + rnd.nextDouble() * 360;\n                double r = local ? 0.2 + rnd.nextDouble() * 3 : 50 + rnd.nextDouble() * 400;\n                if (!ids(ix.nearby(lat, lon, r, 25)).equals(brute(all, lat, lon, r, 25))) return false;\n            }\n            return ix.nearby(0, 0, 8000, 100_000).size() == brute(all, 0, 0, 8000, 100_000).size();\n        });\n\n        System.out.println(failures == 0 ? \"ALL PASSED\" : failures + \" FAILED\");\n        System.exit(failures == 0 ? 0 : 1);\n    }\n}\n\nclass Geohash {\n    static final String BASE32 = \"0123456789bcdefghjkmnpqrstuvwxyz\";\n\n    /** Interleave bits, longitude first: each bit halves the current range (1 = upper half). 5 bits per base32 char. */\n    static String encode(double lat, double lon, int precision) {\n        double latLo = -90, latHi = 90, lonLo = -180, lonHi = 180;\n        StringBuilder sb = new StringBuilder();\n        boolean even = true;\n        int bit = 0, ch = 0;\n        while (sb.length() < precision) {\n            if (even) {\n                double mid = (lonLo + lonHi) / 2;\n                if (lon >= mid) { ch = ch * 2 + 1; lonLo = mid; } else { ch = ch * 2; lonHi = mid; }\n            } else {\n                double mid = (latLo + latHi) / 2;\n                if (lat >= mid) { ch = ch * 2 + 1; latLo = mid; } else { ch = ch * 2; latHi = mid; }\n            }\n            even = !even;\n            if (++bit == 5) { sb.append(BASE32.charAt(ch)); bit = 0; ch = 0; }\n        }\n        return sb.toString();\n    }\n\n    /** {minLat, minLon, maxLat, maxLon} of the cell. */\n    static double[] decodeBox(String hash) {\n        double latLo = -90, latHi = 90, lonLo = -180, lonHi = 180;\n        boolean even = true;\n        for (char c : hash.toCharArray()) {\n            int v = BASE32.indexOf(c);\n            if (v < 0) throw new IllegalArgumentException(\"bad geohash char \" + c);\n            for (int i = 4; i >= 0; i--) {\n                int bit = (v >> i) & 1;\n                if (even) { double mid = (lonLo + lonHi) / 2; if (bit == 1) lonLo = mid; else lonHi = mid; }\n                else { double mid = (latLo + latHi) / 2; if (bit == 1) latLo = mid; else latHi = mid; }\n                even = !even;\n            }\n        }\n        return new double[]{latLo, lonLo, latHi, lonHi};\n    }\n\n    /** Cell dLat rows north and dLon columns east (each -1, 0 or 1), same precision. Longitude wraps; past a pole -> null. */\n    static String neighbor(String hash, int dLat, int dLon) {\n        double[] b = decodeBox(hash);\n        double h = b[2] - b[0], w = b[3] - b[1];\n        double lat = (b[0] + b[2]) / 2 + dLat * h;\n        double lon = (b[1] + b[3]) / 2 + dLon * w;\n        if (lat > 90 || lat < -90) return null;\n        if (lon >= 180) lon -= 360;\n        if (lon < -180) lon += 360;\n        return encode(lat, lon, hash.length());\n    }\n}\n\nclass GeoIndex {\n    record Place(String id, double lat, double lon) {}\n\n    static final int INDEX_PRECISION = 12;\n    static final double EARTH_RADIUS_KM = 6371.0;\n\n    private final TreeMap<String, List<Place>> byHash = new TreeMap<>(); // full geohash -> places (sorted, like a Redis ZSET)\n    private final Map<String, Place> byId = new HashMap<>();\n\n    static double haversineKm(double lat1, double lon1, double lat2, double lon2) {\n        double p1 = Math.toRadians(lat1), p2 = Math.toRadians(lat2);\n        double dp = p2 - p1, dl = Math.toRadians(lon2 - lon1);\n        double a = Math.sin(dp / 2) * Math.sin(dp / 2) + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) * Math.sin(dl / 2);\n        return 2 * EARTH_RADIUS_KM * Math.asin(Math.min(1, Math.sqrt(a)));\n    }\n\n    int size() { return byId.size(); }\n\n    /** Insert, or move an existing id to its new position. */\n    void add(Place p) {\n        Place old = byId.put(p.id(), p);\n        if (old != null) {\n            String oh = Geohash.encode(old.lat(), old.lon(), INDEX_PRECISION);\n            List<Place> l = byHash.get(oh);\n            l.removeIf(x -> x.id().equals(p.id()));\n            if (l.isEmpty()) byHash.remove(oh);\n        }\n        byHash.computeIfAbsent(Geohash.encode(p.lat(), p.lon(), INDEX_PRECISION), k -> new ArrayList<>()).add(p);\n    }\n\n    /**\n     * Finest precision p (1..12) whose cells are at least as tall and as wide as the search circle around lat,\n     * so the 3x3 block of cells around the query cell must contain the whole circle. Return 0 if even p = 1 cannot\n     * (huge radius or circle reaching a pole). Use the angular radius d = radiusKm / EARTH_RADIUS_KM (radians):\n     * latitude reach = d; longitude reach = asin(sin d / cos lat), valid only when d < 90 deg - |lat|.\n     * Cell height = 180 / 2^floor(5p/2) degrees, width = 360 / 2^ceil(5p/2) degrees.\n     */\n    static int precisionFor(double lat, double radiusKm) {\n        double d = radiusKm / EARTH_RADIUS_KM;\n        double phi = Math.toRadians(Math.abs(lat));\n        if (d >= Math.PI / 2 - phi) return 0;\n        double latReach = Math.toDegrees(d);\n        double lonReach = Math.toDegrees(Math.asin(Math.min(1, Math.sin(d) / Math.cos(phi))));\n        for (int p = INDEX_PRECISION; p >= 1; p--) {\n            int bits = 5 * p;\n            double height = 180.0 / Math.pow(2, bits / 2);\n            double width = 360.0 / Math.pow(2, (bits + 1) / 2);\n            if (height >= latReach && width >= lonReach) return p;\n        }\n        return 0;\n    }\n\n    /** Places within radiusKm (great-circle), nearest first, ties by id, at most limit. */\n    List<Place> nearby(double lat, double lon, double radiusKm, int limit) {\n        int p = precisionFor(lat, radiusKm);\n        List<Place> cand = new ArrayList<>();\n        if (p == 0) {\n            cand.addAll(byId.values());\n        } else {\n            String center = Geohash.encode(lat, lon, p);\n            Set<String> cells = new LinkedHashSet<>();\n            for (int dy = -1; dy <= 1; dy++)\n                for (int dx = -1; dx <= 1; dx++) {\n                    String n = Geohash.neighbor(center, dy, dx);\n                    if (n != null) cells.add(n);\n                }\n            for (String cell : cells)\n                for (List<Place> l : byHash.subMap(cell, true, cell + \"{\", false).values()) cand.addAll(l);\n        }\n        List<Place> hits = new ArrayList<>();\n        for (Place pl : cand) if (haversineKm(lat, lon, pl.lat(), pl.lon()) <= radiusKm) hits.add(pl);\n        hits.sort(Comparator.comparingDouble((Place x) -> haversineKm(lat, lon, x.lat(), x.lon())).thenComparing(Place::id));\n        return new ArrayList<>(hits.subList(0, Math.min(limit, hits.size())));\n    }\n}\n",
+  "rubric": [
+   "encode alternates bits starting with longitude and packs 5 bits per base32 char",
+   "decodeBox replays bits most-significant first",
+   "neighbor wraps longitude and returns null past a pole",
+   "add removes the old entry when an id moves",
+   "precisionFor uses latitude and longitude reach and returns 0 near poles or for huge radii",
+   "nearby scans prefix ranges for the 3x3 cells and falls back to a full scan when p = 0",
+   "results filtered by haversine and sorted by distance then id"
+  ]
+ },
+ "test": [
+  {
+   "q": "Each extra geohash character multiplies the number of cells by:",
+   "options": [
+    "2",
+    "4",
+    "32",
+    "64"
+   ],
+   "answer": 2,
+   "why": "One base32 character is 5 bits, 2^5 = 32."
+  },
+  {
+   "q": "Why does a nearby query scan the 8 neighbouring cells as well as the query's cell?",
+   "options": [
+    "Neighbouring cells are cheaper to read",
+    "Points close to the query can lie across a cell border, with different prefixes",
+    "Geohash cells overlap",
+    "To sort results by distance"
+   ],
+   "answer": 1,
+   "why": "The border problem: a nearby point across an edge is in a different cell, possibly with no shared prefix."
+  },
+  {
+   "q": "The radius is 1 km at the equator. Which geohash precision does the 'cell must cover the radius' rule pick?",
+   "options": [
+    "7 (≈153 m cells)",
+    "6 (≈1.2 × 0.6 km)",
+    "4 (≈39 × 20 km)",
+    "5 (≈4.9 × 4.9 km)"
+   ],
+   "answer": 3,
+   "why": "Precision 6 cells are only ~0.6 km tall, less than 1 km. Precision 5 is the finest whose cells are at least 1 km in both directions."
+  },
+  {
+   "q": "What does a quadtree do when a leaf exceeds K points?",
+   "options": [
+    "Splits into 4 children and pushes its points down",
+    "Doubles K",
+    "Moves points to a neighbouring leaf",
+    "Re-encodes them with a longer geohash"
+   ],
+   "answer": 0,
+   "why": "Splitting into quadrants is what makes cells small in dense areas and large in sparse ones."
+  },
+  {
+   "q": "Which index does Elasticsearch/Lucene use for geo_point fields?",
+   "options": [
+    "A geohash prefix tree only",
+    "An R-tree",
+    "A BKD tree",
+    "An H3 grid"
+   ],
+   "answer": 2,
+   "why": "Lucene's points (since 6.0) use BKD trees, a block k-d tree that splits at medians."
+  },
+  {
+   "q": "Why does S2 use a Hilbert curve instead of a Z-order curve?",
+   "options": [
+    "Hilbert ids are shorter",
+    "Consecutive Hilbert cells are always adjacent, so ranges map to more compact areas with fewer jumps",
+    "Hilbert curves avoid the need for cube faces",
+    "Z-order curves cannot be computed on a sphere"
+   ],
+   "answer": 1,
+   "why": "Better locality: a range of Hilbert ids is a more compact region, so fewer ranges cover a shape."
+  },
+  {
+   "q": "Which statements about H3 are true? Select all that apply.",
+   "options": [
+    "It has 16 resolutions",
+    "Each resolution includes 12 pentagons",
+    "Child hexagons nest exactly inside their parent",
+    "A hexagon's 6 neighbours are equidistant from its centre"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Resolutions 0 to 15, 12 pentagons per resolution, equidistant neighbours. Hexagons cannot be tiled exactly by smaller hexagons, so nesting is approximate."
+  },
+  {
+   "q": "200 million static places, 17k QPS peak, a 6.4 GB geo index. The best scaling plan is:",
+   "options": [
+    "Shard the index by geohash prefix across 50 nodes",
+    "Keep the full index in memory on several replicas behind a load balancer",
+    "Query the primary SQL database with a spatial predicate per search",
+    "Shard by place id and scatter every query"
+   ],
+   "answer": 1,
+   "why": "The index fits in RAM, so replicate it for throughput and availability; sharding adds fan-out or routing complexity for no gain."
+  },
+  {
+   "q": "A driver reports a new location in a different cell. In a cell → drivers in-memory index, what must happen?",
+   "options": [
+    "Only insert into the new cell; the old entry expires on its own",
+    "Remove from the old cell, insert into the new cell, update the timestamp",
+    "Rebuild the whole index",
+    "Nothing; cells are recomputed at query time"
+   ],
+   "answer": 1,
+   "why": "Otherwise the driver appears in two places. A TTL is a safety net for drivers that stop reporting, not a substitute for moving the entry."
+  }
+ ],
+ "recall": [
+  {
+   "q": "How is a geohash built?",
+   "a": "<p>Alternately bisect longitude and latitude (longitude first), one bit per bisection, 5 bits per base32 character.</p>"
+  },
+  {
+   "q": "Geohash prefix property?",
+   "a": "<p>A shared prefix means the same cell, so a cell is one sorted-key range scan. Different prefixes do not mean far apart.</p>"
+  },
+  {
+   "q": "The nearby query recipe?",
+   "a": "<p>Pick a precision that covers the radius, scan the cell + 8 neighbours, filter by haversine, sort, limit.</p>"
+  },
+  {
+   "q": "Quadtree split rule and benefit?",
+   "a": "<p>Split a leaf into 4 when it exceeds K points: cell size adapts to density, bounded work per leaf.</p>"
+  },
+  {
+   "q": "S2 in one line?",
+   "a": "<p>Cube faces + Hilbert curve + 31 nesting levels with 64-bit ids; region coverer turns shapes into id ranges.</p>"
+  },
+  {
+   "q": "Why hexagons (H3)?",
+   "a": "<p>All 6 neighbours equidistant: uniform rings and smoothing. Cost: inexact nesting and 12 pentagons per resolution.</p>"
+  },
+  {
+   "q": "How does Redis GEO work?",
+   "a": "<p>Sorted set with a 52-bit geohash as score; radius search scans 9 cells' score ranges then filters by distance.</p>"
+  },
+  {
+   "q": "Shard live drivers by what?",
+   "a": "<p>By geographic cell, so queries stay local; split hot cells. Not by driver id, which forces scatter-gather.</p>"
+  }
+ ]
+}

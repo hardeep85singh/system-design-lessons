@@ -1,0 +1,485 @@
+{
+ "id": "sd-caching-strategies-eviction-v1",
+ "title": "Caching strategies and eviction: cache-aside to W-TinyLFU",
+ "kind": "system-design",
+ "level": "basic",
+ "category": "03-caching-and-delivery",
+ "minutes": 50,
+ "learner": "cloud engineer on a MapR team, strong in OS page cache and file systems, codes Java; angle: map the page-cache intuition onto application caches, then go into how Redis, Memcached and Caffeine really evict",
+ "why": "<p>A database read that misses the buffer pool costs a disk or network round trip (hundreds of microseconds to milliseconds), while a hit in a memory cache costs tens of microseconds over the network or nanoseconds in-process. Most workloads are skewed: a small set of keys gets most reads. Without a cache, every read pays the slow path and the database must be sized for peak read traffic.</p><p>A cache brings two decisions you cannot avoid: <b>who writes the cache and when</b> (the strategy: cache-aside, read-through, write-through, write-behind), and <b>what to throw out when memory is full</b> (the eviction policy: LRU, LFU, TinyLFU). Get the first wrong and you serve stale or lost data. Get the second wrong and the hit rate collapses under a scan.</p>",
+ "analogy": "<p>The Linux page cache. Reads go through it, dirty pages are written back later by flusher threads (write-behind), and <code>O_SYNC</code> forces write-through. Reclaim keeps an active and an inactive list so a single <code>cat</code> of a huge file does not push out your hot pages. It breaks down here: the page cache lives in the same kernel as the file system, so it is told about every write. An application cache sits beside the database, and nobody tells it when another writer changes a row. Keeping the two in step is your job.</p>",
+ "steps": [
+  {
+   "title": "Cache-aside: the application owns the cache",
+   "body": "<p>The most common pattern (also called look-aside or lazy loading). The cache is a dumb key-value store; the application does all the work.</p><pre>read(k):\n  v = cache.get(k)\n  if v == null:\n     v = db.read(k)\n     cache.set(k, v, ttl)\n  return v\n\nwrite(k, v):\n  db.write(k, v)\n  cache.delete(k)      // invalidate, do not update</pre><p>Only data that is read gets cached, and a cache outage degrades to slower reads rather than errors. The cost: the first read of every key misses, and there is a window where the database and the cache disagree. Deleting rather than setting on write matters: two concurrent writers that each <code>set</code> can finish in the opposite order from their database commits and leave the older value cached forever. A delete is idempotent, so the order of two deletes does not matter.</p><p>This is the pattern Facebook described for memcache (they call it a demand-filled look-aside cache) and the default way people use Redis and Memcached.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n  participant A as App\n  participant C as Cache\n  participant D as Database\n  A->>C: get(k)\n  C-->>A: miss\n  A->>D: SELECT k\n  D-->>A: v\n  A->>C: set(k, v, ttl)\n  Note over A,D: write path\n  A->>D: UPDATE k\n  A->>C: delete(k)"
+   },
+   "check": {
+    "q": "In cache-aside, why does the write path delete the key instead of setting the new value?",
+    "options": [
+     "Two writers setting values can land in the cache in a different order from their database commits, leaving an old value cached",
+     "Deletes are idempotent, so retrying or reordering them is harmless",
+     "Delete is cheaper than set on every cache server",
+     "Deleting means the cache never holds a stale value, even briefly",
+     "If the key is rarely read, a delete avoids filling memory with a value nobody asks for"
+    ],
+    "answer": [
+     0,
+     1,
+     4
+    ],
+    "why": "Option 0 is the classic race: writer A commits v1, writer B commits v2, but B's set reaches the cache first and A's set overwrites it with v1. Option 1: delete-delete in any order ends in the same state. Option 4: lazy filling means only read keys use memory. Option 2 is not the reason; cost is similar. Option 3 is false: a reader that missed before the write can still set the old value after the delete (this race is the topic of the invalidation lesson), so a delete narrows the stale window but does not close it."
+   }
+  },
+  {
+   "title": "Read-through, write-through, write-behind",
+   "body": "<p>Move the logic into the cache layer and you get the other three strategies.</p><table><tr><th>Strategy</th><th>Read miss</th><th>Write</th><th>Trade-off</th></tr><tr><td>Read-through</td><td>Cache calls a loader to fetch from the DB</td><td>(any)</td><td>Simpler callers; the cache must know the data source</td></tr><tr><td>Write-through</td><td>(any)</td><td>Cache writes to DB synchronously, then updates itself</td><td>Cache always fresh for keys it holds; every write pays DB latency; caches data that may never be read</td></tr><tr><td>Write-behind (write-back)</td><td>(any)</td><td>Cache acks immediately, flushes to DB later in batches</td><td>Lowest write latency, coalesces repeated writes to one key; data lost if the cache dies before flushing</td></tr><tr><td>Write-around</td><td>(any)</td><td>Write goes only to DB</td><td>Avoids polluting cache with write-once data; next read misses</td></tr></table><p>You already know these from storage. A RAID controller with a battery-backed cache is write-behind made safe by the battery. The page cache is write-behind by default; <code>fsync</code> is how an application asks for durability. CPU L1/L2 caches are write-back. Caffeine (Java) offers read-through through <code>LoadingCache</code>; Ehcache and Hazelcast offer write-behind with a configurable delay and batch size.</p><p>Rule of thumb: if losing the last few seconds of writes is unacceptable, write-behind needs its own durable log, and at that point you have built a database.</p>",
+   "check": {
+    "q": "A game server updates each player's score about 20 times a second; the leaderboard is rebuilt from the database every minute and losing a few seconds of scores after a crash is acceptable. Which strategy fits best?",
+    "options": [
+     "Write-through, so the database sees every update",
+     "Write-behind, which coalesces 20 writes per second per key into one periodic flush",
+     "Write-around, so scores never enter the cache",
+     "Cache-aside with delete on every write",
+     "Read-through only, with no write strategy"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "Only write-behind matches the stated tolerance and turns about 1,200 writes per minute per player into a few flushes. Write-through sends every one of the 20 writes per second to the database, which is what we want to avoid. Write-around and cache-aside delete both push all writes to the database and make the cache useless for this hot, write-heavy key. Read-through says nothing about writes."
+   }
+  },
+  {
+   "title": "LRU and its blind spot",
+   "body": "<p>When memory is full, something must go. LRU evicts the key unused for longest, betting that recency predicts reuse. It is O(1) with a hash map pointing into a doubly linked list: a hit unlinks the node and moves it to the head; eviction takes the tail.</p><p>Trace capacity 3. Watch what one scan does to a key that was hot.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "hot",
+       "-",
+       "-"
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "head": 0
+      },
+      "state": "list (MRU..LRU): hot\nhot used 5 times",
+      "note": "hot is the only key and has been read five times."
+     },
+     {
+      "cells": [
+       "s1",
+       "hot",
+       "-"
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "head": 0
+      },
+      "state": "list: s1, hot",
+      "note": "A batch job reads s1 once. It goes to the head."
+     },
+     {
+      "cells": [
+       "s2",
+       "s1",
+       "hot"
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "head": 0,
+       "tail": 2
+      },
+      "state": "list: s2, s1, hot",
+      "note": "s2 goes to the head. hot is now the tail, despite five reads."
+     },
+     {
+      "cells": [
+       "s3",
+       "s2",
+       "s1"
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "head": 0,
+       "tail": 2
+      },
+      "state": "list: s3, s2, s1\nevicted: hot",
+      "note": "s3 evicts the tail: hot. Three keys nobody will read again now fill the cache."
+     }
+    ]
+   },
+   "check": {
+    "q": "Which statements about LRU are true?",
+    "options": [
+     "A one-pass scan larger than the cache can evict every hot key",
+     "LRU needs a counter per key that grows without bound",
+     "Every hit is a write to shared list pointers, which hurts under many concurrent readers",
+     "LRU is optimal for any access pattern",
+     "Looping over a data set slightly larger than the cache gives LRU a hit rate near zero"
+    ],
+    "answer": [
+     0,
+     2,
+     4
+    ],
+    "why": "The trace shows option 0. Option 2 is why high-concurrency caches avoid strict LRU: every hit moves a node, which needs a lock or a CAS on the head. Option 4 is the cyclic pattern: with N+1 keys in a loop and capacity N, the key you need next is always the one just evicted. Option 1 describes LFU, not LRU. Option 3 is false; Belady's MIN (evict the key used furthest in the future) is optimal, and LRU is only a guess at it."
+   }
+  },
+  {
+   "title": "LFU, aging and TinyLFU admission",
+   "body": "<p>LFU evicts the key with the lowest use count, which keeps the hot key through a scan. O(1) LFU keeps buckets of keys per frequency and the current minimum; ties go to the least recently used in the lowest bucket (that is your lab).</p><p>Pure LFU has two problems. <b>History never fades:</b> a key that was hot yesterday keeps a huge count and never leaves. <b>Counters cost memory:</b> an exact count per key, including keys already evicted if you want to remember them.</p><p><b>TinyLFU</b> (Einziger, Friedman, Manes) fixes both. It keeps approximate frequencies for many more keys than the cache holds in a Count-Min Sketch with small (4-bit) counters, and every so often halves all counters so old popularity decays. It then uses the sketch as an <b>admission filter</b>: when a new key would evict a victim, admit the newcomer only if its estimated frequency beats the victim's. A scan of one-off keys never gets in.</p><p><b>W-TinyLFU</b> (used by Caffeine) adds a small LRU admission window (about 1% of capacity by default) in front of a segmented LRU main area (probation and protected segments). New keys get a chance to build up frequency in the window, so a burst of genuinely new popular keys is not rejected. Caffeine adjusts the window size at run time with hill climbing on the observed hit rate.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  N[New key] --> W[\"Window LRU (~1%)\"]\n  W -- \"evicted candidate\" --> F{\"sketch: freq(candidate) > freq(victim)?\"}\n  P[\"Main SLRU: probation victim\"] --> F\n  F -- yes --> M[\"admit candidate, evict victim\"]\n  F -- no --> X[\"drop candidate\"]\n  M --> P2[\"Main: probation -> protected on hit\"]"
+   },
+   "check": {
+    "q": "Why does TinyLFU halve every counter periodically?",
+    "options": [
+     "So keys that were popular long ago lose their advantage over newly popular keys",
+     "To keep 4-bit counters from saturating at 15 for every popular key",
+     "To make the sketch exact instead of approximate",
+     "To free memory by shrinking the sketch",
+     "Halving keeps relative order between frequencies roughly intact while bounding the totals"
+    ],
+    "answer": [
+     0,
+     1,
+     4
+    ],
+    "why": "Aging (option 0) is the main point. Small counters saturate (option 1), and halving gives room to grow again. Halving roughly preserves which key is more popular (option 4), which is all an admission decision needs. It does not make the sketch exact (option 2); collisions still inflate counts. The sketch size is fixed; halving changes values, not memory (option 3)."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<ul><li><b>Redis</b> does not keep a linked list. Each object stores a 24-bit LRU clock in its header. On eviction Redis samples a few keys (<code>maxmemory-samples</code>, default 5), keeps a small pool of good candidates, and evicts the best. This approximated LRU costs no pointer writes on a hit. Since Redis 4.0, LFU mode reuses the same 24 bits as a 16-bit last-decrement time plus an 8-bit logarithmic (Morris-style) counter that decays by <code>lfu-decay-time</code>. Policies: <code>noeviction</code> (the default, writes fail when full), <code>allkeys-lru</code>, <code>volatile-lru</code> (only keys with a TTL), the LFU and random variants, and <code>volatile-ttl</code>.</li><li><b>Memcached</b> allocates memory in slabs of fixed-size chunks per size class and keeps an LRU per class. Since 1.5 it uses a segmented LRU (hot, warm, cold) maintained by a background thread, so a hit only flips a bit instead of moving a node. A consequence: eviction is per slab class, so a burst of 1 KB items can evict while 100 KB slabs sit idle (the slab rebalancer exists for this).</li><li><b>Caffeine</b> (Java) uses W-TinyLFU. Reads go into striped ring buffers and are replayed to the policy in batches under a try-lock, so reads do not contend on the list.</li><li><b>Linux page cache</b>: active and inactive lists (a 2Q-like design): a page must be referenced twice to be promoted, so a single scan stays on the inactive list. Kernel 6.1 added MGLRU (multi-generational LRU) as an option.</li><li><b>Databases</b>: InnoDB's buffer pool inserts new pages at a midpoint (the old sublist) for the same scan-resistance reason; PostgreSQL uses a clock-sweep with a small usage count.</li></ul><p>Pattern: nobody serious runs textbook LRU at scale. They approximate it (sampling, clock, segmented lists) to avoid write contention on hits, and add a second chance or frequency signal for scan resistance.</p>",
+   "check": {
+    "q": "Redis is at maxmemory with policy volatile-lru, and no key has a TTL. A client sends SET. What happens?",
+    "options": [
+     "Redis evicts the least recently used key from all keys",
+     "Redis has no eviction candidates and returns an out-of-memory error for the write",
+     "Redis evicts a random key",
+     "Redis grows past maxmemory until the OS kills it",
+     "Reads still succeed"
+    ],
+    "answer": [
+     1,
+     4
+    ],
+    "why": "volatile-* policies only consider keys with an expiry set. With none, nothing can be evicted, so it behaves like noeviction: commands that would add memory fail with an OOM error (option 1) while reads keep working (option 4). allkeys-lru would do option 0; the random policies do option 2. Redis enforces the limit rather than growing past it (option 3)."
+   }
+  },
+  {
+   "title": "Sizing and hit-rate arithmetic",
+   "body": "<p>Effective latency = hit_rate x cache_latency + (1 - hit_rate) x miss_latency. With a 0.5 ms cache and a 10 ms database: at 90% hits, 0.9 x 0.5 + 0.1 x 10 = 1.45 ms; at 99%, 0.495 + 0.1 = 0.595 ms. Going from 90% to 99% cuts database load by 10x (misses go from 10% to 1%), which is why a few points of hit rate matter more than they look.</p><p>Working-set sizing: under a Zipf-like distribution a small fraction of keys gets most reads, so you size for the hot set, not the data set. Measure it: log key access, replay it against simulated caches of several sizes, and plot the hit-rate curve. Caffeine's simulator and Redis's <code>INFO stats</code> (keyspace_hits and keyspace_misses) give you the numbers.</p><p>Memory per item is more than the value: Redis adds roughly 50 to 70 bytes of overhead per small key (dict entry, object header, key string), and Memcached wastes the gap between item size and its slab chunk size.</p>",
+   "check": {
+    "q": "Hit rate rises from 95% to 98%. Cache latency 1 ms, database 20 ms. Which are true?",
+    "options": [
+     "Database read load drops by 60%",
+     "Effective latency drops from 1.95 ms to 1.38 ms",
+     "Effective latency drops by about 3%",
+     "Database read load drops by 3%",
+     "The database could now be sized for less than half the previous read traffic"
+    ],
+    "answer": [
+     0,
+     1,
+     4
+    ],
+    "why": "Misses go from 5% to 2%: a 60% cut (options 0 and 4). Latency: 0.95 x 1 + 0.05 x 20 = 1.95 ms; 0.98 x 1 + 0.02 x 20 = 1.38 ms (option 1), about a 29% drop, not 3% (option 2). Option 3 confuses percentage points of hit rate with a relative change in misses."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements: a cache in front of a product catalog",
+   "prompt": "<p>You are adding a cache in front of a product-detail service backed by a relational database. List the functional and non-functional questions you would settle first.</p>",
+   "hints": [
+    "How stale may a price be? A description?",
+    "Read/write ratio, key count, value size, skew.",
+    "What happens when the cache is down?"
+   ],
+   "reference": "<p>Functional: get product by id; updates come from an admin tool and a price feed. Non-functional: p99 read under 10 ms; 50,000 reads/s peak, 200 writes/s; prices may be stale for at most a few seconds, descriptions for minutes; 50 million products, average 2 KB serialized; reads are heavily skewed (top 1% of products get most traffic). A cache outage must not take the site down: degrade to the database with load shedding. Decide: in-process, remote, or both.</p>",
+   "rubric": [
+    "asks for the staleness bound per field",
+    "asks for read/write ratio and skew",
+    "states value size and key count",
+    "defines behaviour when the cache is down"
+   ]
+  },
+  {
+   "title": "Capacity estimate",
+   "prompt": "<p>Estimate cache memory and the database read load at a 95% hit rate. Show the arithmetic.</p>",
+   "hints": [
+    "Total data = keys x size.",
+    "Size for the hot set, plus overhead.",
+    "Misses = reads x (1 - hit rate)."
+   ],
+   "reference": "<p>Total: 50M x 2 KB = 100 GB. Hot set, assume 20% of products cover 95% of reads: 10M x 2 KB = 20 GB, plus about 100 B overhead per key (1 GB) = about 21 GB. With headroom and replicas: three shards of about 10 GB each, each with a replica, so 6 nodes of 16 GB. Database load: 50,000 x 0.05 = 2,500 reads/s plus 200 writes/s, which one primary with read replicas handles. Without the cache the database would need 50,000 reads/s: 20x more.</p>",
+   "rubric": [
+    "computes total data size",
+    "sizes for the hot set, not the whole data set",
+    "includes per-key overhead",
+    "computes miss traffic to the database"
+   ]
+  },
+  {
+   "title": "Pick the read and write strategy",
+   "prompt": "<p>Choose read and write strategies for product data. Say what you reject and why.</p>",
+   "hints": [
+    "Writes are rare; reads dominate.",
+    "What would write-behind risk for a price?"
+   ],
+   "reference": "<p>Read: cache-aside with TTL (5 minutes for descriptions; 30 s for price as a safety net). Write: commit to the database, then delete the key. Rejected: write-behind, because losing a price change on a cache crash is unacceptable and writes are rare anyway. Rejected: write-through as the only mechanism, because the price feed also writes directly to the database, so the cache would miss those updates; invalidation must hang off the database change, not the cache client. Optional later: drive deletes from the database change log (CDC), as Facebook's mcsqueal does from the MySQL commit log.</p>",
+   "rubric": [
+    "picks cache-aside or read-through with a reason",
+    "deletes rather than sets on write",
+    "rejects write-behind with a durability reason",
+    "notices writers that bypass the cache"
+   ]
+  },
+  {
+   "title": "Pick the eviction policy",
+   "prompt": "<p>The catalog cache also gets traffic from a nightly crawler that touches every product once. Choose an eviction policy for the remote cache and for an in-process L1 cache in each app server.</p>",
+   "hints": [
+    "What does a full scan do to LRU?",
+    "What does Redis give you out of the box?"
+   ],
+   "reference": "<p>Remote (Redis): <code>allkeys-lfu</code>, so the crawler's one-off reads do not displace the hot set; set <code>maxmemory</code> below the node RAM to leave room for fork and buffers. Alternatively route the crawler around the cache (write-around for reads), which is cheaper than any policy. L1 in-process: Caffeine with W-TinyLFU, small (for example 100,000 entries), short TTL (5 to 10 s) because L1 copies are not invalidated across servers. Rejected: plain LRU for the remote cache (scan flushes it).</p>",
+   "rubric": [
+    "identifies the scan problem with LRU",
+    "chooses a frequency-aware or admission policy",
+    "bounds L1 staleness with a short TTL",
+    "considers keeping the crawler out of the cache"
+   ]
+  },
+  {
+   "title": "Deep dive: O(1) LRU and LFU internals",
+   "prompt": "<p>Explain the data structures behind an O(1) LRU and an O(1) LFU, and why Redis does not use the textbook LRU.</p>",
+   "hints": [
+    "Map plus doubly linked list.",
+    "Frequency buckets plus a min pointer.",
+    "What does every hit write?"
+   ],
+   "reference": "<p>LRU: HashMap from key to list node; hit = unlink and push to head; evict = remove tail. LFU: key to frequency, frequency to an insertion-ordered set of keys, and minFreq. A touch moves a key from bucket f to f+1 and bumps minFreq if bucket f emptied; a new key sets minFreq = 1. Redis avoids per-hit pointer writes and the 16 bytes of prev/next per key by storing a 24-bit clock in each object and evicting by sampling plus a candidate pool. Caffeine keeps a real list but buffers reads so hits do not contend.</p>",
+   "rubric": [
+    "describes map plus doubly linked list",
+    "describes frequency buckets and minFreq update rule",
+    "explains the tie-break inside a frequency",
+    "explains why sampling avoids write contention and memory"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>What happens when a cache node dies, when the whole cache cluster restarts cold, and when a key is hotter than one node can serve?</p>",
+   "hints": [
+    "Where does the miss traffic go?",
+    "Who protects the database?"
+   ],
+   "reference": "<p>Node death: its keys miss; with consistent hashing only that node's share moves. The database sees that share at full rate, so keep miss traffic bounded: request coalescing per key and a concurrency limit on database calls. Cold restart: hit rate starts at 0, so the database gets all 50,000 reads/s; warm the cache from a snapshot or a key list, or ramp traffic gradually. Facebook brings up a new cluster by letting it read from a warm cluster first (cold cluster warmup). Hot key: replicate it to several nodes or put it in L1 caches. Cache returns errors: treat as a miss, with a circuit breaker so you do not pay a timeout on every request.</p>",
+   "rubric": [
+    "bounds the database load after a node loss",
+    "plans warm-up for a cold cluster",
+    "handles hot keys with replication or L1",
+    "treats cache errors as misses behind a circuit breaker"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why can write-through still serve stale data in a real system?",
+   "rubric": [
+    "other writers update the database directly",
+    "writes to the database and cache are not atomic",
+    "a failure between the two writes leaves them different",
+    "TTL or invalidation from the change log is still needed"
+   ],
+   "model": "<p>Write-through only keeps the cache fresh for writes that go through the cache. Batch jobs, migrations and other services often write to the database directly. Even for writes through the cache, the database write and the cache update are two operations: if the process dies between them, or the cache update fails, they disagree. So you still need a TTL as a backstop, or invalidations driven by the database change log.</p>"
+  },
+  {
+   "q": "When would you not use LFU?",
+   "rubric": [
+    "popularity shifts quickly (news, trending)",
+    "pure LFU keeps stale-popular keys without aging",
+    "recency-dominated workloads such as sessions",
+    "extra bookkeeping per key"
+   ],
+   "model": "<p>When popularity changes faster than counts decay: yesterday's top story holds a big count and crowds out today's, unless counters age. When recency is the signal, such as user sessions, where LRU fits naturally. And when memory per key is tight, because exact counts cost space. TinyLFU's aging and admission window exist to fix the first two.</p>"
+  },
+  {
+   "q": "Why do caches at scale approximate LRU rather than implement it exactly?",
+   "rubric": [
+    "every hit mutates shared list state",
+    "locks or CAS on the list head limit throughput",
+    "prev/next pointers cost memory per key",
+    "sampling or clock gives nearly the same hit rate"
+   ],
+   "model": "<p>Exact LRU turns every read into a write to a shared structure, which serializes concurrent readers and causes cache-line traffic between cores. It also costs two pointers per entry. Sampling (Redis), clock (PostgreSQL, the Linux page cache in part) and segmented lists updated in the background (Memcached) get hit rates close to LRU while a hit only touches a timestamp or a bit.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build the two eviction policies every cache library is built from: an O(1) <code>LruCache</code> with your own doubly linked list, and an O(1) <code>LfuCache</code> with frequency buckets and LRU tie-break. Both record evicted keys so the tests can check eviction order. Two tests show the difference: a one-off scan flushes a hot key from LRU but not from LFU. Needs Java 21.</p>",
+  "filename": "CacheLab.java",
+  "run": "java CacheLab.java",
+  "starter": "import java.util.*;\n\npublic class CacheLab {\n    public static void main(String[] args) {\n        int failed = 0;\n        failed += t(\"lru: empty get returns null\", () -> new LruCache<String, Integer>(2).get(\"x\") == null);\n        failed += t(\"lru: capacity 0 stores nothing\", () -> {\n            LruCache<String, Integer> c = new LruCache<>(0);\n            c.put(\"a\", 1);\n            return c.get(\"a\") == null && c.size() == 0;\n        });\n        failed += t(\"lru: evicts least recently used\", () -> {\n            LruCache<String, Integer> c = new LruCache<>(2);\n            c.put(\"a\", 1); c.put(\"b\", 2); c.put(\"c\", 3);\n            return c.get(\"a\") == null && c.get(\"b\") == 2 && c.get(\"c\") == 3 && c.evicted().equals(List.of(\"a\"));\n        });\n        failed += t(\"lru: get refreshes recency\", () -> {\n            LruCache<String, Integer> c = new LruCache<>(2);\n            c.put(\"a\", 1); c.put(\"b\", 2); c.get(\"a\"); c.put(\"c\", 3);\n            return c.get(\"b\") == null && c.get(\"a\") == 1 && c.evicted().equals(List.of(\"b\"));\n        });\n        failed += t(\"lru: duplicate put updates value, no eviction\", () -> {\n            LruCache<String, Integer> c = new LruCache<>(2);\n            c.put(\"a\", 1); c.put(\"b\", 2); c.put(\"a\", 10); c.put(\"c\", 3);\n            return c.get(\"a\") == 10 && c.get(\"b\") == null && c.size() == 2 && c.evicted().equals(List.of(\"b\"));\n        });\n        failed += t(\"lru: a one-off scan flushes the hot key (known weakness)\", () -> {\n            LruCache<String, Integer> c = new LruCache<>(3);\n            c.put(\"hot\", 0);\n            for (int i = 0; i < 5; i++) c.get(\"hot\");\n            for (int i = 0; i < 3; i++) c.put(\"scan\" + i, i);\n            return c.get(\"hot\") == null;\n        });\n        failed += t(\"lru: large run keeps exactly the last capacity keys\", () -> {\n            LruCache<Integer, Integer> c = new LruCache<>(1000);\n            for (int i = 0; i < 200_000; i++) c.put(i, i);\n            for (int i = 199_000; i < 200_000; i++) if (c.get(i) == null || c.get(i) != i) return false;\n            return c.get(198_999) == null && c.size() == 1000 && c.evicted().size() == 199_000;\n        });\n        failed += t(\"lfu: empty and capacity 0\", () -> {\n            LfuCache<String, Integer> c = new LfuCache<>(0);\n            c.put(\"a\", 1);\n            return c.get(\"a\") == null && new LfuCache<String, Integer>(3).get(\"z\") == null;\n        });\n        failed += t(\"lfu: evicts lowest frequency\", () -> {\n            LfuCache<String, Integer> c = new LfuCache<>(2);\n            c.put(\"a\", 1); c.put(\"b\", 2); c.get(\"a\"); c.put(\"c\", 3);\n            return c.get(\"b\") == null && c.get(\"a\") == 1 && c.get(\"c\") == 3 && c.evicted().equals(List.of(\"b\"));\n        });\n        failed += t(\"lfu: tie on frequency evicts least recently used\", () -> {\n            LfuCache<String, Integer> c = new LfuCache<>(2);\n            c.put(\"a\", 1); c.put(\"b\", 2); c.get(\"b\"); c.get(\"a\"); c.put(\"c\", 3);\n            return c.evicted().equals(List.of(\"b\")) && c.get(\"a\") == 1;\n        });\n        failed += t(\"lfu: duplicate put updates value and counts as a use\", () -> {\n            LfuCache<String, Integer> c = new LfuCache<>(2);\n            c.put(\"a\", 1); c.put(\"b\", 2); c.put(\"a\", 9); c.put(\"c\", 3);\n            return c.get(\"a\") == 9 && c.get(\"b\") == null && c.frequency(\"a\") == 3;\n        });\n        failed += t(\"lfu: hot key survives a one-off scan\", () -> {\n            LfuCache<String, Integer> c = new LfuCache<>(3);\n            c.put(\"hot\", 0);\n            for (int i = 0; i < 5; i++) c.get(\"hot\");\n            for (int i = 0; i < 100; i++) c.put(\"scan\" + i, i);\n            return c.get(\"hot\") == 0 && c.size() == 3;\n        });\n        failed += t(\"lfu: large run with a hot set\", () -> {\n            LfuCache<Integer, Integer> c = new LfuCache<>(100);\n            for (int h = 0; h < 50; h++) { c.put(-h - 1, h); c.get(-h - 1); c.get(-h - 1); }\n            for (int i = 0; i < 100_000; i++) c.put(i, i);\n            for (int h = 0; h < 50; h++) if (c.get(-h - 1) == null) return false;\n            return c.size() == 100 && c.get(99_999) != null;\n        });\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    interface Case { boolean run(); }\n\n    static int t(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n}\n\n// LRU in O(1): hash map for lookup + doubly linked list for recency order.\n// Build the list yourself; do not use LinkedHashMap's access-order mode.\nclass LruCache<K, V> {\n    private final int capacity;\n    private final List<K> evicted = new ArrayList<>();\n\n    LruCache(int capacity) { this.capacity = capacity; }\n\n    // Return the value or null; a hit makes the key most recently used.\n    V get(K key) { throw new UnsupportedOperationException(\"TODO\"); }\n\n    // Insert or update. Updating an existing key never evicts. When full, evict the least\n    // recently used key and append it to evicted(). Capacity 0 stores nothing.\n    void put(K key, V val) { throw new UnsupportedOperationException(\"TODO\"); }\n\n    int size() { throw new UnsupportedOperationException(\"TODO\"); }\n    List<K> evicted() { return evicted; }\n}\n\n// LFU in O(1): key -> value, key -> frequency, frequency -> keys in recency order, plus minFreq.\n// A get or a put on an existing key counts as one use. A new key starts at frequency 1.\n// Evict the lowest frequency; break ties by evicting the least recently used key in that bucket.\nclass LfuCache<K, V> {\n    private final int capacity;\n    private final List<K> evicted = new ArrayList<>();\n\n    LfuCache(int capacity) { this.capacity = capacity; }\n\n    V get(K key) { throw new UnsupportedOperationException(\"TODO\"); }\n    void put(K key, V val) { throw new UnsupportedOperationException(\"TODO\"); }\n    int frequency(K key) { throw new UnsupportedOperationException(\"TODO\"); }\n    int size() { throw new UnsupportedOperationException(\"TODO\"); }\n    List<K> evicted() { return evicted; }\n}\n",
+  "solution": "import java.util.*;\n\npublic class CacheLab {\n    public static void main(String[] args) {\n        int failed = 0;\n        failed += t(\"lru: empty get returns null\", () -> new LruCache<String, Integer>(2).get(\"x\") == null);\n        failed += t(\"lru: capacity 0 stores nothing\", () -> {\n            LruCache<String, Integer> c = new LruCache<>(0);\n            c.put(\"a\", 1);\n            return c.get(\"a\") == null && c.size() == 0;\n        });\n        failed += t(\"lru: evicts least recently used\", () -> {\n            LruCache<String, Integer> c = new LruCache<>(2);\n            c.put(\"a\", 1); c.put(\"b\", 2); c.put(\"c\", 3);\n            return c.get(\"a\") == null && c.get(\"b\") == 2 && c.get(\"c\") == 3 && c.evicted().equals(List.of(\"a\"));\n        });\n        failed += t(\"lru: get refreshes recency\", () -> {\n            LruCache<String, Integer> c = new LruCache<>(2);\n            c.put(\"a\", 1); c.put(\"b\", 2); c.get(\"a\"); c.put(\"c\", 3);\n            return c.get(\"b\") == null && c.get(\"a\") == 1 && c.evicted().equals(List.of(\"b\"));\n        });\n        failed += t(\"lru: duplicate put updates value, no eviction\", () -> {\n            LruCache<String, Integer> c = new LruCache<>(2);\n            c.put(\"a\", 1); c.put(\"b\", 2); c.put(\"a\", 10); c.put(\"c\", 3);\n            return c.get(\"a\") == 10 && c.get(\"b\") == null && c.size() == 2 && c.evicted().equals(List.of(\"b\"));\n        });\n        failed += t(\"lru: a one-off scan flushes the hot key (known weakness)\", () -> {\n            LruCache<String, Integer> c = new LruCache<>(3);\n            c.put(\"hot\", 0);\n            for (int i = 0; i < 5; i++) c.get(\"hot\");\n            for (int i = 0; i < 3; i++) c.put(\"scan\" + i, i);\n            return c.get(\"hot\") == null;\n        });\n        failed += t(\"lru: large run keeps exactly the last capacity keys\", () -> {\n            LruCache<Integer, Integer> c = new LruCache<>(1000);\n            for (int i = 0; i < 200_000; i++) c.put(i, i);\n            for (int i = 199_000; i < 200_000; i++) if (c.get(i) == null || c.get(i) != i) return false;\n            return c.get(198_999) == null && c.size() == 1000 && c.evicted().size() == 199_000;\n        });\n        failed += t(\"lfu: empty and capacity 0\", () -> {\n            LfuCache<String, Integer> c = new LfuCache<>(0);\n            c.put(\"a\", 1);\n            return c.get(\"a\") == null && new LfuCache<String, Integer>(3).get(\"z\") == null;\n        });\n        failed += t(\"lfu: evicts lowest frequency\", () -> {\n            LfuCache<String, Integer> c = new LfuCache<>(2);\n            c.put(\"a\", 1); c.put(\"b\", 2); c.get(\"a\"); c.put(\"c\", 3);\n            return c.get(\"b\") == null && c.get(\"a\") == 1 && c.get(\"c\") == 3 && c.evicted().equals(List.of(\"b\"));\n        });\n        failed += t(\"lfu: tie on frequency evicts least recently used\", () -> {\n            LfuCache<String, Integer> c = new LfuCache<>(2);\n            c.put(\"a\", 1); c.put(\"b\", 2); c.get(\"b\"); c.get(\"a\"); c.put(\"c\", 3);\n            return c.evicted().equals(List.of(\"b\")) && c.get(\"a\") == 1;\n        });\n        failed += t(\"lfu: duplicate put updates value and counts as a use\", () -> {\n            LfuCache<String, Integer> c = new LfuCache<>(2);\n            c.put(\"a\", 1); c.put(\"b\", 2); c.put(\"a\", 9); c.put(\"c\", 3);\n            return c.get(\"a\") == 9 && c.get(\"b\") == null && c.frequency(\"a\") == 3;\n        });\n        failed += t(\"lfu: hot key survives a one-off scan\", () -> {\n            LfuCache<String, Integer> c = new LfuCache<>(3);\n            c.put(\"hot\", 0);\n            for (int i = 0; i < 5; i++) c.get(\"hot\");\n            for (int i = 0; i < 100; i++) c.put(\"scan\" + i, i);\n            return c.get(\"hot\") == 0 && c.size() == 3;\n        });\n        failed += t(\"lfu: large run with a hot set\", () -> {\n            LfuCache<Integer, Integer> c = new LfuCache<>(100);\n            for (int h = 0; h < 50; h++) { c.put(-h - 1, h); c.get(-h - 1); c.get(-h - 1); }\n            for (int i = 0; i < 100_000; i++) c.put(i, i);\n            for (int h = 0; h < 50; h++) if (c.get(-h - 1) == null) return false;\n            return c.size() == 100 && c.get(99_999) != null;\n        });\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    interface Case { boolean run(); }\n\n    static int t(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n}\n\n// LRU in O(1): hash map for lookup + doubly linked list for recency order.\n// Build the list yourself; do not use LinkedHashMap's access-order mode.\nclass LruCache<K, V> {\n    private final class Node { K key; V val; Node prev, next; Node(K k, V v) { key = k; val = v; } }\n\n    private final int capacity;\n    private final Map<K, Node> map = new HashMap<>();\n    private final Node head = new Node(null, null), tail = new Node(null, null); // head.next = most recent\n    private final List<K> evicted = new ArrayList<>();\n\n    LruCache(int capacity) { this.capacity = capacity; head.next = tail; tail.prev = head; }\n\n    V get(K key) {\n        Node n = map.get(key);\n        if (n == null) return null;\n        unlink(n); pushFront(n);\n        return n.val;\n    }\n\n    void put(K key, V val) {\n        if (capacity <= 0) return;\n        Node n = map.get(key);\n        if (n != null) { n.val = val; unlink(n); pushFront(n); return; }\n        if (map.size() == capacity) {\n            Node lru = tail.prev;\n            unlink(lru); map.remove(lru.key); evicted.add(lru.key);\n        }\n        n = new Node(key, val);\n        map.put(key, n); pushFront(n);\n    }\n\n    int size() { return map.size(); }\n    List<K> evicted() { return evicted; }\n\n    private void unlink(Node n) { n.prev.next = n.next; n.next.prev = n.prev; }\n    private void pushFront(Node n) { n.next = head.next; n.prev = head; head.next.prev = n; head.next = n; }\n}\n\n// LFU in O(1): key -> entry, frequency -> keys in insertion (recency) order, and the current minimum frequency.\n// Ties on frequency are broken by evicting the least recently used key in that bucket.\nclass LfuCache<K, V> {\n    private final int capacity;\n    private final Map<K, V> vals = new HashMap<>();\n    private final Map<K, Integer> freq = new HashMap<>();\n    private final Map<Integer, LinkedHashSet<K>> buckets = new HashMap<>();\n    private final List<K> evicted = new ArrayList<>();\n    private int minFreq = 0;\n\n    LfuCache(int capacity) { this.capacity = capacity; }\n\n    V get(K key) {\n        if (!vals.containsKey(key)) return null;\n        touch(key);\n        return vals.get(key);\n    }\n\n    void put(K key, V val) {\n        if (capacity <= 0) return;\n        if (vals.containsKey(key)) { vals.put(key, val); touch(key); return; }\n        if (vals.size() == capacity) {\n            LinkedHashSet<K> b = buckets.get(minFreq);\n            K victim = b.iterator().next();\n            b.remove(victim);\n            if (b.isEmpty()) buckets.remove(minFreq);\n            vals.remove(victim); freq.remove(victim); evicted.add(victim);\n        }\n        vals.put(key, val); freq.put(key, 1);\n        buckets.computeIfAbsent(1, f -> new LinkedHashSet<>()).add(key);\n        minFreq = 1;\n    }\n\n    int frequency(K key) { return freq.getOrDefault(key, 0); }\n    int size() { return vals.size(); }\n    List<K> evicted() { return evicted; }\n\n    private void touch(K key) {\n        int f = freq.get(key);\n        LinkedHashSet<K> b = buckets.get(f);\n        b.remove(key);\n        if (b.isEmpty()) { buckets.remove(f); if (minFreq == f) minFreq = f + 1; }\n        freq.put(key, f + 1);\n        buckets.computeIfAbsent(f + 1, x -> new LinkedHashSet<>()).add(key);\n    }\n}\n",
+  "rubric": [
+   "get and put are O(1)",
+   "updating an existing key never evicts",
+   "capacity 0 stores nothing",
+   "LFU breaks frequency ties by least recent use",
+   "LFU keeps minFreq correct when a bucket empties"
+  ]
+ },
+ "test": [
+  {
+   "q": "In cache-aside, which component loads data into the cache on a miss?",
+   "options": [
+    "The database, through a trigger",
+    "The application",
+    "The cache, through a configured loader",
+    "A background warmer only"
+   ],
+   "answer": 1,
+   "why": "In cache-aside the application reads the database and sets the cache. A configured loader inside the cache is read-through."
+  },
+  {
+   "q": "LRU, capacity 2. Sequence: put A, put B, get A, put C, get B, put D. Which keys remain?",
+   "options": [
+    "A and C",
+    "C and D",
+    "A and D",
+    "B and D"
+   ],
+   "answer": 1,
+   "why": "After get A the order is A, B (MRU first). put C evicts B: C, A. get B misses. put D evicts the LRU, which is A: D, C. So C and D remain."
+  },
+  {
+   "q": "LFU with LRU tie-break, capacity 2. put A, put B, get A, get B, get B, put C. Which key is evicted?",
+   "options": [
+    "A",
+    "B",
+    "C",
+    "None"
+   ],
+   "answer": 0,
+   "why": "A has frequency 2, B has 3. The lowest frequency is A's, so A goes."
+  },
+  {
+   "q": "Which strategy risks losing acknowledged writes if a cache node crashes?",
+   "options": [
+    "Write-through",
+    "Write-around",
+    "Write-behind",
+    "Cache-aside"
+   ],
+   "answer": 2,
+   "why": "Write-behind acks before the database has the data. The others write to the database before (or instead of) the cache."
+  },
+  {
+   "q": "What does the TinyLFU admission filter compare?",
+   "options": [
+    "The new key's estimated frequency with the eviction victim's",
+    "The new key's size with free memory",
+    "The new key's TTL with the victim's TTL",
+    "The new key's last access time with the victim's"
+   ],
+   "answer": 0,
+   "why": "Admission keeps the victim unless the candidate looks more frequently used, according to the sketch."
+  },
+  {
+   "q": "Which are true of Redis eviction?",
+   "options": [
+    "The default policy is noeviction",
+    "LRU is approximated by sampling keys",
+    "volatile-lru only considers keys with an expiry",
+    "Redis keeps a global doubly linked list of all keys"
+   ],
+   "answer": [
+    0,
+    1,
+    2
+   ],
+   "why": "Default noeviction, sampled approximate LRU and volatile-* only considering keys with a TTL are all correct. There is no global list; that is exactly what sampling avoids."
+  },
+  {
+   "q": "Why does Memcached sometimes evict items while plenty of memory is free?",
+   "options": [
+    "It evicts on a timer",
+    "Eviction is per slab class, and memory sits in slabs of other sizes",
+    "It reserves half its memory for replication",
+    "Its LRU is global and ignores size"
+   ],
+   "answer": 1,
+   "why": "Memory is carved into slab classes by item size. A full class evicts even if other classes have free chunks, until the slab rebalancer moves pages."
+  },
+  {
+   "q": "Cache 1 ms, database 30 ms, hit rate 90%. Effective average latency?",
+   "options": [
+    "3.9 ms",
+    "3.0 ms",
+    "27.1 ms",
+    "1.0 ms"
+   ],
+   "answer": 0,
+   "why": "0.9 x 1 + 0.1 x 30 = 0.9 + 3.0 = 3.9 ms."
+  },
+  {
+   "q": "An in-process L1 cache sits in front of Redis on 200 app servers. What is the main risk, and the usual mitigation?",
+   "options": [
+    "L1 copies go stale after writes; keep the TTL short or broadcast invalidations",
+    "L1 doubles Redis memory; disable Redis persistence",
+    "L1 breaks consistent hashing; use modulo hashing",
+    "L1 causes write-behind data loss; use write-through"
+   ],
+   "answer": 0,
+   "why": "Each server's copy is invisible to Redis invalidation, so you bound staleness with a short TTL or push invalidations (for example over pub/sub)."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Cache-aside write path, in order?",
+   "a": "<p>Write the database, then delete the cache key. Delete, not set, so reordered writers cannot leave an older value.</p>"
+  },
+  {
+   "q": "Write-through versus write-behind in one line each?",
+   "a": "<p>Write-through: write the database synchronously, then the cache. Write-behind: ack from the cache, flush to the database later; fast but can lose writes.</p>"
+  },
+  {
+   "q": "Data structures for O(1) LRU?",
+   "a": "<p>A hash map from key to node, and a doubly linked list ordered by recency.</p>"
+  },
+  {
+   "q": "Data structures for O(1) LFU?",
+   "a": "<p>Key to value and frequency, frequency to keys in recency order, and the minimum frequency.</p>"
+  },
+  {
+   "q": "Why is plain LRU bad for scans?",
+   "a": "<p>One pass of one-off keys pushes every hot key to the tail and evicts it.</p>"
+  },
+  {
+   "q": "What two parts make W-TinyLFU?",
+   "a": "<p>A small LRU admission window and a segmented LRU main area, with a Count-Min Sketch of aged frequencies deciding admission into the main area.</p>"
+  },
+  {
+   "q": "How does Redis approximate LRU?",
+   "a": "<p>A 24-bit clock per object, sampling a few keys (maxmemory-samples, default 5) and a pool of eviction candidates.</p>"
+  },
+  {
+   "q": "Effective latency formula?",
+   "a": "<p>hit x cache_latency + (1 - hit) x miss_latency. Misses dominate, so a few points of hit rate matter.</p>"
+  }
+ ]
+}

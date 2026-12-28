@@ -1,0 +1,535 @@
+{
+ "id": "sd-consensus-raft-leader-election-v1",
+ "title": "Consensus with Raft: terms, elections, log matching and commit",
+ "kind": "system-design",
+ "level": "hard",
+ "category": "04-distributed-systems-core",
+ "minutes": 80,
+ "learner": "cloud engineer on a storage team, strong in distributed systems and file systems, codes Java; preparing for L5/SD3 and wanting to understand Raft deeply enough to reason about etcd, KRaft and ZooKeeper behaviour in production",
+ "why": "<p>A metadata service (who is the HDFS NameNode leader, which broker owns partition 7, what is the config version) must stay correct when machines crash and networks split. Primary-backup with a manual failover gets <b>split brain</b>: two primaries both accept writes. Consensus gives a replicated log that a majority agrees on, so any majority can elect a leader and no two leaders can commit conflicting entries.</p><p>Raft (Ongaro and Ousterhout, 2014) splits the problem into leader election, log replication and safety, and is what etcd, Consul, CockroachDB ranges, TiKV and Kafka's KRaft controller run. ZooKeeper runs Zab, a close relative. This lesson builds the three rules that hold the whole thing together: <b>one vote per term with the election restriction</b>, <b>the AppendEntries consistency check</b>, and <b>the current-term commit rule</b>.</p>",
+ "analogy": "<p>A journaling file system with a mirrored journal on five disks: a transaction is durable once a majority of the journals have it, and on recovery you replay the longest journal that a majority agrees on. It breaks down because disks do not vote or race each other to become 'the' journal writer, and a disk never comes back claiming to be primary after a partition. Raft's terms exist to handle exactly that stale-leader problem.</p>",
+ "steps": [
+  {
+   "title": "Why a majority, and why terms",
+   "body": "<p>With N = 2f + 1 servers, any two majorities overlap in at least one server. That overlap is how information survives: a committed entry is on a majority, and any future leader needs votes from a majority, so at least one voter has the entry.</p><p>A <b>term</b> is a logical epoch number. Each term has at most one leader. Every RPC carries the sender's term; a server that sees a higher term adopts it and becomes a follower; a request with a lower term is rejected. This fences old leaders: a leader that was partitioned away still thinks it is leader, but every write it sends is rejected once a node with a newer term answers.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "stateDiagram-v2\n [*] --> Follower\n Follower --> Candidate: election timeout, term+1, vote self\n Candidate --> Leader: votes from majority\n Candidate --> Follower: sees higher term or AppendEntries from current leader\n Candidate --> Candidate: split vote, timeout, term+1\n Leader --> Follower: sees higher term"
+   },
+   "check": {
+    "q": "A 5-node Raft cluster splits into {A, B} and {C, D, E}. A was leader in term 3. Which statements are true?",
+    "options": [
+     "A keeps acting as leader but cannot commit new entries",
+     "{C, D, E} can elect a leader in term 4 and commit",
+     "When the partition heals, A steps down as soon as it sees term 4",
+     "A 6-node cluster would tolerate more failures than this 5-node one",
+     "Clients writing to A get success responses for writes that are later lost"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "A cannot reach a majority (3 of 5), so nothing it appends commits. The majority side times out, elects a term-4 leader and commits. Any RPC carrying term 4 makes A step down. A 6-node cluster needs 4 for a majority, so it still tolerates only 2 failures. A only acknowledges a write after commit, so clients see timeouts, not false successes, and those uncommitted entries are later overwritten."
+   }
+  },
+  {
+   "title": "Leader election and the election restriction",
+   "body": "<p>A follower that hears nothing for a randomized timeout (150 to 300 ms in the paper; etcd defaults to a 100 ms heartbeat and 1000 ms election timeout) increments its term, votes for itself and sends RequestVote. A server grants at most <b>one vote per term</b> (persisted to disk before replying), and only if the candidate's log is <b>at least as up to date</b> as its own: higher last term wins; same last term, longer log wins.</p><p>That restriction is what makes a new leader already hold every committed entry, so Raft never needs to copy entries <i>to</i> a leader. Randomized timeouts make split votes rare.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "S1 [1,1,2]",
+       "S2 [1,1,2,2]",
+       "S3 [1,1]",
+       "S4 [1,1,2,2]",
+       "S5 [1,1,2,3]"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "candidate": 2
+      },
+      "state": "S3 times out: term 4, last (idx 2, term 1)",
+      "note": "Every other server has a newer last term or a longer log. S3 gets only its own vote."
+     },
+     {
+      "cells": [
+       "S1 [1,1,2]",
+       "S2 [1,1,2,2]",
+       "S3 [1,1]",
+       "S4 [1,1,2,2]",
+       "S5 [1,1,2,3]"
+      ],
+      "hot": [
+       4
+      ],
+      "pointers": {
+       "candidate": 4
+      },
+      "state": "S5 times out: term 5, last (idx 4, term 3)",
+      "note": "Last term 3 beats every other last term (2 or 1), so S1..S4 can all grant."
+     },
+     {
+      "cells": [
+       "S1 [1,1,2]",
+       "S2 [1,1,2,2]",
+       "S3 [1,1]",
+       "S4 [1,1,2,2]",
+       "S5 [1,1,2,3]"
+      ],
+      "hot": [
+       1,
+       3
+      ],
+      "pointers": {
+       "candidate": 1
+      },
+      "state": "Instead S2 times out first: term 5, last (idx 4, term 2)",
+      "note": "S5 refuses (its last term 3 is newer). S1, S3, S4 grant: majority of 4. Either S2 or S5 could win depending on timing."
+     }
+    ]
+   },
+   "check": {
+    "q": "Voter V has log terms [1, 2, 2] and has not voted in term 7. Candidate C asks for a vote in term 7 with lastLogIndex 5, lastLogTerm 1. Which statements are true?",
+    "options": [
+     "V grants: C's log is longer",
+     "V refuses: V's last term 2 is newer than C's last term 1",
+     "V adopts term 7 even though it refuses",
+     "V must persist currentTerm and votedFor before replying to any vote it grants",
+     "If V refuses, C has to wait for V to change its mind before it can win"
+    ],
+    "answer": [
+     1,
+     2,
+     3
+    ],
+    "why": "Up-to-date compares last term first, so 2 beats 1 regardless of length. Seeing term 7 makes V adopt it. Vote and term are persisted so a reboot cannot double-vote. C can still win with votes from other servers; it never needs V specifically."
+   }
+  },
+  {
+   "title": "Log replication and the log matching property",
+   "body": "<p>The leader appends a client command to its log, then sends <code>AppendEntries(term, prevLogIndex, prevLogTerm, entries[], leaderCommit)</code>. The follower accepts only if its entry at <code>prevLogIndex</code> has term <code>prevLogTerm</code>. On rejection, the leader decrements <code>nextIndex</code> for that follower and retries (or jumps back by a term using a conflict hint).</p><p><b>Log matching property:</b> if two logs have an entry with the same index and term, they hold the same command there and are identical in all earlier entries. Induction: a leader creates at most one entry per index per term, and the consistency check makes every append extend a matching prefix.</p><p>On a conflict, the follower deletes the conflicting entry and <b>everything after it</b>, then appends. It must not truncate when entries merely repeat, because a delayed old RPC could otherwise erase newer entries the follower already acknowledged.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "1",
+       "1",
+       "2",
+       "2",
+       "2"
+      ],
+      "hot": [],
+      "pointers": {
+       "prev": 1
+      },
+      "state": "follower terms; leader (term 3) sends prev=(2,1), entries [3]",
+      "note": "Index 2 has term 1: the consistency check passes."
+     },
+     {
+      "cells": [
+       "1",
+       "1",
+       "2",
+       "2",
+       "2"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "idx": 2
+      },
+      "state": "compare index 3: follower 2 vs leader 3",
+      "note": "Different term at the same index: conflict. These term-2 entries were never committed."
+     },
+     {
+      "cells": [
+       "1",
+       "1",
+       "3"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "idx": 2
+      },
+      "state": "truncate from index 3, append 3",
+      "note": "Follower now matches the leader's prefix exactly."
+     }
+    ]
+   },
+   "check": {
+    "q": "Follower log terms [1, 2, 2, 2]. A delayed AppendEntries from the current leader arrives: prevLogIndex 1, prevLogTerm 1, entries [2], leaderCommit 0. What should the follower do?",
+    "options": [
+     "Truncate to [1, 2] because the RPC only carried one entry",
+     "Reply success and leave the log as [1, 2, 2, 2]",
+     "Reply failure because the log is longer than prevLogIndex + 1",
+     "Replace the whole log with the leader's entries",
+     "Reply success but set commitIndex to 4"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "Index 2 already has term 2, so there is no conflict and nothing to truncate. Truncating would discard entries 3 and 4 that the follower may already have acknowledged and the leader may have counted toward commit. Extra entries are not a failure. The leader never replaces whole logs. commitIndex is min(leaderCommit, last new index) = 0, so it stays."
+   }
+  },
+  {
+   "title": "The commit rule and Figure 8",
+   "body": "<p>The leader tracks <code>matchIndex</code> per follower. An entry is <b>committed</b> once it is stored on a majority <i>and</i> the leader has committed an entry from its <b>own current term</b> at or after it. A leader never commits an entry from an older term just by counting replicas.</p><p>Why (the paper's Figure 8): a term-2 entry can sit on a majority, then a leader with a term-3 entry from another branch can still win an election (its last term 3 beats 2) and overwrite it. Once the current leader gets a current-term entry on a majority, any future leader must have that entry, and by log matching everything before it.</p><p>Followers learn the commit index from <code>leaderCommit</code> and apply entries to the state machine in order.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n participant L as Leader term 4\n participant F1\n participant F2\n participant F3\n participant F4\n L->>F1: append idx 2 (term 2), idx 3 (term 4)\n L->>F2: append idx 2, idx 3\n F1-->>L: match 3\n F2-->>L: match 3\n Note over L: idx 3 (term 4) on 3 of 5 so commit 3, and with it idx 2\n L->>F3: heartbeat leaderCommit=3"
+   },
+   "check": {
+    "q": "5 servers, leader in term 4. Leader log terms [1, 2, 4]. matchIndex including the leader: [3, 2, 2, 1, 1]. Which statements are true?",
+    "options": [
+     "Index 2 (term 2) is on a majority, so the leader may mark it committed now",
+     "commitIndex stays where it was",
+     "Once two more servers reach index 3, indexes 2 and 3 commit together",
+     "A server whose last log term is 3 could still win a later election and overwrite index 2",
+     "The leader should rewrite index 2 with term 4 so it can be counted"
+    ],
+    "answer": [
+     1,
+     2,
+     3
+    ],
+    "why": "Index 2 is on 3 servers but it is from term 2, so it cannot commit by counting; commitIndex stays. When the term-4 entry at index 3 reaches a majority, it commits along with everything before it. A server holding a term-3 entry at index 2 is 'more up to date' than logs ending in term 2, so it could win and overwrite: that is Figure 8. Leaders never rewrite their own entries' terms."
+   }
+  },
+  {
+   "title": "How real systems do it: etcd, KRaft and ZooKeeper Zab",
+   "body": "<p><b>etcd</b> (etcd-io/raft library): the library is a pure state machine; the application does networking and storage (WAL + snapshots). Extras beyond the paper: <b>PreVote</b> (a candidate first asks 'would you vote for me?' without bumping terms, so a flapping node cannot disrupt a healthy leader), <b>CheckQuorum</b> (a leader steps down if it has not heard from a majority recently), and <b>ReadIndex</b> linearizable reads (record commitIndex, confirm leadership with a heartbeat round, wait until applied, then read locally), with optional lease-based reads that rely on bounded clock drift.</p><p><b>Kafka KRaft</b> replaces ZooKeeper with a Raft-based metadata quorum among controllers; brokers fetch the metadata log (pull, not push).</p><p><b>ZooKeeper Zab</b>: a 64-bit <code>zxid</code> = epoch (high 32 bits) + counter (low 32 bits), the epoch playing the role of a term. Leader election picks the server with the highest (epoch, zxid, then id); a <b>synchronization</b> phase brings followers in line with the new leader (DIFF, TRUNC or SNAP) before it serves writes. Writes are a two-phase proposal and commit at majority. Reads are served by whatever server the client is connected to, so they can be stale; a client calls <code>sync()</code> first when it needs the latest. Raft and Zab both give one primary-ordered log; Zab's design centres on primary-order for a state machine that applies idempotent state updates, and its recovery syncs followers from the leader.</p>",
+   "check": {
+    "q": "Which statements about production systems are true?",
+    "options": [
+     "A ZooKeeper read served by a follower can return data older than a write another client already saw acknowledged",
+     "etcd's PreVote stops a node that was partitioned and kept incrementing its term from forcing the healthy leader to step down",
+     "Zab's zxid packs the epoch in the high 32 bits so a newer epoch always compares larger",
+     "etcd's ReadIndex reads need a heartbeat round to confirm leadership but no log append",
+     "Kafka KRaft controllers push every metadata change to every broker via ZooKeeper watches"
+    ],
+    "answer": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "why": "ZooKeeper reads are local to the connected server, so they can lag; sync() fixes that. With PreVote a rejoining node cannot win a pre-vote and never bumps its term, so it cannot disrupt the leader. High-bit epoch makes zxid comparison respect epochs. ReadIndex confirms leadership via heartbeats, not a log entry. KRaft removed ZooKeeper; brokers fetch the metadata log from the controller quorum."
+   }
+  },
+  {
+   "title": "Edge cases and trade-offs",
+   "body": "<ul><li><b>Membership change</b>: switching configurations directly can create two disjoint majorities. Raft uses joint consensus (C_old,new needs majorities of both) or single-server changes; etcd adds <b>learners</b> (non-voting) to catch up a new node before promoting it.</li><li><b>Log growth</b>: snapshots plus InstallSnapshot for lagging followers; compaction must not drop entries a slow follower still needs without a snapshot.</li><li><b>Latency</b>: every write is at least one round trip to a majority plus an fsync on each. Batching and pipelining amortize both.</li><li><b>Liveness</b> needs broadcastTime ≪ electionTimeout ≪ MTBF. A GC pause longer than the election timeout causes needless elections.</li><li><b>Disk lies</b>: if fsync is skipped, a node can forget its vote after a crash and vote twice in a term.</li></ul>",
+   "check": {
+    "q": "A 3-node etcd cluster in one region has p99 write latency of 40 ms. Disk fsync p99 is 35 ms; network RTT is 0.5 ms. Which changes would most likely lower write latency?",
+    "options": [
+     "Moving the WAL to faster disks (NVMe) on all members",
+     "Adding two more voting members",
+     "Raising the election timeout",
+     "Disabling fsync on followers",
+     "Batching proposals so one fsync covers many entries"
+    ],
+    "answer": [
+     0,
+     4
+    ],
+    "why": "fsync dominates, so faster disks and batching (more entries per fsync) help. Two more voters make the majority 3 of 5, and you now wait for the third fastest disk of five, which is no faster and often slower. Election timeout affects failover, not steady-state writes. Skipping fsync breaks safety: a crashed node can lose acknowledged entries or votes."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements for a coordination service",
+   "prompt": "<p>You are building a small metadata/coordination store (like etcd) used for leader election, config and service discovery. State requirements and the guarantees you will give.</p>",
+   "hints": [
+    "Linearizable writes? Reads?",
+    "How many failures, and what about whole-zone loss?"
+   ],
+   "reference": "<p>Functional: put/get/delete, compare-and-swap, watches, leases with TTL for leader election. Guarantees: linearizable writes and (by default) linearizable reads; serializable (possibly stale) reads as an opt-in. Non-functional: tolerate 1 node or 1 zone loss (3 nodes in 3 zones) or 2 (5 nodes); a few thousand writes/s; data set fits in memory (a few GB). Rejected: leaderless quorum store (Dynamo-style), because CAS and leader election need a single linearizable order.</p>",
+   "rubric": [
+    "states linearizability for writes and the read options",
+    "states failure tolerance in terms of 2f+1",
+    "small data set and modest write rate stated",
+    "rejects a leaderless design with a reason"
+   ]
+  },
+  {
+   "title": "Capacity and latency estimate",
+   "prompt": "<p>Estimate the write throughput ceiling and latency for 5 nodes across 3 zones (RTT 1 ms between zones), fsync 2 ms on NVMe, 1 KB entries.</p>",
+   "hints": [
+    "One write = leader fsync in parallel with one RTT to followers and their fsync.",
+    "Batching changes throughput more than latency."
+   ],
+   "reference": "<p>Latency ≈ max(leader fsync, RTT + follower fsync) ≈ 1 + 2 = 3 ms plus apply, so about 3 to 5 ms. Without batching, sequential fsyncs give ~500 writes/s per fsync stream; batching 100 entries per fsync gives ~50k/s of 1 KB = 50 MB/s, which approaches the leader's NIC/disk share. Snapshot every 10k to 100k entries to bound log replay. Read path via ReadIndex: one heartbeat round ≈ 1 ms.</p>",
+   "rubric": [
+    "latency combines RTT and fsync, majority wait",
+    "shows how batching changes throughput with arithmetic",
+    "mentions snapshot frequency",
+    "estimates read cost for linearizable reads"
+   ]
+  },
+  {
+   "title": "RPCs and persistent state",
+   "prompt": "<p>Define the Raft RPCs and exactly which state must be persisted before replying.</p>",
+   "hints": [
+    "Three things are persistent in the paper.",
+    "What goes in the AppendEntries reply to speed up backtracking?"
+   ],
+   "reference": "<p>Persistent: <code>currentTerm</code>, <code>votedFor</code>, <code>log[]</code> (fsync before replying). Volatile: commitIndex, lastApplied; leader: nextIndex[], matchIndex[]. RequestVote(term, candidateId, lastLogIndex, lastLogTerm) → (term, voteGranted). AppendEntries(term, leaderId, prevLogIndex, prevLogTerm, entries[], leaderCommit) → (term, success, conflictTerm, conflictIndex). InstallSnapshot for lagging followers. Rejected: persisting commitIndex synchronously, because it can always be recovered from a majority.</p>",
+   "rubric": [
+    "lists the three persistent fields",
+    "fsync before replying",
+    "RPC fields complete",
+    "conflict hint for fast backtracking"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Draw the components of one node and the write and read paths.</p>",
+   "hints": [
+    "Separate consensus, WAL, state machine and snapshotter.",
+    "Where do watches fire?"
+   ],
+   "reference": "<p>Node: gRPC API → Raft module (election, replication) → WAL (append + fsync) → apply loop → MVCC key-value state machine (B-tree index over a key-value store) → watch hub. Write: client → leader proposes → replicate → commit at majority → apply in order → reply and fire watches. Read: ReadIndex (or lease read) then local read once applied ≥ readIndex. Followers forward writes to the leader. Snapshotter periodically saves state and truncates the WAL.</p>",
+   "rubric": [
+    "apply happens only after commit and in log order",
+    "linearizable read path described",
+    "watch notification after apply",
+    "snapshot and WAL truncation"
+   ]
+  },
+  {
+   "title": "Deep dive: safety of leader election plus commit",
+   "prompt": "<p>Prove informally that a committed entry appears in every future leader's log (Leader Completeness), using the election restriction and the commit rule.</p>",
+   "hints": [
+    "Committed means current-term entry on a majority.",
+    "Overlap of majorities gives a voter that has it."
+   ],
+   "reference": "<p>Suppose entry e at index i is committed in term T, so it is on a majority M and was created in T (or precedes such an entry). A future candidate needs a majority V; M ∩ V contains a voter v that has e. v only votes if the candidate's log is at least as up to date: either its last term is greater than v's (and a leader of that later term must have received e, by induction, because it too was elected by a majority overlapping M) or the same term and at least as long (so by log matching it contains v's prefix, including e). The current-term requirement is what closes the Figure 8 gap: counting older-term replicas does not survive a competing branch with a higher last term.</p>",
+   "rubric": [
+    "uses majority intersection",
+    "uses the up-to-date comparison by last term then length",
+    "explains the role of the current-term commit rule",
+    "references log matching for prefixes"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>Handle: leader crash mid-replication, a partitioned old leader, a slow disk on one follower, a node returning after days offline, and a membership change.</p>",
+   "hints": [
+    "What does the old leader's client see?",
+    "PreVote and CheckQuorum.",
+    "Snapshots."
+   ],
+   "reference": "<p>Leader crash: uncommitted entries may be kept or overwritten by the new leader; clients retry with idempotency keys because they cannot know. Old leader: cannot commit; CheckQuorum makes it step down; lease-based reads must expire before the new leader's lease starts. Slow follower: the majority proceeds; pipeline/backoff for that follower. Long-offline node: leader's log was compacted, so it sends InstallSnapshot; PreVote stops the returning node's inflated term from disrupting the cluster. Membership: add as learner, wait until caught up, promote one server at a time (or joint consensus).</p>",
+   "rubric": [
+    "clients retry with idempotency because outcome is unknown",
+    "old leader cannot commit; stale reads guarded",
+    "InstallSnapshot for far-behind node",
+    "PreVote and safe membership change"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why must a follower persist votedFor before replying to RequestVote?",
+   "rubric": [
+    "crash after voting then reboot",
+    "could vote for a second candidate in the same term",
+    "two leaders in one term",
+    "breaks election safety"
+   ],
+   "model": "<p>If the vote lived only in memory, a follower could vote for A, crash, restart and vote for B in the same term. With 5 nodes, A and B could each gather 3 votes using that one follower twice, producing two leaders in one term and two different entries at the same index and term, which breaks log matching.</p>"
+  },
+  {
+   "q": "What breaks if a follower truncates its log on every AppendEntries to exactly prevLogIndex + entries.length?",
+   "rubric": [
+    "reordered or delayed RPCs",
+    "drops entries already acknowledged",
+    "leader counted them in matchIndex",
+    "committed entries could be lost"
+   ],
+   "model": "<p>RPCs can be delayed and reordered. An old, shorter AppendEntries arriving after a newer one would cut off entries the follower already acknowledged. The leader may have used that acknowledgement to commit. If the follower then is part of the next majority, a committed entry could vanish. Truncate only on a real term conflict.</p>"
+  },
+  {
+   "q": "When would you not put a Raft group in the data path, and use something else?",
+   "rubric": [
+    "throughput bounded by one leader per group",
+    "cross-region latency per write",
+    "need for availability during partition (AP store)",
+    "use sharding into many groups or leaderless quorum or async replication"
+   ],
+   "model": "<p>One Raft group serializes all writes through one leader, with a majority round trip each. For large data sets you shard into many groups (CockroachDB ranges, TiKV regions). For always-writable workloads that tolerate conflicts (carts, likes) a leaderless Dynamo-style quorum with vector clocks or CRDTs is cheaper. For bulk logs Kafka uses ISR replication with a controller that is itself Raft. Use Raft for the metadata and the things that need a single order.</p>"
+  },
+  {
+   "q": "Compare Raft and ZooKeeper's Zab on how a new leader gets the right log.",
+   "rubric": [
+    "Raft: election restriction picks an up-to-date leader, then leader overwrites followers",
+    "Zab: elect highest zxid then sync phase (DIFF/TRUNC/SNAP)",
+    "both use epochs/terms to fence",
+    "both commit by majority"
+   ],
+   "model": "<p>Raft only lets an up-to-date candidate win, so the leader never needs entries from others; it then forces followers to match it via AppendEntries backtracking. Zab's election also prefers the highest (epoch, zxid), then runs an explicit synchronization phase where followers are sent a diff, told to truncate, or sent a snapshot before the leader starts proposing. Both fence stale leaders with a monotonically increasing epoch/term and commit at majority acknowledgement.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Implement the three safety rules of Raft for one node: <code>requestVote</code> (term handling, one vote per term, election restriction), <code>appendEntries</code> (consistency check on prevLogIndex/prevLogTerm, truncate only on conflict, idempotent for duplicates, commitIndex = min(leaderCommit, last new entry), never decreasing), and the leader's <code>leaderCommit</code> rule (majority match and current-term only). The log is 1-based with a sentinel at index 0. Needs Java 21.</p>",
+  "filename": "RaftCore.java",
+  "run": "java RaftCore.java",
+  "starter": "import java.util.*;\n\npublic class RaftCore {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // ---------- RequestVote ----------\n        Node n = new Node(5, 1, 1, 2, 2);          // currentTerm 5, log terms [1,1,2,2]\n        failed += check(\"vote: stale term rejected\", !n.requestVote(4, 7, 10, 9) && n.currentTerm == 5);\n        failed += check(\"vote: up-to-date candidate granted\", n.requestVote(5, 7, 4, 2) && n.votedFor == 7);\n        failed += check(\"vote: second candidate same term rejected\", !n.requestVote(5, 8, 9, 3));\n        failed += check(\"vote: same candidate retry granted (idempotent)\", n.requestVote(5, 7, 4, 2));\n        failed += check(\"vote: higher term clears vote and adopts term\", n.requestVote(6, 8, 4, 2) && n.currentTerm == 6 && n.votedFor == 8);\n        Node m = new Node(3, 1, 1, 3);             // last term 3, last index 3\n        failed += check(\"vote: longer log with older last term rejected\", !m.requestVote(4, 2, 10, 2) && m.currentTerm == 4 && m.votedFor == null);\n        failed += check(\"vote: shorter log with newer last term granted\", m.requestVote(4, 3, 1, 4));\n        Node e = new Node(0);\n        failed += check(\"vote: empty logs, first candidate granted\", e.requestVote(1, 1, 0, 0));\n        Node s = new Node(2, 1, 2);\n        failed += check(\"vote: same last term but shorter log rejected\", !s.requestVote(3, 9, 1, 2));\n\n        // ---------- AppendEntries ----------\n        Node f = new Node(1);\n        failed += check(\"append: heartbeat on empty log\", f.appendEntries(1, 0, 0, new long[]{}, 0) && f.lastIndex() == 0);\n        failed += check(\"append: stale leader rejected\", new Node(3).appendEntries(2, 0, 0, new long[]{2}, 0) == false);\n        Node g = new Node(2, 1, 1);\n        failed += check(\"append: prev index beyond end rejected\", !g.appendEntries(2, 5, 1, new long[]{2}, 0));\n        failed += check(\"append: prev term mismatch rejected\", !g.appendEntries(2, 2, 2, new long[]{2}, 0));\n        failed += check(\"append: matching prev appends\", g.appendEntries(2, 2, 1, new long[]{2, 2}, 0) && g.terms().equals(List.of(1L, 1L, 2L, 2L)));\n        Node h = new Node(3, 1, 1, 2, 2, 2);     // follower has stale term-2 tail\n        boolean ok = h.appendEntries(3, 2, 1, new long[]{3}, 0);\n        failed += check(\"append: conflicting entry truncates the tail\", ok && h.terms().equals(List.of(1L, 1L, 3L)));\n        Node d = new Node(2, 1, 2, 2, 2);\n        boolean ok2 = d.appendEntries(2, 1, 1, new long[]{2}, 0);   // delayed old RPC, entry already present\n        failed += check(\"append: duplicate/old RPC does not truncate later entries\", ok2 && d.terms().equals(List.of(1L, 2L, 2L, 2L)));\n        Node c = new Node(2, 1, 1, 1);\n        c.appendEntries(2, 3, 1, new long[]{2}, 10);\n        failed += check(\"append: commit = min(leaderCommit, last new entry)\", c.commitIndex == 4);\n        c.appendEntries(2, 1, 1, new long[]{}, 2);\n        failed += check(\"append: commit index never decreases\", c.commitIndex == 4);\n        Node t = new Node(1, 1);\n        t.appendEntries(4, 1, 1, new long[]{}, 0);\n        failed += check(\"append: newer term adopted, vote cleared\", t.currentTerm == 4 && t.votedFor == null);\n\n        // ---------- Leader commit rule ----------\n        // 5 nodes, leader term 4, leader log [1,2,4]; matchIndex includes leader itself.\n        long[] log = {1, 2, 4};\n        failed += check(\"commit: Figure 8 - old-term entry on majority not committed\",\n                leaderCommit(log, new int[]{3, 2, 2, 1, 1}, 4, 0) == 0);\n        failed += check(\"commit: current-term entry on majority commits everything before it\",\n                leaderCommit(log, new int[]{3, 3, 3, 1, 1}, 4, 0) == 3);\n        failed += check(\"commit: no majority, no change\", leaderCommit(new long[]{4, 4}, new int[]{2, 2, 0, 0, 0}, 4, 0) == 0);\n        failed += check(\"commit: single node cluster commits own entries\", leaderCommit(new long[]{1, 1}, new int[]{2}, 1, 0) == 2);\n        failed += check(\"commit: never goes below old commit\", leaderCommit(new long[]{1, 2}, new int[]{2, 0, 0}, 2, 1) == 1);\n        failed += check(\"commit: even cluster needs strict majority (3 of 4)\",\n                leaderCommit(new long[]{1, 1}, new int[]{2, 2, 0, 0}, 1, 0) == 0\n                        && leaderCommit(new long[]{1, 1}, new int[]{2, 2, 2, 0}, 1, 0) == 2);\n\n        // ---------- larger case ----------\n        int N = 20_000;\n        long[] big = new long[N];\n        for (int i = 0; i < N; i++) big[i] = 1 + i / 5000;   // terms 1..4\n        Node L = new Node(4);\n        boolean bok = L.appendEntries(4, 0, 0, big, 15_000);\n        long[] tail = new long[100];\n        Arrays.fill(tail, 5);\n        boolean bok2 = L.appendEntries(5, 15_000, 3, tail, 15_050);\n        failed += check(\"large: bulk append then truncate-and-replace\",\n                bok && bok2 && L.lastIndex() == 15_100 && L.termAt(15_000) == 3 && L.termAt(15_001) == 5 && L.commitIndex == 15_050);\n        int[] match = new int[7];\n        Arrays.fill(match, 15_100);\n        match[5] = 10; match[6] = 10;\n        long[] leaderLog = new long[15_100];\n        for (int i = 0; i < 15_100; i++) leaderLog[i] = L.termAt(i + 1);\n        failed += check(\"large: commit at majority match\", leaderCommit(leaderLog, match, 5, 0) == 15_100);\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    // One Raft node's persistent state plus commitIndex. Log is 1-based; index 0 is a sentinel with term 0.\n    static final class Node {\n        long currentTerm;\n        Integer votedFor = null;\n        final ArrayList<Long> log = new ArrayList<>();\n        int commitIndex = 0;\n\n        Node(long currentTerm, long... entryTerms) {\n            this.currentTerm = currentTerm;\n            log.add(0L);\n            for (long t : entryTerms) log.add(t);\n        }\n\n        int lastIndex() { return log.size() - 1; }\n        long termAt(int i) { return log.get(i); }\n        List<Long> terms() { return log.subList(1, log.size()); }\n\n        // Any RPC with a newer term: adopt it and forget the vote (step down to follower).\n        private void observeTerm(long term) {\n            if (term > currentTerm) {\n                currentTerm = term;\n                votedFor = null;\n            }\n        }\n\n        // RequestVote receiver. Returns true if the vote is granted.\n        boolean requestVote(long term, int candidateId, int lastLogIndex, long lastLogTerm) {\n            // TODO: term check, one vote per term, election restriction (log up-to-date)\n            return false;\n        }\n\n        // AppendEntries receiver. entries[i] is the term of the entry at prevLogIndex + 1 + i.\n        boolean appendEntries(long term, int prevLogIndex, long prevLogTerm, long[] entries, int leaderCommit) {\n            // TODO: term check, log-matching consistency check, truncate only on conflict, append, advance commit\n            return false;\n        }\n    }\n\n    // Leader commit rule. leaderLog[i] is the term of entry i+1. matchIndex has one slot per server,\n    // the leader's own slot included. Returns the new commitIndex: the largest N > oldCommit replicated\n    // on a strict majority whose entry is from currentTerm, else oldCommit.\n    static int leaderCommit(long[] leaderLog, int[] matchIndex, long currentTerm, int oldCommit) {\n        // TODO: majority-replicated index, and only entries from currentTerm commit by counting\n        return -1;\n    }\n}\n",
+  "solution": "import java.util.*;\n\npublic class RaftCore {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // ---------- RequestVote ----------\n        Node n = new Node(5, 1, 1, 2, 2);          // currentTerm 5, log terms [1,1,2,2]\n        failed += check(\"vote: stale term rejected\", !n.requestVote(4, 7, 10, 9) && n.currentTerm == 5);\n        failed += check(\"vote: up-to-date candidate granted\", n.requestVote(5, 7, 4, 2) && n.votedFor == 7);\n        failed += check(\"vote: second candidate same term rejected\", !n.requestVote(5, 8, 9, 3));\n        failed += check(\"vote: same candidate retry granted (idempotent)\", n.requestVote(5, 7, 4, 2));\n        failed += check(\"vote: higher term clears vote and adopts term\", n.requestVote(6, 8, 4, 2) && n.currentTerm == 6 && n.votedFor == 8);\n        Node m = new Node(3, 1, 1, 3);             // last term 3, last index 3\n        failed += check(\"vote: longer log with older last term rejected\", !m.requestVote(4, 2, 10, 2) && m.currentTerm == 4 && m.votedFor == null);\n        failed += check(\"vote: shorter log with newer last term granted\", m.requestVote(4, 3, 1, 4));\n        Node e = new Node(0);\n        failed += check(\"vote: empty logs, first candidate granted\", e.requestVote(1, 1, 0, 0));\n        Node s = new Node(2, 1, 2);\n        failed += check(\"vote: same last term but shorter log rejected\", !s.requestVote(3, 9, 1, 2));\n\n        // ---------- AppendEntries ----------\n        Node f = new Node(1);\n        failed += check(\"append: heartbeat on empty log\", f.appendEntries(1, 0, 0, new long[]{}, 0) && f.lastIndex() == 0);\n        failed += check(\"append: stale leader rejected\", new Node(3).appendEntries(2, 0, 0, new long[]{2}, 0) == false);\n        Node g = new Node(2, 1, 1);\n        failed += check(\"append: prev index beyond end rejected\", !g.appendEntries(2, 5, 1, new long[]{2}, 0));\n        failed += check(\"append: prev term mismatch rejected\", !g.appendEntries(2, 2, 2, new long[]{2}, 0));\n        failed += check(\"append: matching prev appends\", g.appendEntries(2, 2, 1, new long[]{2, 2}, 0) && g.terms().equals(List.of(1L, 1L, 2L, 2L)));\n        Node h = new Node(3, 1, 1, 2, 2, 2);     // follower has stale term-2 tail\n        boolean ok = h.appendEntries(3, 2, 1, new long[]{3}, 0);\n        failed += check(\"append: conflicting entry truncates the tail\", ok && h.terms().equals(List.of(1L, 1L, 3L)));\n        Node d = new Node(2, 1, 2, 2, 2);\n        boolean ok2 = d.appendEntries(2, 1, 1, new long[]{2}, 0);   // delayed old RPC, entry already present\n        failed += check(\"append: duplicate/old RPC does not truncate later entries\", ok2 && d.terms().equals(List.of(1L, 2L, 2L, 2L)));\n        Node c = new Node(2, 1, 1, 1);\n        c.appendEntries(2, 3, 1, new long[]{2}, 10);\n        failed += check(\"append: commit = min(leaderCommit, last new entry)\", c.commitIndex == 4);\n        c.appendEntries(2, 1, 1, new long[]{}, 2);\n        failed += check(\"append: commit index never decreases\", c.commitIndex == 4);\n        Node t = new Node(1, 1);\n        t.appendEntries(4, 1, 1, new long[]{}, 0);\n        failed += check(\"append: newer term adopted, vote cleared\", t.currentTerm == 4 && t.votedFor == null);\n\n        // ---------- Leader commit rule ----------\n        // 5 nodes, leader term 4, leader log [1,2,4]; matchIndex includes leader itself.\n        long[] log = {1, 2, 4};\n        failed += check(\"commit: Figure 8 - old-term entry on majority not committed\",\n                leaderCommit(log, new int[]{3, 2, 2, 1, 1}, 4, 0) == 0);\n        failed += check(\"commit: current-term entry on majority commits everything before it\",\n                leaderCommit(log, new int[]{3, 3, 3, 1, 1}, 4, 0) == 3);\n        failed += check(\"commit: no majority, no change\", leaderCommit(new long[]{4, 4}, new int[]{2, 2, 0, 0, 0}, 4, 0) == 0);\n        failed += check(\"commit: single node cluster commits own entries\", leaderCommit(new long[]{1, 1}, new int[]{2}, 1, 0) == 2);\n        failed += check(\"commit: never goes below old commit\", leaderCommit(new long[]{1, 2}, new int[]{2, 0, 0}, 2, 1) == 1);\n        failed += check(\"commit: even cluster needs strict majority (3 of 4)\",\n                leaderCommit(new long[]{1, 1}, new int[]{2, 2, 0, 0}, 1, 0) == 0\n                        && leaderCommit(new long[]{1, 1}, new int[]{2, 2, 2, 0}, 1, 0) == 2);\n\n        // ---------- larger case ----------\n        int N = 20_000;\n        long[] big = new long[N];\n        for (int i = 0; i < N; i++) big[i] = 1 + i / 5000;   // terms 1..4\n        Node L = new Node(4);\n        boolean bok = L.appendEntries(4, 0, 0, big, 15_000);\n        long[] tail = new long[100];\n        Arrays.fill(tail, 5);\n        boolean bok2 = L.appendEntries(5, 15_000, 3, tail, 15_050);\n        failed += check(\"large: bulk append then truncate-and-replace\",\n                bok && bok2 && L.lastIndex() == 15_100 && L.termAt(15_000) == 3 && L.termAt(15_001) == 5 && L.commitIndex == 15_050);\n        int[] match = new int[7];\n        Arrays.fill(match, 15_100);\n        match[5] = 10; match[6] = 10;\n        long[] leaderLog = new long[15_100];\n        for (int i = 0; i < 15_100; i++) leaderLog[i] = L.termAt(i + 1);\n        failed += check(\"large: commit at majority match\", leaderCommit(leaderLog, match, 5, 0) == 15_100);\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    // One Raft node's persistent state plus commitIndex. Log is 1-based; index 0 is a sentinel with term 0.\n    static final class Node {\n        long currentTerm;\n        Integer votedFor = null;\n        final ArrayList<Long> log = new ArrayList<>();\n        int commitIndex = 0;\n\n        Node(long currentTerm, long... entryTerms) {\n            this.currentTerm = currentTerm;\n            log.add(0L);\n            for (long t : entryTerms) log.add(t);\n        }\n\n        int lastIndex() { return log.size() - 1; }\n        long termAt(int i) { return log.get(i); }\n        List<Long> terms() { return log.subList(1, log.size()); }\n\n        // Any RPC with a newer term: adopt it and forget the vote (step down to follower).\n        private void observeTerm(long term) {\n            if (term > currentTerm) {\n                currentTerm = term;\n                votedFor = null;\n            }\n        }\n\n        // RequestVote receiver. Returns true if the vote is granted.\n        boolean requestVote(long term, int candidateId, int lastLogIndex, long lastLogTerm) {\n            if (term < currentTerm) return false;\n            observeTerm(term);\n            if (votedFor != null && votedFor != candidateId) return false;\n            long myLastTerm = termAt(lastIndex());\n            boolean upToDate = lastLogTerm > myLastTerm\n                    || (lastLogTerm == myLastTerm && lastLogIndex >= lastIndex());\n            if (!upToDate) return false;\n            votedFor = candidateId;\n            return true;\n        }\n\n        // AppendEntries receiver. entries[i] is the term of the entry at prevLogIndex + 1 + i.\n        boolean appendEntries(long term, int prevLogIndex, long prevLogTerm, long[] entries, int leaderCommit) {\n            if (term < currentTerm) return false;\n            observeTerm(term);\n            if (prevLogIndex > lastIndex() || termAt(prevLogIndex) != prevLogTerm) return false;\n            for (int i = 0; i < entries.length; i++) {\n                int idx = prevLogIndex + 1 + i;\n                if (idx <= lastIndex()) {\n                    if (termAt(idx) == entries[i]) continue;          // already have it\n                    log.subList(idx, log.size()).clear();             // conflict: drop it and everything after\n                }\n                log.add(entries[i]);\n            }\n            int lastNew = prevLogIndex + entries.length;\n            if (leaderCommit > commitIndex) commitIndex = Math.max(commitIndex, Math.min(leaderCommit, lastNew));\n            return true;\n        }\n    }\n\n    // Leader commit rule. leaderLog[i] is the term of entry i+1. matchIndex has one slot per server,\n    // the leader's own slot included. Returns the new commitIndex: the largest N > oldCommit replicated\n    // on a strict majority whose entry is from currentTerm, else oldCommit.\n    static int leaderCommit(long[] leaderLog, int[] matchIndex, long currentTerm, int oldCommit) {\n        int[] sorted = matchIndex.clone();\n        Arrays.sort(sorted);\n        int majority = matchIndex.length / 2 + 1;\n        int replicated = sorted[matchIndex.length - majority];   // highest index held by a majority\n        for (int idx = Math.min(replicated, leaderLog.length); idx > oldCommit; idx--) {\n            if (leaderLog[idx - 1] == currentTerm) return idx;\n            if (leaderLog[idx - 1] < currentTerm) break;          // older terms below; cannot commit by counting\n        }\n        return oldCommit;\n    }\n}\n",
+  "rubric": [
+   "rejects stale terms and adopts newer terms clearing votedFor",
+   "election restriction compares last term then length",
+   "appendEntries truncates only on a term conflict",
+   "commitIndex never decreases and is capped by last new entry",
+   "leader commits by counting only entries from its current term"
+  ]
+ },
+ "test": [
+  {
+   "q": "How many failures can a 7-node Raft cluster tolerate while still committing?",
+   "options": [
+    "2",
+    "4",
+    "6",
+    "3"
+   ],
+   "answer": 3,
+   "why": "Majority is 4, so 3 can fail."
+  },
+  {
+   "q": "Voter log ends (idx 10, term 4). Which candidate can get its vote (assuming it has not voted this term)?",
+   "options": [
+    "last (idx 12, term 3)",
+    "last (idx 9, term 4)",
+    "last (idx 3, term 5)",
+    "last (idx 10, term 3)"
+   ],
+   "answer": 2,
+   "why": "Higher last term wins regardless of length: term 5 beats 4. Same term needs index ≥ 10."
+  },
+  {
+   "q": "Follower has terms [1,1,1]. AppendEntries(prevLogIndex=4, prevLogTerm=2, …). Response?",
+   "options": [
+    "Success, pad with empty entries",
+    "Failure; follower starts an election",
+    "Failure; leader decrements nextIndex and retries",
+    "Success after truncating to 2"
+   ],
+   "answer": 2,
+   "why": "There is no entry at index 4, so the consistency check fails and the leader backs up."
+  },
+  {
+   "q": "What does etcd's PreVote prevent?",
+   "options": [
+    "Split votes",
+    "Stale reads from followers",
+    "Log divergence after a crash",
+    "A rejoining node with an inflated term forcing a healthy leader to step down"
+   ],
+   "answer": 3,
+   "why": "A pre-vote round must succeed before the term is incremented, so an isolated node that cannot win never disrupts the cluster with a higher term."
+  },
+  {
+   "q": "ZooKeeper zxid 0x0000000500000003 vs 0x0000000400000fff. Which is newer?",
+   "options": [
+    "The second, because its counter is larger",
+    "The first, because its epoch (5) is larger",
+    "They are concurrent",
+    "Cannot be compared"
+   ],
+   "answer": 1,
+   "why": "The epoch is in the high 32 bits, so epoch 5 beats epoch 4 whatever the counters are."
+  },
+  {
+   "q": "Which reads are linearizable? Select all that apply.",
+   "options": [
+    "etcd default (ReadIndex) reads",
+    "ZooKeeper read right after sync() on the same session",
+    "ZooKeeper read from a follower without sync()",
+    "etcd serializable reads served by any member"
+   ],
+   "answer": [
+    0,
+    1
+   ],
+   "why": "ReadIndex confirms leadership and waits for apply. sync() makes the server catch up with the leader before the following read (ZooKeeper's docs treat this as giving the latest, with caveats around leader changes). Plain ZooKeeper follower reads and etcd serializable reads may be stale."
+  },
+  {
+   "q": "Why is the election timeout randomized?",
+   "options": [
+    "To make simultaneous candidacies, and so split votes, unlikely",
+    "To spread disk writes",
+    "To defeat clock skew",
+    "To avoid needing persistent state"
+   ],
+   "answer": 0,
+   "why": "If all followers timed out together they would all vote for themselves forever. Randomization lets one usually win before others time out."
+  },
+  {
+   "q": "You add a new empty server to a 3-node cluster as a voter immediately. What is the risk?",
+   "options": [
+    "None, Raft handles it",
+    "Majority becomes 3 of 4, and the new node cannot ack until caught up, so one more failure stalls writes",
+    "The new node becomes leader with an empty log",
+    "Old entries are deleted"
+   ],
+   "answer": 1,
+   "why": "With 4 voters the majority is 3, and the new node cannot acknowledge entries until it has caught up, so all 3 old nodes must ack: the cluster now tolerates zero failures until catch-up. That is why etcd adds learners first. The empty node cannot win elections because of the election restriction."
+  },
+  {
+   "q": "A leader commits index 50 in term 6. Which must be true of every future leader?",
+   "options": [
+    "It was elected in term 6",
+    "Its log is exactly 50 entries long",
+    "It received a vote from the old leader",
+    "Its log contains the entry at index 50 from term 6"
+   ],
+   "answer": 3,
+   "why": "Leader Completeness: committed entries are in all future leaders' logs."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Raft election restriction?",
+   "a": "<p>Grant a vote only if the candidate's last log term is higher, or equal with lastLogIndex ≥ yours. Plus one vote per term.</p>"
+  },
+  {
+   "q": "AppendEntries consistency check?",
+   "a": "<p>Reject unless your entry at prevLogIndex has term prevLogTerm. On success, truncate only at the first conflicting entry, then append.</p>"
+  },
+  {
+   "q": "When does a Raft leader mark an entry committed?",
+   "a": "<p>When it is on a majority and it, or a later entry, is from the leader's current term.</p>"
+  },
+  {
+   "q": "Log matching property?",
+   "a": "<p>Same index and term in two logs ⇒ same command there and identical prefixes.</p>"
+  },
+  {
+   "q": "Three persistent fields in Raft?",
+   "a": "<p>currentTerm, votedFor, log[] (fsynced before replying).</p>"
+  },
+  {
+   "q": "How does etcd serve linearizable reads without a log write?",
+   "a": "<p>ReadIndex: note commitIndex, confirm leadership with a heartbeat majority, wait until applied, read locally.</p>"
+  },
+  {
+   "q": "Zab zxid layout?",
+   "a": "<p>64 bits: epoch in the high 32, per-epoch counter in the low 32.</p>"
+  },
+  {
+   "q": "Why add a new member as a learner first?",
+   "a": "<p>It catches up without counting toward the majority, so adding it does not reduce availability.</p>"
+  }
+ ]
+}

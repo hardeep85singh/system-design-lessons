@@ -1,0 +1,510 @@
+{
+ "id": "sd-distributed-cache-v1",
+ "title": "Design a Distributed Cache (Redis Cluster / Memcached at scale)",
+ "kind": "system-design",
+ "level": "hard",
+ "category": "07-design-problems",
+ "minutes": 75,
+ "learner": "cloud engineer on a MapR team, strong in distributed systems, large data, OS and file systems; codes Java/Go/C++/C; preparing for L5/SD3 at MANGO companies and building deep internals knowledge; angle: sharding schemes and resharding without downtime (Redis slots, MOVED/ASK), replication trade-offs, eviction internals, hot keys and stampedes (Facebook memcache leases)",
+ "why": "<p>A database read from SSD with a query plan costs around a millisecond; a read from RAM over the network costs around 100-200 µs, and the cache tier can take 10-100x the QPS per machine. At a million reads per second, a cache is the difference between a database fleet of hundreds and a few dozen.</p><p>But once the data does not fit one box, every simple idea breaks: <code>hash(key) % N</code> reshuffles almost everything when N changes; one celebrity key melts one shard; an expired popular key sends ten thousand identical queries to the database in the same millisecond; and a replica that lags by one write serves stale data forever if nothing expires it. A distributed cache is about placement, movement, memory management and failure, not about a hash map.</p>",
+ "analogy": "<p>The OS page cache. Hot file blocks live in RAM in front of a slow disk, the kernel evicts with an approximate LRU (active and inactive lists, not a perfect ordering), and writes can be write-through or write-back.</p><p>Where it breaks: the page cache sits on one machine with the disk and the kernel sees every write, so invalidation is automatic. A distributed cache sits on other machines and the database does not tell it anything unless you build that channel. Coherence, which the kernel gets for free, is your biggest problem.</p>",
+ "steps": [
+  {
+   "title": "Placing keys: why modulo hashing fails",
+   "body": "<p>The first idea: node = <code>hash(key) % N</code>. Perfect balance, one line of code. Now add a node because memory is full.</p><p>A key stays put only if <code>hash % N == hash % (N+1)</code>, which holds for about 1 in N+1 keys. Going from 10 to 11 nodes moves about 10/11 ≈ 91 % of keys. For a cache, a moved key is a miss, so the database suddenly sees ~91 % of the read traffic it was shielded from. That is an outage, caused by adding capacity.</p><p>Two fixes keep movement proportional to the change:</p><ul><li><b>Consistent hashing:</b> nodes own arcs of a hash ring; adding one node takes about 1/(N+1) of keys, from its neighbours. Virtual nodes smooth the spread. (Memcached clients with ketama do this.)</li><li><b>Fixed slots:</b> hash keys into a fixed number of slots that never changes (Redis Cluster: 16,384), and map slots to nodes in a table. Rebalancing moves whole slots, chosen explicitly. The key-to-slot function never changes, only the slot-to-node table.</li></ul>",
+   "check": {
+    "q": "A 10-node cache with <code>hash % N</code> serves 1 M reads/s at a 95 % hit rate. You add an 11th node. Which statements are true?",
+    "options": [
+     "About 91 % of keys now map to a different node, so the hit rate collapses until they are refilled",
+     "Database read load jumps from about 50 K/s towards about 900 K/s or more",
+     "With consistent hashing, roughly 1/11 of keys would move",
+     "With Redis-style fixed slots, the key-to-slot mapping changes when you add the node",
+     "Removing a node with modulo hashing is cheap, because only that node's keys move"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "Under modulo, a key keeps its node with probability about 1/(N+1), so ~10/11 move. Misses were 5 % of 1 M = 50 K/s; with ~91 % of keys misplaced, most reads miss and hit the DB (around 900 K/s). Consistent hashing moves about 1/(N+1). With slots, the key-to-slot function is fixed forever; only the slot-to-node table changes. Removing a node under modulo also changes N, so it reshuffles almost everything, not just the departed node's keys."
+   }
+  },
+  {
+   "title": "Who does the routing: client, proxy or server",
+   "body": "<p>Somebody must turn a key into a node address.</p><ul><li><b>Client-side (smart client):</b> the library hashes and connects straight to the node. One network hop, but every client in every language must agree on the hash and the membership list. Classic Memcached: servers know nothing about each other.</li><li><b>Proxy:</b> clients talk to a proxy that routes (twemproxy, Facebook's mcrouter, Envoy's Redis proxy). Thin clients, one place for pooling, retries and replication policy; costs an extra hop and a fleet to run. Facebook used mcrouter to batch, route and replicate memcache traffic.</li><li><b>Server-assisted:</b> any node accepts a request and either serves it or tells the client where to go. Redis Cluster replies <code>MOVED slot host:port</code>; smart clients cache the slot table and refresh it on MOVED, so steady state is one hop with no proxy.</li></ul>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  subgraph A[\"client-side (Memcached + ketama)\"]\n    C1[\"app + lib: hash ring\"] --> M1[\"mc 1\"]\n    C1 --> M2[\"mc 2\"]\n  end\n  subgraph B[\"proxy (mcrouter / twemproxy)\"]\n    C2[\"app\"] --> P[\"proxy: route, pool, replicate\"] --> M3[\"node\"]\n    P --> M4[\"node\"]\n  end\n  subgraph Cc[\"server-assisted (Redis Cluster)\"]\n    C3[\"app + slot table\"] -->|\"GET k\"| R1[\"node A\"]\n    R1 -.->|\"MOVED 3999 B\"| C3\n    C3 --> R2[\"node B\"]\n  end"
+   },
+   "check": {
+    "q": "Your org has services in Java, Go, Python and Node, and wants to change sharding and replication policy without redeploying apps. Which statements are true?",
+    "options": [
+     "A proxy tier centralises routing policy, so changes do not need client redeploys",
+     "A proxy adds a network hop and becomes a fleet you must make highly available",
+     "Client-side hashing is risky here, because four libraries must hash and order nodes identically or the same key goes to different nodes",
+     "Redis Cluster's MOVED redirect means clients never need to know the topology at all",
+     "A proxy removes the need for consistent hashing or slots"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "Proxies put policy in one place (that is why Facebook built mcrouter) at the cost of a hop and another tier to operate. Client-side hashing across languages is a real source of split-brain-like misses when implementations differ. Redis Cluster clients still keep a slot table; MOVED only corrects a stale one, and a client that ignored topology would redirect on most requests. The proxy itself still needs a placement scheme; it just hides it from apps."
+   }
+  },
+  {
+   "title": "How real systems do it: Redis Cluster",
+   "body": "<ul><li><b>Slots:</b> <code>CRC16(key) mod 16384</code>. If the key contains <code>{...}</code> with something inside, only that part is hashed: <code>{user:42}:cart</code> and <code>{user:42}:wishlist</code> share a slot, so multi-key commands and transactions on them work. Cross-slot multi-key commands are rejected.</li><li><b>Why 16,384:</b> each node's heartbeat carries a bitmap of its slots; 16,384 bits is 2 KB. The Redis author judged 65,536 (8 KB) too heavy per heartbeat, and 16,384 is enough for the recommended cluster sizes of up to about 1,000 masters.</li><li><b>Cluster bus:</b> nodes gossip on port + 10,000 (ping/pong with slot bitmaps and views of other nodes). A master is marked failing when a majority of masters agree; its replicas then run an election (with a config epoch, like a Raft term) and the winner takes the slots.</li><li><b>Resharding a slot from A to B:</b> mark A <i>MIGRATING</i> and B <i>IMPORTING</i>, then move keys in batches with <code>MIGRATE</code>. During that window A serves keys it still has and answers <code>ASK B</code> for keys it does not; B serves the slot only to clients that first send <code>ASKING</code>. ASK is one-shot: the client must not update its slot table. When done, the slot is assigned to B and A answers <code>MOVED</code>.</li><li><b>Replication is asynchronous:</b> the master acknowledges before replicas have the write. If it dies right after, a promoted replica lacks it: acknowledged writes can be lost. <code>WAIT n</code> narrows the window but does not make Redis Cluster strongly consistent.</li></ul>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n  participant C as client\n  participant A as node A (slot 42 MIGRATING)\n  participant B as node B (slot 42 IMPORTING)\n  C->>A: GET k (table says A)\n  A-->>C: ASK 42 B (k already moved)\n  C->>B: ASKING\n  C->>B: GET k\n  B-->>C: value\n  Note over C: table still says A for slot 42\n  Note over A,B: migration ends: slot 42 -> B\n  C->>A: GET k\n  A-->>C: MOVED 42 B\n  Note over C: table updated: slot 42 -> B"
+   },
+   "check": {
+    "q": "Why must a client <b>not</b> update its slot table when it receives ASK, while it must update it on MOVED?",
+    "options": [
+     "ASK only covers keys already migrated; the slot still belongs to the source, which keeps serving every key it has not moved yet",
+     "ASK is sent only for read commands",
+     "Updating on ASK would be correct but slower",
+     "MOVED is advisory and may be ignored",
+     "ASK means the target node is down"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "Only the first is right. During migration the slot is split between two nodes; the source is still the owner and holds the keys not yet moved. Pointing the whole slot at the target early would send requests for unmoved keys to a node that refuses them without ASKING, so you would get MOVED back to the source and ping-pong. ASK applies to writes too (new keys go to the target). Ignoring MOVED means a redirect on every request. ASK means the key lives on a healthy target, not that it is down."
+   }
+  },
+  {
+   "title": "Memory: eviction and expiry internals",
+   "body": "<p><b>Redis eviction is approximate.</b> A perfect LRU needs a linked list with two pointers per key and a list update on every read. Redis instead keeps a 24-bit clock per object and, when memory is over <code>maxmemory</code>, samples a few keys (<code>maxmemory-samples</code>, default 5), keeps the best candidates in a small pool and evicts the one idle longest. Close to real LRU at a fraction of the memory. Since 4.0, <b>LFU</b> reuses those 24 bits for a logarithmic access counter that decays over time, which suits caches where frequency beats recency. Policies: <code>noeviction</code> (the default; writes fail when full), <code>allkeys-lru</code>, <code>allkeys-lfu</code>, <code>volatile-*</code> (only keys with a TTL).</p><p><b>Expiry</b> is lazy (checked when a key is read) plus an active cycle that samples keys with TTLs and repeats while many sampled keys are expired, so dead keys do not sit in memory forever.</p><p><b>Memcached</b> uses a <b>slab allocator</b>: memory is cut into 1 MB pages assigned to size classes growing by a factor of 1.25; each class has its own LRU (segmented into hot, warm and cold in modern versions). No fragmentation from malloc, but <i>calcification</i>: if the value-size mix shifts, pages stuck in the old classes cannot serve the new sizes until rebalanced.</p><p>Trace of one sampled eviction:</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "a:3s",
+       "b:40s",
+       "c:1s",
+       "d:900s",
+       "e:12s",
+       "f:300s",
+       "g:7s",
+       "h:60s"
+      ],
+      "hot": [
+       1,
+       3,
+       4,
+       6,
+       7
+      ],
+      "pointers": {},
+      "state": "over maxmemory\nsample 5 random keys: b, d, e, g, h\n(idle times shown)",
+      "note": "Redis does not scan all keys; it samples."
+     },
+     {
+      "cells": [
+       "a:3s",
+       "b:40s",
+       "c:1s",
+       "d:900s",
+       "e:12s",
+       "f:300s",
+       "g:7s",
+       "h:60s"
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "victim": 3
+      },
+      "state": "candidate pool sorted by idle:\nd 900, h 60, b 40, e 12, g 7",
+      "note": "d has been idle longest among the sample: evict d."
+     },
+     {
+      "cells": [
+       "a:3s",
+       "b:40s",
+       "c:1s",
+       "—",
+       "e:12s",
+       "f:300s",
+       "g:7s",
+       "h:60s"
+      ],
+      "hot": [
+       5
+      ],
+      "pointers": {},
+      "state": "freed d; still over limit?\nnext round samples again; pool keeps h, b ...",
+      "note": "f (300 s) was never sampled, so it survives this round. That is the approximation: good victims, not always the best one."
+     }
+    ]
+   },
+   "check": {
+    "q": "A Redis node is at maxmemory with the default eviction policy, and a client sends <code>SET</code>. Which statements are true?",
+    "options": [
+     "The SET fails with an out-of-memory error, because the default policy is noeviction",
+     "Redis evicts the least recently used key exactly",
+     "If you switch to allkeys-lru, Redis evicts a key chosen from a small random sample, not necessarily the globally oldest",
+     "volatile-lru can still fail writes when no keys have a TTL",
+     "Raising maxmemory-samples makes eviction closer to true LRU at more CPU per eviction"
+    ],
+    "answer": [
+     0,
+     2,
+     3,
+     4
+    ],
+    "why": "The default policy is noeviction, so writes that need memory fail; for a pure cache you must set an eviction policy. Redis never does exact LRU; it samples. volatile-* policies only consider keys with an expiry; with none, there is nothing to evict and writes fail. More samples give better victims at more CPU, which is the trade-off the setting exposes."
+   }
+  },
+  {
+   "title": "Hot keys and stampedes",
+   "body": "<p><b>Hot key:</b> one key (a celebrity profile, a config blob) gets 200 K reads/s. Sharding cannot help: one key lives in one slot on one node. Options:</p><ul><li><b>Near cache:</b> each app server keeps a short-TTL local copy (seconds). Redis 6 client-side caching adds server-sent invalidations (tracking) to make this safer.</li><li><b>Replicate the key:</b> write <code>k#0..k#7</code> to different slots and read a random one; writes fan out to all copies.</li><li><b>Read from replicas</b> for that slot (stale reads accepted).</li></ul><p><b>Stampede (thundering herd):</b> a hot key expires and 10,000 concurrent requests miss together, each querying the database and each writing back. Facebook's memcache paper (NSDI 2013) fixed this with <b>leases</b>: on a miss, memcached hands one client a lease token and tells others to wait briefly and retry; only the token holder may fill, and tokens are rate-limited per key (about one every 10 seconds). Other options: request coalescing (single-flight) in the app, and refreshing before expiry with jitter (probabilistic early expiration) so keys never expire all at once.</p><p><b>Mass failure:</b> when a memcached server died, Facebook redirected its traffic to a small <b>gutter pool</b> (about 1 % of servers) with short TTLs, instead of rehashing it onto the remaining servers, which could cascade.</p>",
+   "check": {
+    "q": "A product page key receives 300 K reads/s, while each cache node handles about 100 K ops/s. Which mitigations actually spread the load of this one key? Select all that apply.",
+    "options": [
+     "Adding more cache nodes to the cluster",
+     "A 2-second local in-process cache on each app server",
+     "Storing 8 copies under different suffixed keys in different slots and reading a random copy",
+     "Allowing reads of that slot from its replicas",
+     "Lowering the key's TTL"
+    ],
+    "answer": [
+     1,
+     2,
+     3
+    ],
+    "why": "The key maps to one slot on one master, so adding nodes changes nothing for it. A near cache absorbs most reads before they leave the app server. Suffixed copies spread one logical key over several slots and nodes. Replica reads add the replicas' capacity (accepting replication lag). A shorter TTL causes more misses and refills; it adds load rather than spreading it."
+   }
+  },
+  {
+   "title": "Keeping the cache honest: invalidation and races",
+   "body": "<p>With <b>cache-aside</b> (look-aside), the app reads the cache, on a miss reads the DB and fills the cache; on a write it updates the DB then <b>deletes</b> the cache key (delete, not set, because concurrent writers would race on set order).</p><p>A subtle race remains: reader R misses and reads the old value v1 from the DB; writer W updates the DB to v2 and deletes the key; R then fills the cache with v1. The stale value stays until its TTL. Facebook's leases also fix this: a delete invalidates any outstanding lease, so R's late fill is rejected.</p><p>Who sends the deletes? If apps do it, a crash between DB commit and delete leaves stale data. Facebook ran <b>McSqueal</b>, which tails the MySQL commit log and broadcasts deletes through mcrouter, so invalidation is driven by what actually committed, including across regions. Today the same pattern is <b>change data capture</b> (Debezium to Kafka to an invalidator). TTLs remain the backstop for anything missed.</p><p>Alternatives: <b>write-through</b> (write cache and DB together; still racy without coordination), <b>write-back</b> (write cache, flush later; fast but a node loss loses writes, acceptable only for data you can lose, such as counters).</p>",
+   "check": {
+    "q": "Which change, on its own, closes the stale-fill race described above (R reads v1, W writes v2 and deletes, R fills v1)?",
+    "options": [
+     "Deleting the key before updating the DB instead of after",
+     "A fill token (lease) issued on miss that a later delete invalidates, so the late fill is rejected",
+     "Using SET instead of DELETE after the DB write",
+     "Shorter TTLs",
+     "Making the cache replication synchronous"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "Only the lease closes it: the fill is accepted only if no invalidation happened since the miss. Deleting first still lets R read v1 from the DB after the delete and fill it (a delay-and-delete-again trick narrows but does not close this). SET from writers reorders badly under concurrent writers. Shorter TTLs bound how long staleness lasts but do not prevent it. Cache replication is unrelated; the race is between the cache and the DB."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "1. Requirements",
+   "prompt": "<p><i>Design a distributed in-memory cache for a large web company.</i> List functional and non-functional requirements and the questions that change the design.</p>",
+   "hints": [
+    "Is it a cache (losable) or a store (durable)?",
+    "What staleness is acceptable?",
+    "Value sizes and the read/write mix?"
+   ],
+   "reference": "<p><b>Functional:</b> get, set with TTL, delete, multi-get; optional atomic increment; namespaces per tenant; eviction when full.</p><p><b>Non-functional:</b> p99 under 1 ms in-zone; 1 M reads/s and 50 K writes/s peak; 500 M keys, average value 1 KB; hit rate ≥ 95 %; survive node loss without a DB stampede; add capacity online; staleness bounded (seconds) after writes.</p><p><b>Questions:</b> can data be lost (pure cache) or is it a primary store (then you need persistence and stronger replication: a different design)? Strong consistency needed? (Usually no: say so.) Hot keys expected? Multi-region? Data types beyond strings (lists, sorted sets → Redis rather than Memcached)?</p>",
+   "rubric": [
+    "distinguishes cache from durable store",
+    "states QPS, key count and value size",
+    "states latency and hit-rate targets",
+    "addresses staleness bound",
+    "asks about data types (Redis vs Memcached)",
+    "requires online scaling and node-loss tolerance"
+   ]
+  },
+  {
+   "title": "2. Capacity estimate",
+   "prompt": "<p>Estimate memory, node count, per-node QPS and network. Show assumptions and arithmetic.</p>",
+   "hints": [
+    "Per-key overhead is not zero.",
+    "Do not fill RAM to 100 %.",
+    "Check QPS and bandwidth per node, not just memory."
+   ],
+   "reference": "<p><b>Memory:</b> 500 M keys × (1 KB value + ~100 B key and per-entry overhead) ≈ 550 GB.</p><p><b>Nodes:</b> 64 GB machines, keep 25 % headroom for fragmentation, fork/copy-on-write during persistence and growth → about 48 GB usable. 550 / 48 ≈ 12 → choose 16 masters (round up for growth and even slot ranges), each with 1 replica = 32 nodes, about 1.1 TB of RAM.</p><p><b>QPS:</b> 1 M reads / 16 masters ≈ 62 K/s each if reads go to masters only. A single-threaded Redis does roughly 100 K+ simple ops/s, so this fits with headroom; reading from replicas too halves it.</p><p><b>Network:</b> 1 M × 1 KB ≈ 1 GB/s ≈ 8 Gbit/s total, about 0.5 Gbit/s per master: fine on 10-25 GbE. A single hot key at 300 K/s × 1 KB = 2.4 Gbit/s on one node is the thing to watch.</p><p><b>DB protection:</b> at 95 % hit rate the DB sees 50 K reads/s; losing one of 16 shards with no mitigation adds ~1/16 of 1 M = 62 K/s, more than doubling DB load. That number motivates replicas and a gutter pool.</p>",
+   "rubric": [
+    "includes per-key overhead in memory math",
+    "leaves memory headroom and says why",
+    "derives master and replica counts",
+    "checks per-node QPS against single-node capability",
+    "checks network bandwidth including a hot key",
+    "computes the DB load impact of losing a shard"
+   ]
+  },
+  {
+   "title": "3. API and data model",
+   "prompt": "<p>Define the client API and how keys map to nodes. How would a client keep related keys together?</p>",
+   "hints": [
+    "What does multi-get across shards cost?",
+    "Hash tags."
+   ],
+   "reference": "<p><b>API:</b> <code>get(k)</code>, <code>mget(k...)</code>, <code>set(k, v, ttl)</code>, <code>delete(k)</code>, <code>incr(k, n)</code>, <code>lease_get(k)</code> returning value or a fill token, <code>lease_set(k, v, token)</code>.</p><p><b>Mapping:</b> slot = CRC16(key or hash tag) mod 16,384; slot → master and replicas in a cluster map (versioned by a config epoch). Clients cache the map and refresh it on MOVED.</p><p><b>Locality:</b> keys that must be read or updated together share a hash tag, <code>{user:42}:cart</code>, so they land in one slot; mget across slots is split by node and run in parallel, so latency = slowest node.</p><p>Rejected: hashing by key prefix or ranges (range partitioning). It would keep related keys together naturally, but sequential IDs create hot ranges, and caches rarely need range scans.</p>",
+   "rubric": [
+    "lease or fill-token operations included",
+    "slot-based mapping with versioned cluster map",
+    "hash tags for co-location",
+    "mget fan-out and tail latency noted",
+    "rejects range partitioning with a reason"
+   ]
+  },
+  {
+   "title": "4. High-level design",
+   "prompt": "<p>Draw the architecture: clients or proxies, cache nodes, replication, membership, invalidation path.</p>",
+   "hints": [
+    "Where does topology live?",
+    "How do invalidations get from the DB to the cache?"
+   ],
+   "reference": "<p>App servers with a smart client (or a sidecar proxy such as Envoy or mcrouter for polyglot fleets) → 16 masters, each with 1 replica in another zone. Masters own slot ranges; nodes gossip on the cluster bus; failover by replica election when a majority of masters marks a master failed.</p><p>Write path for app data: app writes DB → CDC stream (binlog → Kafka) → invalidator deletes affected keys (broadcast per region). Read path: cache-aside with lease_get; near cache for a small set of hot keys.</p><p>Ops: resharding by migrating slots (MIGRATING/IMPORTING, ASK/MOVED), driven by a controller that balances memory and QPS; a gutter pool (small, short TTL) to absorb traffic for failed nodes.</p><p>Rejected: synchronous replication to replicas. It would cut write-loss on failover, but adds a cross-zone round trip to every write for data that is, by definition, rebuildable from the DB.</p>",
+   "rubric": [
+    "masters with replicas in other zones",
+    "membership via gossip and failover election",
+    "CDC-driven invalidation",
+    "near cache for hot keys",
+    "slot migration for resharding",
+    "rejects synchronous replication with a reason"
+   ]
+  },
+  {
+   "title": "5. Deep dive: adding capacity online",
+   "prompt": "<p>Memory is at 85 % on all masters. Walk through adding 4 masters with no downtime and no DB stampede.</p>",
+   "hints": [
+    "How many slots move, and from where?",
+    "What happens to requests for a key mid-move?",
+    "How fast should you move?"
+   ],
+   "reference": "<p>1. Add 4 empty masters (and replicas) to the cluster via the cluster bus (<code>CLUSTER MEET</code>); they own no slots yet.</p><p>2. Target: 16,384 / 20 ≈ 819 slots per master, so each of the 16 old masters gives about 205 slots; total about 3,277 slots, ~20 % of the keyspace.</p><p>3. Per slot: set the target IMPORTING and the source MIGRATING; loop <code>CLUSTER GETKEYSINSLOT</code> + <code>MIGRATE</code> in batches. MIGRATE is atomic per key: copy to target, delete on source. Clients get ASK for moved keys, MOVED after the slot flips.</p><p>4. Unlike a modulo rehash, keys are <i>moved</i> with their values, not dropped, so the hit rate stays up and the DB sees no stampede.</p><p>5. Throttle: migration costs bandwidth and blocks the source briefly per batch; large values (big hashes or lists) block longer, so find big keys first. Move a few slots at a time and watch p99 latency.</p><p>Memcached contrast: no migration; adding a server to a ketama ring makes ~1/N of keys miss, so you add servers slowly or warm the new ones from a warm cluster (Facebook's cold cluster warmup).</p>",
+   "rubric": [
+    "computes slots per master and slots moved",
+    "describes MIGRATING/IMPORTING and per-key MIGRATE",
+    "explains client behaviour with ASK then MOVED",
+    "keys move with values so no hit-rate drop",
+    "throttles migration and mentions big keys",
+    "contrasts with Memcached warmup"
+   ]
+  },
+  {
+   "title": "6. Failure handling",
+   "prompt": "<p>Cover: master failure, network partition, hot key, stampede on a popular key, mass restart (cold cache), stale data after a missed invalidation.</p>",
+   "hints": [
+    "What is lost when a master dies with async replication?",
+    "What does the minority side of a partition do?",
+    "How do you warm a cold cache?"
+   ],
+   "reference": "<ul><li><b>Master dies:</b> after cluster-node-timeout, a majority marks it failed, a replica wins an election and takes the slots; clients get MOVED. Writes acknowledged but not yet replicated are lost; acceptable for a cache, documented for anything else.</li><li><b>Partition:</b> a master on the minority side stops accepting writes after the node timeout (so the split-brain window is bounded, not zero); the majority side promotes a replica.</li><li><b>Hot key:</b> detect via per-key sampling or LFU counters (<code>redis-cli --hotkeys</code>); mitigate with a near cache, suffixed copies or replica reads.</li><li><b>Stampede:</b> leases or single-flight on miss; jittered TTLs; serve stale while revalidating.</li><li><b>Cold cache (mass restart or new region):</b> warm by reading from a warm cluster on miss (Facebook's cold cluster), rate-limit DB fills, bring traffic up gradually.</li><li><b>Missed invalidation:</b> TTL as backstop; CDC-driven deletes with retry; leases to reject stale fills.</li><li><b>Node loss without replica:</b> route its traffic to a gutter pool instead of rehashing onto healthy nodes, avoiding a cascade.</li></ul>",
+   "rubric": [
+    "replica promotion and the async write-loss window",
+    "minority side stops writes after node timeout",
+    "hot key detection and mitigation",
+    "stampede protection by leases or coalescing",
+    "cold-cache warmup plan",
+    "TTL backstop for missed invalidations",
+    "gutter pool or equivalent to prevent cascade"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Redis Cluster vs Memcached with client-side consistent hashing: when would you pick each?",
+   "rubric": [
+    "Memcached: simple strings, multithreaded, no replication, client hashing",
+    "Redis: data structures, replication, failover, online resharding",
+    "Memcached loses ~1/N of keys on membership change; Redis migrates them",
+    "operational complexity vs features",
+    "multi-key ops need hash tags in Redis Cluster"
+   ],
+   "model": "<p>Memcached is a multithreaded, very fast string cache with no server-side clustering: great for large look-aside caches where losing keys on membership change is acceptable and the client or proxy layer handles placement (Facebook's choice, with mcrouter). Redis Cluster adds data structures, replicas with automatic failover, and online slot migration, at the cost of more operational surface, async replication caveats, and hash-tag discipline for multi-key operations. Pick Redis when you need structures, failover without warmup, or resharding without hit-rate drops; Memcached when you want the simplest high-throughput cache.</p>"
+  },
+  {
+   "q": "Why does Redis Cluster lose acknowledged writes on failover, and what would it cost to prevent that?",
+   "rubric": [
+    "async replication acks before replicas have the write",
+    "promoted replica lacks the tail",
+    "WAIT reduces but does not eliminate (no consensus on commit)",
+    "prevention needs synchronous quorum replication (Raft/Paxos)",
+    "cost: latency on every write and lower availability"
+   ],
+   "model": "<p>The master replies to the client and then streams the write to replicas. If it dies in between, the elected replica never saw the write. <code>WAIT</code> blocks until n replicas acknowledge, but failover does not require the most up-to-date replica to win, and a write can still be applied on the old master but not on the new one, so it is not a consensus commit. Preventing loss means quorum replication with leader election tied to the log (Raft), which adds a replica round trip to every write and blocks writes without a majority: worth it for a database (e.g. etcd), usually not for a cache.</p>"
+  },
+  {
+   "q": "What breaks if you put a cache in front of a database and the cache cluster suddenly loses half its nodes?",
+   "rubric": [
+    "miss rate jumps, DB load multiplies",
+    "DB saturates, latency rises, timeouts trigger retries",
+    "retries amplify load (metastable failure)",
+    "cache cannot refill because DB is down",
+    "mitigations: gutter pool, load shedding, rate-limited fills, circuit breakers"
+   ],
+   "model": "<p>Half the keys now miss, so DB reads jump from 5 % of traffic to around 50 %: a 10x increase. The DB slows, app timeouts fire, retries multiply load, and the cache cannot refill because fills depend on the slow DB. The system can stay down even after the cache nodes return (a metastable failure). Mitigations: gutter pools or replicas so misses do not reach the DB, rate-limited fills and single-flight, load shedding and circuit breakers in front of the DB, and gradual warmup.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build the routing core of a Redis Cluster smart client against a provided in-memory cluster simulator.</p><ul><li><code>Slots.crc16</code>: CRC16-CCITT (XMODEM), and <code>Slots.keySlot</code> with hash-tag rules (first <code>{</code>, next <code>}</code>, non-empty content).</li><li><code>ClusterClient.execute</code>: send to the cached owner; on MOVED update the table and retry; on ASK retry once at the target with <code>asking=true</code> and do not update the table; give up after 6 attempts.</li></ul><p>The provided <code>Node</code> follows the real rules for MIGRATING and IMPORTING slots, so the tests exercise a live slot migration and a full reshard. Run with <code>java RedisClusterLab.java</code> (JDK 17+).</p>",
+  "filename": "RedisClusterLab.java",
+  "run": "java RedisClusterLab.java",
+  "starter": "import java.nio.charset.StandardCharsets;\nimport java.util.*;\n\npublic class RedisClusterLab {\n    static int failures = 0;\n\n    static void check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        if (!ok) failures++;\n    }\n\n    public static void main(String[] args) {\n        // ---------- Part 1: key -> slot ----------\n        check(\"CRC16 check value: '123456789' -> 0x31C3 % 16384 = 12739\", Slots.keySlot(\"123456789\") == 12739);\n        check(\"Redis docs example: 'foo' -> 12182\", Slots.keySlot(\"foo\") == 12182);\n        check(\"empty key maps to slot 0\", Slots.keySlot(\"\") == 0);\n        check(\"slot always in [0, 16384)\", Slots.keySlot(\"some-long-key-\" + \"x\".repeat(500)) < 16384);\n        check(\"hash tag: {user1000}.following and {user1000}.followers share a slot\",\n              Slots.keySlot(\"{user1000}.following\") == Slots.keySlot(\"{user1000}.followers\"));\n        check(\"hash tag hashes only the tag\", Slots.keySlot(\"{user1000}.following\") == Slots.keySlot(\"user1000\"));\n        check(\"first {...} wins: foo{bar}{zap} hashes 'bar'\", Slots.keySlot(\"foo{bar}{zap}\") == Slots.keySlot(\"bar\"));\n        check(\"empty tag {} is ignored: foo{}{bar} hashes the whole key\",\n              Slots.keySlot(\"foo{}{bar}\") == Slots.crc16(\"foo{}{bar}\".getBytes(StandardCharsets.UTF_8)) % 16384);\n        check(\"nested brace: foo{{bar}}zap hashes '{bar'\", Slots.keySlot(\"foo{{bar}}zap\") == Slots.keySlot(\"{bar\"));\n        check(\"unclosed brace hashes the whole key\",\n              Slots.keySlot(\"foo{bar\") == Slots.crc16(\"foo{bar\".getBytes(StandardCharsets.UTF_8)) % 16384);\n        {\n            int[] counts = new int[3];\n            for (int i = 0; i < 30_000; i++) counts[Slots.keySlot(\"key:\" + i) * 3 / 16384]++;\n            boolean even = Arrays.stream(counts).allMatch(c -> c > 9_000 && c < 11_000);\n            check(\"30k keys spread evenly over three slot ranges \" + Arrays.toString(counts), even);\n        }\n\n        // ---------- Part 2: client routing with MOVED / ASK ----------\n        {\n            Cluster c = Cluster.threeMasters();\n            ClusterClient cl = new ClusterClient(c, c.snapshotTable());\n            check(\"set with fresh table: no redirects\", cl.set(\"a\", \"1\").equals(\"OK\") && cl.redirects() == 0);\n            check(\"get returns value\", \"1\".equals(cl.get(\"a\")));\n            check(\"get of missing key returns null\", cl.get(\"nope\") == null);\n        }\n        {\n            // stale client: it thinks node 0 owns every slot\n            Cluster c = Cluster.threeMasters();\n            int[] stale = new int[Slots.SLOTS];\n            ClusterClient cl = new ClusterClient(c, stale);\n            String k = null;\n            for (int i = 0; k == null && i < 100_000; i++) if (c.ownerOf(Slots.keySlot(\"user:\" + i)) == 2) k = \"user:\" + i;\n            if (k == null) { check(\"found a key owned by node 2 (keySlot looks broken)\", false); k = \"user:0\"; }\n            int slot = Slots.keySlot(k);\n            cl.set(k, \"v\");\n            check(\"stale table: first request follows exactly one MOVED\", cl.moved() == 1 && cl.ask() == 0);\n            check(\"value landed on the real owner\", \"v\".equals(c.node(2).data.getOrDefault(slot, Map.of()).get(k)));\n            cl.get(k);\n            check(\"MOVED updates the slot table, so the next request goes direct\",\n                  cl.table()[slot] == 2 && cl.moved() == 1);\n        }\n        {\n            // live migration of one slot from node 0 to node 2\n            Cluster c = Cluster.threeMasters();\n            ClusterClient cl = new ClusterClient(c, c.snapshotTable());\n            int slot = -1; String kOld = null, kNew = null;\n            for (int i = 0; (slot < 0 || kNew == null) && i < 100_000; i++) {     // find two keys in one slot owned by node 0\n                String k = \"{m\" + i + \"}\";\n                int s = Slots.keySlot(k);\n                if (c.ownerOf(s) == 0) { slot = s; kOld = k + \":old\"; kNew = k + \":new\"; }\n            }\n            if (slot < 0) { check(\"found a slot owned by node 0 (keySlot looks broken)\", false); slot = 0; kOld = \"{m}:old\"; kNew = \"{m}:new\"; }\n            cl.set(kOld, \"x\");\n            c.beginMigration(slot, 0, 2);\n            check(\"during migration: key still on source is served by source\",\n                  \"x\".equals(cl.get(kOld)) && cl.ask() == 0);\n            check(\"during migration: new key is written to target via ASK\", cl.set(kNew, \"y\").equals(\"OK\") && cl.ask() == 1);\n            check(\"ASK does not update the slot table\", cl.table()[slot] == 0);\n            check(\"target refuses the slot without ASKING (direct call gets MOVED)\",\n                  c.node(2).handle(new Request(\"GET\", kNew, null), false).type == Reply.Type.MOVED);\n            check(\"new key readable during migration via ASK\", \"y\".equals(cl.get(kNew)) && cl.ask() == 2);\n            c.moveKey(slot, kOld, 0, 2);\n            check(\"moved key: source answers ASK, client follows\", \"x\".equals(cl.get(kOld)) && cl.ask() == 3);\n            c.finishMigration(slot, 2);\n            check(\"after migration: MOVED to new owner\", \"x\".equals(cl.get(kOld)) && cl.table()[slot] == 2);\n            long before = cl.redirects();\n            cl.get(kNew);\n            check(\"after MOVED, requests go straight to the new owner\", cl.redirects() == before);\n        }\n        {\n            // redirect loop protection\n            Cluster c = Cluster.threeMasters();\n            int slot = Slots.keySlot(\"loop\");\n            c.breakSlot(slot);   // every node says MOVED to another: a broken config\n            ClusterClient cl = new ClusterClient(c, c.snapshotTable());\n            boolean threw = false;\n            try { cl.get(\"loop\"); } catch (IllegalStateException e) { threw = true; }\n            check(\"gives up after 5 redirects instead of looping forever\", threw);\n        }\n        {\n            // many keys after a full reshuffle: every key still reachable, table converges\n            Cluster c = Cluster.threeMasters();\n            ClusterClient cl = new ClusterClient(c, c.snapshotTable());\n            for (int i = 0; i < 2_000; i++) cl.set(\"k\" + i, \"v\" + i);\n            c.rotateOwnership();          // moves every slot (and its keys) to the next node\n            boolean all = true;\n            for (int i = 0; i < 2_000; i++) all &= (\"v\" + i).equals(cl.get(\"k\" + i));\n            long afterFirstPass = cl.moved();\n            for (int i = 0; i < 2_000; i++) all &= (\"v\" + i).equals(cl.get(\"k\" + i));\n            check(\"all keys readable after reshard\", all);\n            check(\"second pass has no new MOVED (table converged)\", cl.moved() == afterFirstPass && afterFirstPass > 0);\n        }\n\n        System.out.println(failures == 0 ? \"ALL PASSED\" : failures + \" FAILED\");\n        if (failures > 0) System.exit(1);\n    }\n}\n\n// ===================== provided: request/reply and a simulated cluster =====================\n\nrecord Request(String op, String key, String value) {}\n\nfinal class Reply {\n    enum Type { OK, VALUE, MOVED, ASK }\n    final Type type; final String value; final int slot; final int node;\n    private Reply(Type t, String v, int s, int n) { type = t; value = v; slot = s; node = n; }\n    static Reply ok() { return new Reply(Type.OK, null, -1, -1); }\n    static Reply value(String v) { return new Reply(Type.VALUE, v, -1, -1); }\n    static Reply moved(int slot, int node) { return new Reply(Type.MOVED, null, slot, node); }\n    static Reply ask(int slot, int node) { return new Reply(Type.ASK, null, slot, node); }\n}\n\n/** One master. Follows the Redis Cluster rules for owned, MIGRATING and IMPORTING slots. */\nfinal class Node {\n    final int id; final Cluster cluster;\n    final Map<Integer, Map<String, String>> data = new HashMap<>();\n    final Map<Integer, Integer> migratingTo = new HashMap<>();\n    final Map<Integer, Integer> importingFrom = new HashMap<>();\n    Node(int id, Cluster c) { this.id = id; this.cluster = c; }\n\n    Reply handle(Request r, boolean asking) {\n        int slot = Slots.keySlot(r.key());\n        if (cluster.isBroken(slot)) return Reply.moved(slot, (id + 1) % 3);\n        int owner = cluster.ownerOf(slot);\n        boolean importing = importingFrom.containsKey(slot);\n        if (owner != id && !(importing && asking)) return Reply.moved(slot, owner);\n        Map<String, String> m = data.computeIfAbsent(slot, s -> new HashMap<>());\n        if (owner == id && migratingTo.containsKey(slot) && !m.containsKey(r.key()))\n            return Reply.ask(slot, migratingTo.get(slot));   // key already moved, or new key: goes to target\n        if (r.op().equals(\"SET\")) { m.put(r.key(), r.value()); return Reply.ok(); }\n        return Reply.value(m.get(r.key()));\n    }\n}\n\nfinal class Cluster {\n    private final Node[] nodes;\n    private final int[] owner = new int[Slots.SLOTS];\n    private boolean broken = false; private int brokenSlot = -1;\n\n    Cluster(int n) { nodes = new Node[n]; for (int i = 0; i < n; i++) nodes[i] = new Node(i, this); }\n\n    static Cluster threeMasters() {\n        Cluster c = new Cluster(3);\n        for (int s = 0; s < Slots.SLOTS; s++) c.owner[s] = s * 3 / Slots.SLOTS;   // 0-5460, 5461-10922, 10923-16383\n        return c;\n    }\n\n    Node node(int i) { return nodes[i]; }\n    int ownerOf(int slot) {\n        return owner[slot];\n    }\n    int[] snapshotTable() { return owner.clone(); }\n\n    void beginMigration(int slot, int from, int to) {\n        nodes[from].migratingTo.put(slot, to);\n        nodes[to].importingFrom.put(slot, from);\n    }\n    void moveKey(int slot, String key, int from, int to) {\n        String v = nodes[from].data.getOrDefault(slot, Map.of()).get(key);\n        if (v != null) {\n            nodes[to].data.computeIfAbsent(slot, s -> new HashMap<>()).put(key, v);\n            nodes[from].data.get(slot).remove(key);\n        }\n    }\n    void finishMigration(int slot, int to) {\n        int from = nodes[to].importingFrom.remove(slot);\n        nodes[from].migratingTo.remove(slot);\n        owner[slot] = to;\n    }\n    /** Simulate a broken config: every node redirects this slot to the next node, forever. */\n    void breakSlot(int slot) { broken = true; brokenSlot = slot; }\n    boolean isBroken(int slot) { return broken && slot == brokenSlot; }\n    void rotateOwnership() {\n        for (int s = 0; s < Slots.SLOTS; s++) {\n            int from = owner[s], to = (from + 1) % nodes.length;\n            Map<String, String> m = nodes[from].data.remove(s);\n            if (m != null) nodes[to].data.put(s, m);\n            owner[s] = to;\n        }\n    }\n}\n\n// ===================== your code =====================\n\nfinal class Slots {\n    static final int SLOTS = 16384;\n\n    /** CRC16-CCITT (XMODEM): poly 0x1021, init 0, no reflection, no final xor. MSB-first, 16-bit result. */\n    static int crc16(byte[] buf) {\n        return 0; // TODO\n    }\n\n    /**\n     * Redis Cluster: find the first '{'. If a '}' follows it with at least one byte in between,\n     * hash only the bytes between them; otherwise hash the whole key. slot = crc16 mod 16384.\n     */\n    static int keySlot(String key) {\n        return 0; // TODO\n    }\n}\n\n/** Smart client: caches slot -> node, follows MOVED (and updates the cache) and ASK (one-shot, with ASKING). */\nfinal class ClusterClient {\n    private final Cluster cluster;\n    private final int[] table;\n    private long moved = 0, ask = 0;\n\n    ClusterClient(Cluster cluster, int[] initialTable) {\n        this.cluster = cluster;\n        this.table = initialTable.clone();\n    }\n\n    String set(String key, String value) {\n        Reply r = execute(new Request(\"SET\", key, value));\n        return r.type == Reply.Type.OK ? \"OK\" : \"ERR\";\n    }\n\n    String get(String key) { return execute(new Request(\"GET\", key, null)).value; }\n\n    /**\n     * Send to table[slot]. On MOVED: count it, update table, retry at the new node without ASKING.\n     * On ASK: count it, retry once at the given node WITH asking = true, and do NOT update the table.\n     * Give up with IllegalStateException after 6 attempts.\n     */\n    private Reply execute(Request req) {\n        int slot = Slots.keySlot(req.key());\n        return cluster.node(table[slot]).handle(req, false); // TODO: follow redirects\n    }\n\n    int[] table() { return table; }\n    long moved() { return moved; }\n    long ask() { return ask; }\n    long redirects() { return moved + ask; }\n}\n",
+  "solution": "import java.nio.charset.StandardCharsets;\nimport java.util.*;\n\npublic class RedisClusterLab {\n    static int failures = 0;\n\n    static void check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        if (!ok) failures++;\n    }\n\n    public static void main(String[] args) {\n        // ---------- Part 1: key -> slot ----------\n        check(\"CRC16 check value: '123456789' -> 0x31C3 % 16384 = 12739\", Slots.keySlot(\"123456789\") == 12739);\n        check(\"Redis docs example: 'foo' -> 12182\", Slots.keySlot(\"foo\") == 12182);\n        check(\"empty key maps to slot 0\", Slots.keySlot(\"\") == 0);\n        check(\"slot always in [0, 16384)\", Slots.keySlot(\"some-long-key-\" + \"x\".repeat(500)) < 16384);\n        check(\"hash tag: {user1000}.following and {user1000}.followers share a slot\",\n              Slots.keySlot(\"{user1000}.following\") == Slots.keySlot(\"{user1000}.followers\"));\n        check(\"hash tag hashes only the tag\", Slots.keySlot(\"{user1000}.following\") == Slots.keySlot(\"user1000\"));\n        check(\"first {...} wins: foo{bar}{zap} hashes 'bar'\", Slots.keySlot(\"foo{bar}{zap}\") == Slots.keySlot(\"bar\"));\n        check(\"empty tag {} is ignored: foo{}{bar} hashes the whole key\",\n              Slots.keySlot(\"foo{}{bar}\") == Slots.crc16(\"foo{}{bar}\".getBytes(StandardCharsets.UTF_8)) % 16384);\n        check(\"nested brace: foo{{bar}}zap hashes '{bar'\", Slots.keySlot(\"foo{{bar}}zap\") == Slots.keySlot(\"{bar\"));\n        check(\"unclosed brace hashes the whole key\",\n              Slots.keySlot(\"foo{bar\") == Slots.crc16(\"foo{bar\".getBytes(StandardCharsets.UTF_8)) % 16384);\n        {\n            int[] counts = new int[3];\n            for (int i = 0; i < 30_000; i++) counts[Slots.keySlot(\"key:\" + i) * 3 / 16384]++;\n            boolean even = Arrays.stream(counts).allMatch(c -> c > 9_000 && c < 11_000);\n            check(\"30k keys spread evenly over three slot ranges \" + Arrays.toString(counts), even);\n        }\n\n        // ---------- Part 2: client routing with MOVED / ASK ----------\n        {\n            Cluster c = Cluster.threeMasters();\n            ClusterClient cl = new ClusterClient(c, c.snapshotTable());\n            check(\"set with fresh table: no redirects\", cl.set(\"a\", \"1\").equals(\"OK\") && cl.redirects() == 0);\n            check(\"get returns value\", \"1\".equals(cl.get(\"a\")));\n            check(\"get of missing key returns null\", cl.get(\"nope\") == null);\n        }\n        {\n            // stale client: it thinks node 0 owns every slot\n            Cluster c = Cluster.threeMasters();\n            int[] stale = new int[Slots.SLOTS];\n            ClusterClient cl = new ClusterClient(c, stale);\n            String k = null;\n            for (int i = 0; k == null && i < 100_000; i++) if (c.ownerOf(Slots.keySlot(\"user:\" + i)) == 2) k = \"user:\" + i;\n            if (k == null) { check(\"found a key owned by node 2 (keySlot looks broken)\", false); k = \"user:0\"; }\n            int slot = Slots.keySlot(k);\n            cl.set(k, \"v\");\n            check(\"stale table: first request follows exactly one MOVED\", cl.moved() == 1 && cl.ask() == 0);\n            check(\"value landed on the real owner\", \"v\".equals(c.node(2).data.getOrDefault(slot, Map.of()).get(k)));\n            cl.get(k);\n            check(\"MOVED updates the slot table, so the next request goes direct\",\n                  cl.table()[slot] == 2 && cl.moved() == 1);\n        }\n        {\n            // live migration of one slot from node 0 to node 2\n            Cluster c = Cluster.threeMasters();\n            ClusterClient cl = new ClusterClient(c, c.snapshotTable());\n            int slot = -1; String kOld = null, kNew = null;\n            for (int i = 0; (slot < 0 || kNew == null) && i < 100_000; i++) {     // find two keys in one slot owned by node 0\n                String k = \"{m\" + i + \"}\";\n                int s = Slots.keySlot(k);\n                if (c.ownerOf(s) == 0) { slot = s; kOld = k + \":old\"; kNew = k + \":new\"; }\n            }\n            if (slot < 0) { check(\"found a slot owned by node 0 (keySlot looks broken)\", false); slot = 0; kOld = \"{m}:old\"; kNew = \"{m}:new\"; }\n            cl.set(kOld, \"x\");\n            c.beginMigration(slot, 0, 2);\n            check(\"during migration: key still on source is served by source\",\n                  \"x\".equals(cl.get(kOld)) && cl.ask() == 0);\n            check(\"during migration: new key is written to target via ASK\", cl.set(kNew, \"y\").equals(\"OK\") && cl.ask() == 1);\n            check(\"ASK does not update the slot table\", cl.table()[slot] == 0);\n            check(\"target refuses the slot without ASKING (direct call gets MOVED)\",\n                  c.node(2).handle(new Request(\"GET\", kNew, null), false).type == Reply.Type.MOVED);\n            check(\"new key readable during migration via ASK\", \"y\".equals(cl.get(kNew)) && cl.ask() == 2);\n            c.moveKey(slot, kOld, 0, 2);\n            check(\"moved key: source answers ASK, client follows\", \"x\".equals(cl.get(kOld)) && cl.ask() == 3);\n            c.finishMigration(slot, 2);\n            check(\"after migration: MOVED to new owner\", \"x\".equals(cl.get(kOld)) && cl.table()[slot] == 2);\n            long before = cl.redirects();\n            cl.get(kNew);\n            check(\"after MOVED, requests go straight to the new owner\", cl.redirects() == before);\n        }\n        {\n            // redirect loop protection\n            Cluster c = Cluster.threeMasters();\n            int slot = Slots.keySlot(\"loop\");\n            c.breakSlot(slot);   // every node says MOVED to another: a broken config\n            ClusterClient cl = new ClusterClient(c, c.snapshotTable());\n            boolean threw = false;\n            try { cl.get(\"loop\"); } catch (IllegalStateException e) { threw = true; }\n            check(\"gives up after 5 redirects instead of looping forever\", threw);\n        }\n        {\n            // many keys after a full reshuffle: every key still reachable, table converges\n            Cluster c = Cluster.threeMasters();\n            ClusterClient cl = new ClusterClient(c, c.snapshotTable());\n            for (int i = 0; i < 2_000; i++) cl.set(\"k\" + i, \"v\" + i);\n            c.rotateOwnership();          // moves every slot (and its keys) to the next node\n            boolean all = true;\n            for (int i = 0; i < 2_000; i++) all &= (\"v\" + i).equals(cl.get(\"k\" + i));\n            long afterFirstPass = cl.moved();\n            for (int i = 0; i < 2_000; i++) all &= (\"v\" + i).equals(cl.get(\"k\" + i));\n            check(\"all keys readable after reshard\", all);\n            check(\"second pass has no new MOVED (table converged)\", cl.moved() == afterFirstPass && afterFirstPass > 0);\n        }\n\n        System.out.println(failures == 0 ? \"ALL PASSED\" : failures + \" FAILED\");\n        if (failures > 0) System.exit(1);\n    }\n}\n\n// ===================== provided: request/reply and a simulated cluster =====================\n\nrecord Request(String op, String key, String value) {}\n\nfinal class Reply {\n    enum Type { OK, VALUE, MOVED, ASK }\n    final Type type; final String value; final int slot; final int node;\n    private Reply(Type t, String v, int s, int n) { type = t; value = v; slot = s; node = n; }\n    static Reply ok() { return new Reply(Type.OK, null, -1, -1); }\n    static Reply value(String v) { return new Reply(Type.VALUE, v, -1, -1); }\n    static Reply moved(int slot, int node) { return new Reply(Type.MOVED, null, slot, node); }\n    static Reply ask(int slot, int node) { return new Reply(Type.ASK, null, slot, node); }\n}\n\n/** One master. Follows the Redis Cluster rules for owned, MIGRATING and IMPORTING slots. */\nfinal class Node {\n    final int id; final Cluster cluster;\n    final Map<Integer, Map<String, String>> data = new HashMap<>();\n    final Map<Integer, Integer> migratingTo = new HashMap<>();\n    final Map<Integer, Integer> importingFrom = new HashMap<>();\n    Node(int id, Cluster c) { this.id = id; this.cluster = c; }\n\n    Reply handle(Request r, boolean asking) {\n        int slot = Slots.keySlot(r.key());\n        if (cluster.isBroken(slot)) return Reply.moved(slot, (id + 1) % 3);\n        int owner = cluster.ownerOf(slot);\n        boolean importing = importingFrom.containsKey(slot);\n        if (owner != id && !(importing && asking)) return Reply.moved(slot, owner);\n        Map<String, String> m = data.computeIfAbsent(slot, s -> new HashMap<>());\n        if (owner == id && migratingTo.containsKey(slot) && !m.containsKey(r.key()))\n            return Reply.ask(slot, migratingTo.get(slot));   // key already moved, or new key: goes to target\n        if (r.op().equals(\"SET\")) { m.put(r.key(), r.value()); return Reply.ok(); }\n        return Reply.value(m.get(r.key()));\n    }\n}\n\nfinal class Cluster {\n    private final Node[] nodes;\n    private final int[] owner = new int[Slots.SLOTS];\n    private boolean broken = false; private int brokenSlot = -1;\n\n    Cluster(int n) { nodes = new Node[n]; for (int i = 0; i < n; i++) nodes[i] = new Node(i, this); }\n\n    static Cluster threeMasters() {\n        Cluster c = new Cluster(3);\n        for (int s = 0; s < Slots.SLOTS; s++) c.owner[s] = s * 3 / Slots.SLOTS;   // 0-5460, 5461-10922, 10923-16383\n        return c;\n    }\n\n    Node node(int i) { return nodes[i]; }\n    int ownerOf(int slot) {\n        return owner[slot];\n    }\n    int[] snapshotTable() { return owner.clone(); }\n\n    void beginMigration(int slot, int from, int to) {\n        nodes[from].migratingTo.put(slot, to);\n        nodes[to].importingFrom.put(slot, from);\n    }\n    void moveKey(int slot, String key, int from, int to) {\n        String v = nodes[from].data.getOrDefault(slot, Map.of()).get(key);\n        if (v != null) {\n            nodes[to].data.computeIfAbsent(slot, s -> new HashMap<>()).put(key, v);\n            nodes[from].data.get(slot).remove(key);\n        }\n    }\n    void finishMigration(int slot, int to) {\n        int from = nodes[to].importingFrom.remove(slot);\n        nodes[from].migratingTo.remove(slot);\n        owner[slot] = to;\n    }\n    /** Simulate a broken config: every node redirects this slot to the next node, forever. */\n    void breakSlot(int slot) { broken = true; brokenSlot = slot; }\n    boolean isBroken(int slot) { return broken && slot == brokenSlot; }\n    void rotateOwnership() {\n        for (int s = 0; s < Slots.SLOTS; s++) {\n            int from = owner[s], to = (from + 1) % nodes.length;\n            Map<String, String> m = nodes[from].data.remove(s);\n            if (m != null) nodes[to].data.put(s, m);\n            owner[s] = to;\n        }\n    }\n}\n\n// ===================== your code =====================\n\nfinal class Slots {\n    static final int SLOTS = 16384;\n\n    /** CRC16-CCITT (XMODEM): poly 0x1021, init 0, no reflection, no final xor. */\n    static int crc16(byte[] buf) {\n        int crc = 0;\n        for (byte b : buf) {\n            crc ^= (b & 0xFF) << 8;\n            for (int i = 0; i < 8; i++) {\n                crc = (crc & 0x8000) != 0 ? (crc << 1) ^ 0x1021 : crc << 1;\n                crc &= 0xFFFF;\n            }\n        }\n        return crc;\n    }\n\n    /** Redis Cluster: if the key has '{', a later '}', and at least one char between, hash only that part. */\n    static int keySlot(String key) {\n        byte[] b = key.getBytes(StandardCharsets.UTF_8);\n        int s = -1;\n        for (int i = 0; i < b.length; i++) if (b[i] == '{') { s = i; break; }\n        if (s >= 0) {\n            int e = -1;\n            for (int i = s + 1; i < b.length; i++) if (b[i] == '}') { e = i; break; }\n            if (e > s + 1) b = Arrays.copyOfRange(b, s + 1, e);\n        }\n        return crc16(b) & (SLOTS - 1);\n    }\n}\n\n/** Smart client: caches slot -> node, follows MOVED (and updates the cache) and ASK (one-shot, with ASKING). */\nfinal class ClusterClient {\n    private final Cluster cluster;\n    private final int[] table;\n    private long moved = 0, ask = 0;\n\n    ClusterClient(Cluster cluster, int[] initialTable) {\n        this.cluster = cluster;\n        this.table = initialTable.clone();\n    }\n\n    String set(String key, String value) {\n        Reply r = execute(new Request(\"SET\", key, value));\n        return r.type == Reply.Type.OK ? \"OK\" : \"ERR\";\n    }\n\n    String get(String key) { return execute(new Request(\"GET\", key, null)).value; }\n\n    private Reply execute(Request req) {\n        int slot = Slots.keySlot(req.key());\n        int target = table[slot];\n        boolean asking = false;\n        for (int hop = 0; hop <= 5; hop++) {\n            Reply r = cluster.node(target).handle(req, asking);\n            switch (r.type) {\n                case MOVED -> { moved++; table[r.slot] = r.node; target = r.node; asking = false; }\n                case ASK -> { ask++; target = r.node; asking = true; }\n                default -> { return r; }\n            }\n        }\n        throw new IllegalStateException(\"too many redirects for slot \" + slot);\n    }\n\n    int[] table() { return table; }\n    long moved() { return moved; }\n    long ask() { return ask; }\n    long redirects() { return moved + ask; }\n}\n",
+  "rubric": [
+   "CRC16 matches the check value 0x31C3 and the documented 'foo' -> 12182",
+   "hash tag uses the first '{' and the first '}' after it, ignoring empty tags",
+   "MOVED updates the slot table; ASK does not",
+   "sends ASKING (asking=true) only on the hop right after ASK",
+   "bounded redirect loop with a clear error",
+   "slot table converges after a reshard (no repeated MOVED)"
+  ]
+ },
+ "test": [
+  {
+   "q": "Which key pair is guaranteed to be in the same Redis Cluster slot?",
+   "options": [
+    "user:42:cart and user:42:profile",
+    "{}user:42 and {}user:43",
+    "{user:42}:cart and {user:42}:profile",
+    "cart{} and cart"
+   ],
+   "answer": 2,
+   "why": "Only a non-empty hash tag makes Redis hash just the tag. Without braces the whole keys are hashed and differ. An empty {} is ignored, so {}user:42 and {}user:43 hash their whole (different) keys; cart{} and cart are different strings."
+  },
+  {
+   "q": "Going from 10 to 11 cache nodes with hash % N, roughly what fraction of keys changes node?",
+   "options": [
+    "10/11",
+    "1/2",
+    "1/11",
+    "None"
+   ],
+   "answer": 0,
+   "why": "A key stays only if hash mod 10 equals hash mod 11, which happens for about 1/11 of keys, so about 10/11 move. 1/11 is what consistent hashing would move."
+  },
+  {
+   "q": "During slot migration a client gets <code>ASK 42 nodeB</code>. What should it do?",
+   "options": [
+    "Update slot 42 to nodeB and retry",
+    "Refresh the full cluster map, then retry",
+    "Retry on the same node after a backoff",
+    "Send ASKING then the command to nodeB, without changing its slot table"
+   ],
+   "answer": 3,
+   "why": "ASK is a one-time redirect for a key already moved; the slot is still owned by the source. ASKING tells nodeB to accept a command for a slot it is importing."
+  },
+  {
+   "q": "Redis with maxmemory set and default configuration. Memory is full and a SET arrives. What happens?",
+   "options": [
+    "The least recently used key is evicted",
+    "The SET fails with an OOM error",
+    "A random key is evicted",
+    "Redis writes the oldest keys to disk"
+   ],
+   "answer": 1,
+   "why": "The default maxmemory-policy is noeviction. Caches must explicitly choose allkeys-lru or allkeys-lfu."
+  },
+  {
+   "q": "What problem did Facebook's memcache leases solve? Select all that apply.",
+   "options": [
+    "Stale sets: a late fill overwriting a newer invalidation",
+    "Thundering herds on a popular key after a miss",
+    "Memory fragmentation in slab classes",
+    "Cross-region replication lag"
+   ],
+   "answer": [
+    0,
+    1
+   ],
+   "why": "A lease token is invalidated by a delete, rejecting stale fills, and tokens are rate-limited per key, so only one client refills while others wait. Slab rebalancing and cross-region consistency were handled by other mechanisms."
+  },
+  {
+   "q": "A Redis master acknowledges a write and crashes 1 ms later. Its replica is promoted. What is the most accurate statement?",
+   "options": [
+    "The write is safe because replicas acknowledge before the master replies",
+    "The write may be lost, because replication is asynchronous",
+    "The write is safe if the client used a hash tag",
+    "The cluster refuses to promote a replica that is behind"
+   ],
+   "answer": 1,
+   "why": "Replication is asynchronous, so the replica may not have received it. Hash tags are about placement. Redis ranks replicas by replication offset but will promote the best available one even if it is behind."
+  },
+  {
+   "q": "Which statement about Memcached's slab allocator is true?",
+   "options": [
+    "It eliminates the need for eviction",
+    "It compresses values to fit their slab",
+    "It stores all values in one global LRU",
+    "It avoids malloc fragmentation, but memory assigned to one size class cannot easily serve another class when the size mix changes"
+   ],
+   "answer": 3,
+   "why": "Pages are dedicated to size classes with per-class LRUs, which avoids general heap fragmentation but causes slab calcification when the workload's value sizes shift (fixed by the slab rebalancer)."
+  },
+  {
+   "q": "A single key gets 300 K reads/s and the node holding it saturates. Which action does not help?",
+   "options": [
+    "Adding more master nodes to the cluster",
+    "Short-TTL near cache in each app server",
+    "Splitting the key into suffixed replicas across slots",
+    "Serving reads for that slot from replicas"
+   ],
+   "answer": 0,
+   "why": "Adding nodes cannot split one key: it stays in one slot on one master. The other three spread or absorb the reads."
+  },
+  {
+   "q": "Why does a cache-aside writer delete the key after the DB write instead of setting the new value?",
+   "options": [
+    "DELETE is faster than SET",
+    "SET does not support TTL",
+    "Two concurrent writers setting values can leave the older value in the cache if their SETs arrive out of order; a delete is order-insensitive",
+    "Deleting guarantees no stale reads at all"
+   ],
+   "answer": 2,
+   "why": "Deletes are idempotent and commutative, so concurrent writers cannot leave the wrong one behind; the next reader refills from the DB. It still leaves the stale-fill race, which needs leases or versions."
+  },
+  {
+   "q": "Why did Redis choose 16,384 slots rather than 65,536?",
+   "options": [
+    "CRC16 only produces 14-bit values",
+    "Java clients cannot address more slots",
+    "Memory per key is lower",
+    "The slot bitmap in each cluster-bus heartbeat is 2 KB instead of 8 KB, and 16,384 is plenty for clusters of up to about 1,000 masters"
+   ],
+   "answer": 3,
+   "why": "CRC16 produces 16-bit values; Redis takes them mod 16,384. The motivation is heartbeat size: every ping/pong carries the sender's slot bitmap."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Redis Cluster key-to-slot function?",
+   "a": "<p><code>CRC16(key) mod 16384</code>, hashing only the first non-empty <code>{...}</code> hash tag if present.</p>"
+  },
+  {
+   "q": "MOVED vs ASK?",
+   "a": "<p>MOVED: the slot now lives elsewhere, update your table. ASK: during migration this key is on the target; send ASKING then the command there once, do not update the table.</p>"
+  },
+  {
+   "q": "How does Redis approximate LRU?",
+   "a": "<p>A 24-bit clock per object; on eviction it samples maxmemory-samples keys (default 5) into a candidate pool and evicts the longest idle.</p>"
+  },
+  {
+   "q": "Default Redis maxmemory-policy?",
+   "a": "<p>noeviction: writes that need memory fail. Set allkeys-lru or allkeys-lfu for a cache.</p>"
+  },
+  {
+   "q": "Facebook memcache lease?",
+   "a": "<p>A token given on a miss; only its holder may fill, a delete invalidates it, and tokens are rate-limited per key. Fixes stale sets and thundering herds.</p>"
+  },
+  {
+   "q": "What is a gutter pool?",
+   "a": "<p>A small set of spare cache servers with short TTLs that takes the traffic of failed servers instead of rehashing it onto healthy ones.</p>"
+  },
+  {
+   "q": "Why can Redis Cluster lose acknowledged writes?",
+   "a": "<p>Replication is asynchronous: the master acks before replicas have the write, and a promoted replica may lack it.</p>"
+  },
+  {
+   "q": "Three hot-key mitigations?",
+   "a": "<p>Near cache in the app, suffixed key copies across slots, reads from replicas.</p>"
+  }
+ ]
+}

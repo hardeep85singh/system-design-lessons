@@ -1,0 +1,532 @@
+{
+ "id": "sd-distributed-kv-store-dynamo-v1",
+ "title": "Design a Distributed Key-Value Store (Dynamo)",
+ "kind": "system-design",
+ "level": "hard",
+ "category": "07-design-problems",
+ "minutes": 80,
+ "learner": "cloud engineer on a MapR team, strong in distributed systems, large data, OS and file systems; codes Java/Go/C++/C; preparing for L5/SD3 at MANGO companies and building deep internals knowledge; angle: the Dynamo paper's leaderless design decision by decision (ring + vnodes, preference lists, sloppy quorum, hinted handoff, vector clocks, Merkle anti-entropy, gossip) and how Cassandra, Riak and today's DynamoDB diverge",
+ "why": "<p>Amazon's shopping cart had one rule: <b>adding an item must never fail</b>, not during a disk failure, a rack outage or a network partition between data centres. A single-leader database cannot promise that: when the leader is unreachable, writes stop until failover finishes, and during a partition one side must refuse writes.</p><p>Dynamo (SOSP 2007) answered with a leaderless design: any of several replicas accepts a write, replicas may disagree for a while, and the system tracks causality so it can detect and merge conflicts later. Every mechanism in it exists to keep writes available and then repair the inconsistency that availability creates. Cassandra, Riak and Voldemort copied the design, so it is the reference architecture for <i>design a key-value store</i>.</p>",
+ "analogy": "<p>A shared notebook copied across three branch offices. Any office writes into its copy and posts the change to the others later. When copies meet, the clerks compare page checksums to find differing pages instead of rereading the whole notebook (Merkle trees), and if two offices edited the same line independently, both edits are kept and the customer picks (siblings).</p><p>Where it breaks: clerks have a wall clock and common sense; replicas have neither. 'Which edit came later' cannot be read off timestamps without risking a lost write, so Dynamo carries a per-replica counter (vector clock) with each value, and merging is pushed to the application, which must know what a correct merge means.</p>",
+ "steps": [
+  {
+   "title": "The requirement that shapes everything: always writable",
+   "body": "<p>Requirements from the paper: simple <code>get(key)</code> / <code>put(key, context, value)</code> on blobs under 1 MB; no multi-key transactions; tight latency at the <b>99.9th percentile</b> (not the mean); runs on commodity machines that fail all the time; incremental scaling; no special nodes.</p><p>The naive alternative is a primary-replica database per shard. Reads and writes go to the primary; if it dies, a failover promotes a replica. During the failover, and on the minority side of any partition, that shard <b>rejects writes</b>. CAP says that under a partition you choose between consistency and availability, and Dynamo chooses availability: <b>eventual consistency</b> with conflict detection.</p><p>Consequence: since replicas accept writes independently, conflicts are inevitable, and someone must resolve them. Dynamo resolves on <b>read</b> (so writes never block) and by the <b>application</b> (which knows the semantics, e.g. union of cart items), not by the store.</p>",
+   "check": {
+    "q": "Why does Dynamo resolve conflicts at read time instead of write time?",
+    "options": [
+     "Resolving at write time would require coordination among replicas before acknowledging, which can reject writes during failures, and rejecting cart writes is the one thing it must not do",
+     "Reads are rarer than writes, so read-time work is cheaper overall",
+     "Write-time resolution is impossible with vector clocks",
+     "The application knows how to merge (e.g. union of cart items), and it sees all conflicting versions at read time",
+     "Resolving at read time guarantees reads never see conflicts"
+    ],
+    "answer": [
+     0,
+     3
+    ],
+    "why": "Write-time resolution needs the replicas to agree before acking, the very coordination that fails under partition. Read time is also when the application holds all siblings and can apply semantic merges. Reads are not rarer in a shopping site; that is not the reason. Vector clocks detect conflicts whenever versions meet; nothing makes write-time comparison impossible, only unavailable under partition. Reads can return several siblings, which is exactly the point."
+   }
+  },
+  {
+   "title": "Partitioning: ring, virtual nodes and the preference list",
+   "body": "<p>Keys are hashed (MD5 in the paper) onto a ring. Each physical node owns many <b>virtual nodes</b> (tokens) on the ring. A key's <b>coordinator</b> is the first token clockwise from its position; the key is replicated on the next <b>N − 1 distinct physical nodes</b> clockwise. That list is the <b>preference list</b>. It skips further tokens of a node already chosen, otherwise two replicas could land on the same machine (and the paper notes placement also spans data centres).</p><p>Why virtual nodes: when a node joins, it takes small slices from many nodes rather than one big slice from one neighbour; when it fails, its load spreads across many nodes; and a bigger machine simply gets more tokens.</p><p>The paper describes three partitioning strategies and ended with the third: split the ring into Q equal fixed partitions and give each node Q/S of them. Fixed partitions make membership changes move whole partition files and keep per-range Merkle trees stable.</p><p>Trace: tokens A@50, B@150, C@250, A@300, D@350. Key hashes to 120. N = 3.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "A@50",
+       "B@150",
+       "C@250",
+       "A@300",
+       "D@350"
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "key=120": 1
+      },
+      "state": "first token >= 120 is B@150\nprefs = [B]",
+      "note": "The coordinator is the first token clockwise."
+     },
+     {
+      "cells": [
+       "A@50",
+       "B@150",
+       "C@250",
+       "A@300",
+       "D@350"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "walk": 2
+      },
+      "state": "C@250: C is new\nprefs = [B, C]",
+      "note": "Keep walking clockwise."
+     },
+     {
+      "cells": [
+       "A@50",
+       "B@150",
+       "C@250",
+       "A@300",
+       "D@350"
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "walk": 3
+      },
+      "state": "A@300: A is new\nprefs = [B, C, A]",
+      "note": "N = 3 reached. D@350 is next in line, the first fallback for a sloppy quorum."
+     },
+     {
+      "cells": [
+       "A@50",
+       "B@150",
+       "C@250",
+       "A@300",
+       "D@350"
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "key=360": 0
+      },
+      "state": "key 360: no token >= 360, wrap to A@50\nprefs = [A, B, C]",
+      "note": "The ring wraps. If a key hit A@50 and then A@300 came up again later in the walk, it would be skipped as a duplicate physical node."
+     }
+    ]
+   },
+   "check": {
+    "q": "A 10-node Dynamo cluster with 1 token per node vs 256 tokens per node. Node 7 fails permanently. Which statements are true?",
+    "options": [
+     "With 1 token, its whole range moves to roughly one neighbour, which takes double load while re-replicating",
+     "With 256 tokens, its ranges are spread across nearly all other nodes, so recovery work is parallel",
+     "Virtual nodes let a machine with twice the disk take twice the tokens",
+     "Virtual nodes remove the need to skip duplicate physical nodes when building the preference list",
+     "Virtual nodes make every key's preference list identical"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "One big arc means one neighbour inherits it, and re-replication streams from few sources. Many small arcs spread both load and repair across the cluster, and heterogeneous hardware is handled by token count. More tokens per node make the duplicate-node skip more necessary, since a walk is more likely to hit a second token of the same machine. Preference lists still differ by key position."
+   }
+  },
+  {
+   "title": "Quorums, sloppy quorums and hinted handoff",
+   "body": "<p>Each operation goes to the first N healthy nodes of the preference list. A <b>write</b> succeeds after <b>W</b> acknowledgments; a <b>read</b> waits for <b>R</b> replies. With <b>R + W &gt; N</b>, any read set overlaps any write set in at least one replica. Amazon's common setting was (N, R, W) = (3, 2, 2); latency is set by the slowest of the R or W fastest replicas, which is why tail latency matters.</p><p><b>Sloppy quorum:</b> if a node in the top N is unreachable, Dynamo does not fail the write; it writes to the next healthy node further along the ring, with a <b>hint</b> naming the intended owner. When the owner comes back, the hint holder hands the data off and deletes its copy (<b>hinted handoff</b>). Writes keep succeeding through node failures.</p><p>The cost: the 'quorum' may contain nodes outside the true preference list, so R + W &gt; N no longer guarantees overlap with the real replicas. During failures, a read can miss the newest write. Sloppy quorum trades the overlap guarantee for availability.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n  participant Cl as client\n  participant B as B (coordinator)\n  participant C as C (down)\n  participant A as A\n  participant D as D (fallback)\n  Cl->>B: put(k, ctx, v)\n  B->>B: write locally, clock +1 at B\n  B-xC: replicate (timeout)\n  B->>A: replicate\n  B->>D: replicate with hint 'for C'\n  A-->>B: ack\n  B-->>Cl: ok (W=2 reached: B, A)\n  D-->>B: ack\n  Note over C: C recovers\n  D->>C: hinted handoff of k\n  D->>D: delete hinted copy"
+   },
+   "check": {
+    "q": "N=3, R=2, W=2, preference list [B, C, A], fallback D. C is partitioned away (alive but unreachable) during a write; the write goes to B, A and D. Then B and A crash before any handoff, and C reconnects. A read of the key now contacts C, D and E. Which statement is correct?",
+    "options": [
+     "The read may miss the new value: if C and E answer first, R = 2 is satisfied without D, the only contacted node that holds it",
+     "The read is guaranteed to return the new value because R + W > N",
+     "The read must fail, because fewer than 2 of the original preference nodes are up",
+     "C has the value, because hinted handoff is synchronous",
+     "E must hold the value, because it is next on the ring"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "Only the first holds. With B and A down, the healthy set is C, D, E. Only D has the write (as a hinted copy); C was unreachable during the write and E never got it. The coordinator returns after any 2 replies, so C plus E is a valid read quorum that sees nothing new. That is how sloppy membership breaks the R + W > N overlap proof, which only holds for fixed replica sets. Dynamo does not fail a read because original preference nodes are down; it uses the next healthy nodes. Handoff is asynchronous and C was unreachable, so C lacks the value."
+   }
+  },
+  {
+   "title": "Versioning with vector clocks",
+   "body": "<p>Each value carries a <b>vector clock</b>: a list of (node, counter). The coordinator of a write takes the clock from the client's <b>context</b> (returned by the previous get) and increments its own entry. Compare two clocks:</p><ul><li>every counter in X ≤ the one in Y (and at least one is less): X happened before Y; Y supersedes X and X can be discarded;</li><li>some counters bigger on each side: <b>concurrent</b>; both are kept as <b>siblings</b> and returned to the reader.</li></ul><p>The reader merges siblings (the cart takes the union) and writes back with a context that merges their clocks, which supersedes both. Known consequence from the paper: union-merge means a <b>deleted item can reappear</b> if the delete happened on one branch only.</p><p>Clocks grow with each new coordinator. Dynamo truncated: past a threshold (10 entries) it dropped the oldest entry by a stored timestamp. This can make a descendant look concurrent (a spurious sibling), which the paper says was not seen to be a problem in production.</p><p>Alternatives: <b>last-write-wins</b> by timestamp (Cassandra): simple, no siblings, but concurrent writes and clock skew silently lose data. <b>Dotted version vectors</b> (Riak): fix sibling explosion when many clients write through the same node.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart TB\n  D1[\"D1 [Sx:1] cart={milk}\"] --> D2[\"D2 [Sx:2] cart={milk,eggs}\"]\n  D2 --> D3[\"D3 [Sx:2, Sy:1] +bread (via Sy)\"]\n  D2 --> D4[\"D4 [Sx:2, Sz:1] -milk (via Sz)\"]\n  D3 --> D5[\"D5 [Sx:3, Sy:1, Sz:1] client merged D3 and D4 (via Sx)\"]\n  D4 --> D5"
+   },
+   "check": {
+    "q": "Compare D3 = [Sx:2, Sy:1] and D4 = [Sx:2, Sz:1] from the diagram. Which statements are true?",
+    "options": [
+     "They are concurrent: D3 has Sy ahead, D4 has Sz ahead",
+     "A read that sees both returns two siblings to the client",
+     "D4 supersedes D3 because removing items is newer",
+     "If the client merges by set union, milk comes back, so the delete is lost",
+     "D5 = [Sx:3, Sy:1, Sz:1] supersedes both D3 and D4"
+    ],
+    "answer": [
+     0,
+     1,
+     3,
+     4
+    ],
+    "why": "Each has one counter the other lacks, so neither descends from the other: concurrent, returned as siblings. Clocks know nothing about the meaning of 'remove'. A plain union brings milk back: the paper's resurrected-delete anomaly (fixable with tombstones or remove-sets, as CRDTs do). D5 is ≥ both on every entry and greater on some, so it supersedes both."
+   }
+  },
+  {
+   "title": "Repair and membership: read repair, Merkle trees, gossip",
+   "body": "<p>Three repair paths, from cheapest to most thorough:</p><ul><li><b>Read repair:</b> when a read sees a stale replica, the coordinator writes the newest version back to it.</li><li><b>Hinted handoff:</b> fixes short outages (previous step).</li><li><b>Anti-entropy with Merkle trees:</b> for long outages and lost hints. Each node keeps a hash tree per key range it hosts: leaves are hashes of keys' values, parents hash their children. Two replicas compare roots; if equal, the whole range matches. If not, they descend only into differing subtrees, so the data exchanged scales with the <i>differences</i>, not the range size. Cassandra does the same in its repair.</li></ul><p><b>Membership:</b> an administrator adds or removes nodes explicitly; a node that is merely unreachable is <i>not</i> removed, which avoids reshuffling data on every blip. Membership and token ownership spread by <b>gossip</b>: each node contacts a random peer every second and they reconcile their views. <b>Seed</b> nodes known to everyone prevent a logically partitioned ring. Failure detection is local: A treats B as failed if B does not answer A.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart TB\n  R[\"root h(h12, h34)\"] --> H12[\"h12 = h(h1, h2)\"]\n  R --> H34[\"h34 = h(h3, h4) differs\"]\n  H12 --> L1[\"keys 0-24\"]\n  H12 --> L2[\"keys 25-49\"]\n  H34 --> L3[\"keys 50-74 match\"]\n  H34 --> L4[\"keys 75-99 differ: sync only these\"]"
+   },
+   "check": {
+    "q": "Two replicas each hold 100 M keys for one range; 50 keys differ. Which statements about Merkle-tree anti-entropy are true?",
+    "options": [
+     "If the roots match, the replicas skip the range after exchanging one hash",
+     "They exchange hashes along roughly 50 root-to-leaf paths and then only the differing leaf buckets",
+     "They must stream all 100 M keys to compare them",
+     "When a node joins and key ranges are split differently, trees must be recomputed for the new ranges, which is a cost of variable ranges",
+     "Merkle trees also resolve which of two differing versions is newer"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Equal roots prove equal ranges. With few differences, only paths leading to them are explored, then those buckets are synced. Streaming everything is exactly what the tree avoids. Trees are per range, so changing range boundaries forces recalculation, one reason Dynamo moved to fixed equal-sized partitions. Merkle trees only find differences; version order still comes from vector clocks."
+   }
+  },
+  {
+   "title": "How real systems do it: Dynamo's descendants and DynamoDB",
+   "body": "<ul><li><b>Dynamo (2007):</b> internal to Amazon; per-service tuning of (N, R, W); pluggable local storage (Berkeley DB, MySQL); a coordinator for a write may be any of the top N, and the paper describes choosing the node that answered the preceding read fastest, which helps read-your-writes.</li><li><b>Cassandra:</b> Dynamo's ring, gossip, hinted handoff (bounded by a hint window, default 3 hours), read repair and Merkle-tree repair, combined with Bigtable's data model and LSM storage. Conflicts are resolved per cell by <b>last-write-wins timestamps</b>, not vector clocks. Consistency is tunable per request (ONE, QUORUM, LOCAL_QUORUM, ALL); lightweight transactions use Paxos.</li><li><b>Riak:</b> closest to the paper: vector clocks, later <b>dotted version vectors</b>, and built-in CRDT data types (sets, counters, maps) so merges are automatic and correct.</li><li><b>Amazon DynamoDB</b> (the AWS service, described at USENIX ATC 2022) is <i>not</i> leaderless. Each partition is a replication group across three availability zones that runs <b>Multi-Paxos</b>; the leader serves writes and strongly consistent reads, and other replicas serve eventually consistent reads. Some replicas are log-only to speed up healing. AWS traded Dynamo's always-writable design for simpler semantics and predictable performance, with a managed control plane doing splits and placement.</li></ul>",
+   "check": {
+    "q": "A team says 'we use DynamoDB, so we get Dynamo-style siblings and vector clocks'. Which statements are true?",
+    "options": [
+     "DynamoDB partitions use leader-based Multi-Paxos replication, not leaderless sloppy quorums",
+     "DynamoDB offers strongly consistent reads served by the partition leader",
+     "DynamoDB returns sibling versions to the application to merge",
+     "Cassandra resolves concurrent writes to the same cell by last-write-wins timestamps rather than returning siblings",
+     "DynamoDB requires the client to send a vector-clock context with each put"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "The 2022 paper describes Multi-Paxos replication groups per partition with a leader that handles writes and strongly consistent reads. There are no siblings or vector-clock contexts in its API; conditional writes and transactions serve the concurrency-control role. Cassandra's per-cell last-write-wins is true and is the contrast: no siblings there either. (DynamoDB global tables also reconcile cross-region conflicts by last writer wins, a separate feature from in-region replication.)"
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "1. Requirements",
+   "prompt": "<p><i>Design a highly available key-value store.</i> Pin down functional and non-functional requirements, and the question that decides between a leader-based and a leaderless design.</p>",
+   "hints": [
+    "What must happen to a write during a partition?",
+    "Which latency percentile?",
+    "Do you need multi-key transactions or range scans?"
+   ],
+   "reference": "<p><b>Functional:</b> <code>get(key) → (values[], context)</code>, <code>put(key, context, value)</code>, delete; values up to 1 MB; no range scans or multi-key transactions.</p><p><b>Non-functional:</b> writes always accepted, even with nodes or a data centre unreachable; p99.9 latency &lt; 300 ms (the paper's SLA framing); 10 TB growing to 100 TB; add or remove nodes without downtime; no single point of failure or special node; durability: no acknowledged write lost if at least one replica survives.</p><p><b>Deciding question:</b> may two clients' concurrent writes produce a conflict the application must merge, or must the store give linearizable reads and writes? Conflicts acceptable → leaderless Dynamo design. Not acceptable → a leader per partition with consensus (Raft or Multi-Paxos, as in DynamoDB, Spanner and TiKV), which gives up write availability on the minority side of a partition.</p>",
+   "rubric": [
+    "states the write-availability requirement explicitly",
+    "uses a tail percentile for latency",
+    "excludes range scans and transactions or asks",
+    "asks whether application-level conflict resolution is acceptable",
+    "names the leader-plus-consensus alternative and what it costs"
+   ]
+  },
+  {
+   "title": "2. Capacity estimate",
+   "prompt": "<p>Estimate storage with replication, node count and per-node load. Assume 10 TB of logical data, 1 KB values, 300 K reads/s and 100 K writes/s at peak, (N, R, W) = (3, 2, 2).</p>",
+   "hints": [
+    "Replication multiplies storage and write fan-out.",
+    "Leave disk headroom for compaction and rebalancing.",
+    "Each logical read touches R replicas."
+   ],
+   "reference": "<p><b>Keys:</b> 10 TB / 1 KB = 10 billion keys.</p><p><b>Storage:</b> 10 TB × N=3 = 30 TB. LSM storage needs space for compaction and for receiving data during rebalancing: plan to fill disks to 50 %. Nodes with 2 TB SSD → 1 TB effective → 30 nodes; round up to 36 for growth and for losing a whole zone of 12.</p><p><b>Writes:</b> 100 K/s × 3 replicas = 300 K replica writes/s / 36 ≈ 8.3 K/s per node: easy for an LSM engine (sequential log appends).</p><p><b>Reads:</b> 300 K/s × R=2 = 600 K replica reads/s / 36 ≈ 17 K/s per node. Each may cost an SSD read plus bloom-filter checks; with hot keys in the page cache this fits, but it is the number to watch at p99.9.</p><p><b>Network:</b> (300 K + 600 K) × 1 KB ≈ 0.9 GB/s cluster-wide, about 25 MB/s per node: fine.</p><p><b>Tokens:</b> Q = 4,096 fixed partitions / 36 nodes ≈ 114 per node, giving even load and small units to move.</p>",
+   "rubric": [
+    "computes key count",
+    "applies replication factor to storage",
+    "leaves headroom for compaction and rebalancing",
+    "computes per-node replica writes and reads using N and R",
+    "sizes partitions or tokens per node"
+   ]
+  },
+  {
+   "title": "3. API and data model",
+   "prompt": "<p>Define the API, what the opaque context contains, and how a replica stores versions.</p>",
+   "hints": [
+    "Why must put take a context?",
+    "What does a replica do when a new version arrives?"
+   ],
+   "reference": "<p><b>API:</b> <code>get(key)</code> returns all sibling values plus one context (the merged vector clock of the siblings). <code>put(key, context, value)</code>: the context says which versions this write supersedes. A put without a context creates a version concurrent with everything existing.</p><p><b>Replica storage:</b> key → list of (vector clock, value) where no version dominates another. On receiving a version V: if an existing version dominates or equals V, drop V; else remove existing versions V dominates and add V. Deletes are writes of a tombstone version, so a delete is ordered like any write and can be garbage-collected later.</p><p><b>Placement metadata:</b> partition → token owners, spread by gossip; clients may be partition-aware (route directly to a coordinator) or go through a load balancer to any node (one more hop).</p><p>Rejected: a server-side timestamp instead of the context (LWW). Simpler API, but two concurrent cart adds would lose one silently.</p>",
+   "rubric": [
+    "get returns siblings plus context",
+    "put carries context to declare superseded versions",
+    "replica keeps only non-dominated versions",
+    "deletes as tombstone versions",
+    "rejects LWW with the lost-update example"
+   ]
+  },
+  {
+   "title": "4. High-level design",
+   "prompt": "<p>Describe the components on each node and the life of a put and a get.</p>",
+   "hints": [
+    "Every node runs the same code: what modules?",
+    "Who coordinates a request?"
+   ],
+   "reference": "<p><b>Every node is identical:</b> request coordinator, membership and failure detection (gossip), partition map, local storage engine (LSM: commit log, memtable, SSTables), hint store, anti-entropy (Merkle trees per partition), read-repair logic.</p><p><b>Put:</b> client → any node → forwarded to a coordinator in the top N of the preference list. Coordinator builds the new clock (context + 1 at itself), writes locally, sends to the other N − 1 healthy nodes (fallbacks with hints if some are down), and replies after W acks.</p><p><b>Get:</b> coordinator asks the first N healthy nodes, waits for R replies, removes dominated versions, returns siblings plus merged context; in the background, writes the newest versions back to stale replicas (read repair).</p><p><b>Background:</b> hinted handoff on recovery; periodic Merkle comparisons per partition with each replica peer.</p><p>Rejected: a central metadata master for routing (as in GFS/HDFS). It simplifies placement but adds a special node to every request path or cache, against the 'no special nodes' requirement.</p>",
+   "rubric": [
+    "symmetric nodes with named modules",
+    "put path with clock increment and W acks",
+    "get path with R replies and sibling reconciliation",
+    "read repair",
+    "hinted handoff and Merkle anti-entropy in background",
+    "rejects central master with reason"
+   ]
+  },
+  {
+   "title": "5. Deep dive: choosing N, R, W",
+   "prompt": "<p>The interviewer asks: <i>What do (3,2,2), (3,1,3), (3,3,1) and (3,1,1) each give you, and which would you use for a shopping cart, a session store and a product catalog?</i></p>",
+   "hints": [
+    "R + W > N gives overlap (with strict quorums).",
+    "Which settings make writes depend on all replicas being up?",
+    "What does W = 1 risk?"
+   ],
+   "reference": "<ul><li><b>(3,2,2):</b> overlap (R + W = 4 &gt; 3), tolerates one slow or failed replica on both paths. The default for the cart: available and usually consistent.</li><li><b>(3,1,3):</b> fast reads, but writes need all three replicas (or sloppy fallbacks); write availability and write tail latency suffer. Good for read-heavy, rarely-written data like a product catalog.</li><li><b>(3,3,1):</b> writes fast and highly available, reads must reach all three; write durability is weak (one ack: lose that node before replication and the write is gone). Rarely a good trade.</li><li><b>(3,1,1):</b> no overlap guarantee; fastest; stale reads common. Fine for a session store or cache-like data where staleness and occasional loss are acceptable.</li></ul><p>Sloppy quorums weaken all overlap claims during failures; the paper notes services tuned these per use case, and that W = 1 risks durability.</p><p>Tail latency: with W = 2 the write waits for the second-fastest of three replicas, so a single slow disk does not hurt p99.9; with W = 3 it always waits for the slowest.</p>",
+   "rubric": [
+    "explains R + W > N overlap",
+    "identifies W = N hurting write availability and tail latency",
+    "identifies W = 1 durability risk",
+    "maps each setting to a fitting use case",
+    "notes sloppy quorum weakens overlap",
+    "connects quorum size to tail latency"
+   ]
+  },
+  {
+   "title": "6. Failure handling",
+   "prompt": "<p>Cover: transient node failure, permanent node loss, data-centre partition, disk corruption, a node that joins, and clock skew.</p>",
+   "hints": [
+    "Which mechanism handles seconds, hours and forever?",
+    "What does the design do without synchronized clocks?"
+   ],
+   "reference": "<ul><li><b>Transient failure:</b> sloppy quorum to fallbacks with hints; hinted handoff on recovery; failure detection is local, so no global decision is needed.</li><li><b>Hints lost or outage longer than the hint window:</b> Merkle-tree anti-entropy repairs the replica.</li><li><b>Permanent loss:</b> admin removes the node; its partitions get new owners from the remaining nodes (many sources thanks to vnodes or fixed partitions) and are streamed from surviving replicas.</li><li><b>DC partition:</b> preference lists span data centres, so both sides keep accepting writes; siblings are reconciled after healing.</li><li><b>Disk corruption:</b> checksums at the storage layer detect bad blocks; the replica is rebuilt from peers via anti-entropy.</li><li><b>Join:</b> admin adds the node; it gossips in, takes partitions, and existing owners stream data to it, then hand over ownership.</li><li><b>Clock skew:</b> correctness does not depend on wall clocks (vector clocks give causal order); timestamps are used only to truncate old clock entries.</li><li><b>Sibling explosion:</b> many concurrent writers without contexts grow sibling lists; cap them, alert, and fix the client to read before writing.</li></ul>",
+   "rubric": [
+    "sloppy quorum plus hinted handoff for transient failures",
+    "Merkle anti-entropy for long outages",
+    "explicit membership for permanent changes",
+    "writes continue on both sides of a DC partition",
+    "no reliance on synchronized clocks",
+    "mentions sibling growth as an operational risk"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why did Dynamo choose explicit, admin-driven membership changes instead of automatically removing nodes that stop responding?",
+   "rubric": [
+    "most outages are transient",
+    "auto-removal triggers expensive rebalancing and data movement",
+    "flapping nodes would cause churn",
+    "hinted handoff already covers transient failures",
+    "failure detection stays local and cheap"
+   ],
+   "model": "<p>Most node failures in a data centre are short (reboots, network blips). Removing a node would reassign its ranges and stream gigabytes to new owners, then do it all again when the node returns, and a flapping node would keep the cluster rebalancing. Because sloppy quorums and hinted handoff already keep requests working during short outages, Dynamo only needs local, per-request failure detection; permanent changes are rare and left to an operator.</p>"
+  },
+  {
+   "q": "When would you not use a Dynamo-style leaderless store?",
+   "rubric": [
+    "need linearizability or compare-and-set",
+    "invariants like balances or uniqueness",
+    "application cannot merge conflicts sensibly",
+    "multi-key transactions or range scans",
+    "prefer leader plus consensus (Raft/Paxos) or Spanner-like"
+   ],
+   "model": "<p>When correctness needs a single order of writes: account balances, inventory decrements, unique usernames, locks, or any read-modify-write that cannot be merged. Siblings there mean money or invariants are wrong. Also when you need range scans or multi-key transactions. Use leader-per-partition with consensus (etcd/Raft, DynamoDB's Multi-Paxos, Spanner with TrueTime) and accept that the minority side of a partition cannot write.</p>"
+  },
+  {
+   "q": "Cassandra uses last-write-wins timestamps where Dynamo used vector clocks. What breaks, and why might Cassandra accept it?",
+   "rubric": [
+    "concurrent writes: one silently lost",
+    "clock skew can make an older write win",
+    "no siblings: simpler API and no read-time merging",
+    "per-cell LWW limits the blast radius in wide rows",
+    "can be mitigated with CRDT-like types or LWT (Paxos)"
+   ],
+   "model": "<p>With LWW, two concurrent updates to the same cell keep only the higher timestamp, so one update is lost without any signal, and a node with a fast clock can make its older write win. Cassandra accepts this for a simpler model: no siblings, no client-side merging. It narrows the damage by resolving per column (cell) rather than per row, and offers counters, collections and lightweight transactions (Paxos) where lost updates matter.</p>"
+  },
+  {
+   "q": "R + W > N is often described as 'strong consistency'. Why is that wrong for Dynamo?",
+   "rubric": [
+    "sloppy quorum breaks overlap",
+    "concurrent writes still create siblings",
+    "no linearizability: a read concurrent with a write can see old then new then old",
+    "read repair is asynchronous",
+    "overlap is necessary, not sufficient"
+   ],
+   "model": "<p>Overlap only guarantees that a read set contains a node with the latest <i>completed</i> write among the true replicas. Sloppy quorums can put writes on fallback nodes outside the read set. Concurrent writes produce siblings rather than one order. A write in progress can be seen by one read and missed by a later one, which violates linearizability. Read repair runs after the read returns. So quorums give probabilistic freshness, not strong consistency.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build a miniature Dynamo, deterministic and in one process:</p><ul><li><code>VClock</code>: compare (BEFORE, AFTER, EQUAL, CONCURRENT), merge, increment.</li><li><code>Ring.preferenceList</code>: walk clockwise from the key's position over virtual nodes, wrapping, collecting distinct physical nodes.</li><li><code>Dynamo.put/get</code>: sloppy quorum over the first N healthy nodes, hints for substitutes, W and R checks, sibling reconciliation by vector clock.</li><li><code>Dynamo.handoff</code>: deliver hints to recovered owners and drop the hinted copies.</li></ul><p>Ring positions are passed in directly (no hashing) so the tests are exact. Run with <code>java DynamoLab.java</code> (JDK 17+).</p>",
+  "filename": "DynamoLab.java",
+  "run": "java DynamoLab.java",
+  "starter": "import java.util.*;\n\npublic class DynamoLab {\n    static int failures = 0;\n\n    static void check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        if (!ok) failures++;\n    }\n\n    static VClock vc(Object... kv) {\n        VClock c = new VClock();\n        for (int i = 0; i < kv.length; i += 2) c.counters.put((String) kv[i], (Long) (long) (int) kv[i + 1]);\n        return c;\n    }\n\n    static Set<String> values(List<Versioned> vs) {\n        Set<String> s = new TreeSet<>();\n        if (vs != null) for (Versioned v : vs) s.add(v.value());\n        return s;\n    }\n\n    /** Five nodes A..E, two vnodes each, at fixed tokens on a ring of size 1000. */\n    static Dynamo fiveNodes(int n, int r, int w) {\n        Dynamo d = new Dynamo(n, r, w);\n        String[] names = {\"A\", \"B\", \"C\", \"D\", \"E\"};\n        for (int i = 0; i < 5; i++) {\n            d.ring.addVnode(i * 100 + 50, names[i]);        // 50 A, 150 B, 250 C, 350 D, 450 E\n            d.ring.addVnode(i * 100 + 550, names[i]);       // 550 A, 650 B, 750 C, 850 D, 950 E\n        }\n        return d;\n    }\n\n    public static void main(String[] args) {\n        // ---------- vector clocks ----------\n        check(\"empty vs empty is EQUAL\", new VClock().compare(new VClock()) == VClock.Order.EQUAL);\n        check(\"{A:1} BEFORE {A:1,B:1}\", vc(\"A\", 1).compare(vc(\"A\", 1, \"B\", 1)) == VClock.Order.BEFORE);\n        check(\"{A:2,B:1} AFTER {A:1}\", vc(\"A\", 2, \"B\", 1).compare(vc(\"A\", 1)) == VClock.Order.AFTER);\n        check(\"{A:2} vs {A:1,B:1} CONCURRENT\", vc(\"A\", 2).compare(vc(\"A\", 1, \"B\", 1)) == VClock.Order.CONCURRENT);\n        check(\"missing entry counts as 0: {A:1,B:0} EQUAL {A:1}\", vc(\"A\", 1, \"B\", 0).compare(vc(\"A\", 1)) == VClock.Order.EQUAL);\n        {\n            VClock m = vc(\"A\", 3, \"B\", 1).merge(vc(\"A\", 1, \"C\", 2));\n            check(\"merge takes per-node max\", m.compare(vc(\"A\", 3, \"B\", 1, \"C\", 2)) == VClock.Order.EQUAL);\n            VClock a = vc(\"A\", 1);\n            VClock b = a.incremented(\"A\");\n            check(\"increment returns a new clock and leaves the old one alone\",\n                  b.compare(vc(\"A\", 2)) == VClock.Order.EQUAL && a.compare(vc(\"A\", 1)) == VClock.Order.EQUAL);\n        }\n\n        // ---------- preference list ----------\n        {\n            Ring empty = new Ring();\n            check(\"empty ring gives empty preference list\", empty.preferenceList(10, 3).isEmpty());\n            Dynamo d = fiveNodes(3, 2, 2);\n            check(\"key 100 -> B, C, D\", d.ring.preferenceList(100, 3).equals(List.of(\"B\", \"C\", \"D\")));\n            check(\"key exactly on a token belongs to that token (150 -> B, C, D)\", d.ring.preferenceList(150, 3).equals(List.of(\"B\", \"C\", \"D\")));\n            check(\"wraps around: key 960 -> A, B, C\", d.ring.preferenceList(960, 3).equals(List.of(\"A\", \"B\", \"C\")));\n            check(\"asks for more than the physical nodes: returns each node once\",\n                  d.ring.preferenceList(0, 9).equals(List.of(\"A\", \"B\", \"C\", \"D\", \"E\")));\n            Ring r = new Ring();\n            r.addVnode(10, \"X\"); r.addVnode(20, \"X\"); r.addVnode(30, \"Y\"); r.addVnode(40, \"X\"); r.addVnode(50, \"Z\");\n            check(\"skips repeated vnodes of the same physical node\", r.preferenceList(5, 3).equals(List.of(\"X\", \"Y\", \"Z\")));\n        }\n\n        // ---------- quorum reads and writes ----------\n        {\n            Dynamo d = fiveNodes(3, 2, 2);\n            List<Versioned> g0 = d.get(100, \"k\");\n            check(\"get of unknown key returns empty list\", g0 != null && g0.isEmpty());\n            check(\"put succeeds with all nodes up\", d.put(100, \"k\", \"v1\", new VClock(), null));\n            List<Versioned> got = d.get(100, \"k\");\n            check(\"get returns the single version\", values(got).equals(Set.of(\"v1\")) && got != null && got.size() == 1);\n            check(\"stored on exactly the 3 preference nodes\", d.replicaCount(\"k\") == 3);\n            d.put(100, \"k\", \"v2\", got == null || got.isEmpty() ? new VClock() : got.get(0).clock(), null);\n            List<Versioned> g2 = d.get(100, \"k\");\n            check(\"write with context supersedes: one version v2\", values(g2).equals(Set.of(\"v2\")) && g2.size() == 1);\n        }\n        {\n            // concurrent writes from two coordinators without context -> siblings\n            Dynamo d = fiveNodes(3, 2, 2);\n            d.put(100, \"cart\", \"milk\", new VClock(), \"B\");\n            d.put(100, \"cart\", \"eggs\", new VClock(), \"C\");\n            List<Versioned> s = d.get(100, \"cart\");\n            check(\"concurrent writes produce two siblings\", values(s).equals(Set.of(\"milk\", \"eggs\")) && s != null && s.size() == 2);\n            VClock ctx = new VClock();\n            if (s != null) for (Versioned v : s) ctx = ctx.merge(v.clock());\n            d.put(100, \"cart\", \"milk+eggs\", ctx, \"B\");\n            check(\"write with merged context reconciles siblings\", values(d.get(100, \"cart\")).equals(Set.of(\"milk+eggs\")));\n            d.put(100, \"cart\", \"milk+eggs\", ctx, \"C\");    // a stale duplicate of the context, different coordinator\n            List<Versioned> s2 = d.get(100, \"cart\");\n            check(\"same context from another coordinator is concurrent again\", s2 != null && s2.size() == 2);\n        }\n\n        // ---------- sloppy quorum and hinted handoff ----------\n        {\n            Dynamo d = fiveNodes(3, 2, 2);\n            d.setUp(\"C\", false);                          // C is in the preference list B, C, D\n            check(\"put succeeds with one preference node down (sloppy quorum)\", d.put(100, \"k\", \"v\", new VClock(), null));\n            check(\"E holds a hint for C\", d.hintsHeldBy(\"E\").equals(List.of(\"C:k\")));\n            check(\"read still sees the value\", values(d.get(100, \"k\")).equals(Set.of(\"v\")));\n            d.setUp(\"C\", true);\n            int delivered = d.handoff();\n            check(\"handoff delivers 1 hint after C recovers\", delivered == 1);\n            check(\"hint removed from E and C now has the data\",\n                  d.hintsHeldBy(\"E\").isEmpty() && d.has(\"C\", \"k\") && !d.has(\"E\", \"k\"));\n            check(\"handoff again delivers nothing\", d.handoff() == 0);\n        }\n        {\n            Dynamo d = fiveNodes(3, 2, 2);\n            d.setUp(\"C\", false); d.setUp(\"D\", false);\n            d.put(100, \"k\", \"v\", new VClock(), null);\n            check(\"hints are held while the target is still down\", d.handoff() == 0 && d.hintsHeldBy(\"E\").size() == 1);\n            d.setUp(\"D\", true);\n            check(\"partial recovery delivers only D's hint\", d.handoff() == 1);\n        }\n        {\n            Dynamo d = fiveNodes(3, 2, 3);\n            for (String n : List.of(\"A\", \"B\", \"C\")) d.setUp(n, false);\n            check(\"W=3 with only 2 healthy nodes in the cluster fails\", !d.put(100, \"k\", \"v\", new VClock(), null));\n            Dynamo d2 = fiveNodes(3, 3, 2);\n            d2.put(100, \"k\", \"v\", new VClock(), null);\n            for (String n : List.of(\"A\", \"B\", \"C\")) d2.setUp(n, false);\n            check(\"R=3 with only 2 healthy nodes returns null\", d2.get(100, \"k\") == null);\n        }\n\n        // ---------- larger randomized check ----------\n        {\n            Dynamo d = fiveNodes(3, 2, 2);\n            Random rnd = new Random(5);\n            Map<String, String> latest = new HashMap<>();\n            String[] names = {\"A\", \"B\", \"C\", \"D\", \"E\"};\n            boolean ok = true;\n            for (int step = 0; step < 3_000; step++) {\n                for (String n : names) d.setUp(n, true);\n                d.setUp(names[rnd.nextInt(5)], false);           // one random node down per step\n                if (step % 7 == 0) d.handoff();\n                String key = \"k\" + rnd.nextInt(200);\n                long pos = Math.floorMod(key.hashCode() * 31L, 1000);\n                List<Versioned> cur = d.get(pos, key);\n                VClock ctx = new VClock();\n                if (cur != null) for (Versioned v : cur) ctx = ctx.merge(v.clock());\n                String val = \"v\" + step;\n                if (d.put(pos, key, val, ctx, null)) latest.put(key, val);\n            }\n            for (String n : names) d.setUp(n, true);\n            d.handoff();\n            for (Map.Entry<String, String> e : latest.entrySet()) {\n                long pos = Math.floorMod(e.getKey().hashCode() * 31L, 1000);\n                List<Versioned> got = d.get(pos, e.getKey());\n                if (got == null || got.size() != 1 || !got.get(0).value().equals(e.getValue())) { ok = false; break; }\n            }\n            check(\"3,000 read-modify-writes with rolling failures: every key reads its latest write, no siblings\", ok && !latest.isEmpty());\n            int hints = 0;\n            for (String n : names) hints += d.hintsHeldBy(n).size();\n            check(\"all hints drained after full recovery\", hints == 0);\n        }\n\n        System.out.println(failures == 0 ? \"ALL PASSED\" : failures + \" FAILED\");\n        if (failures > 0) System.exit(1);\n    }\n}\n\n/** Vector clock: node -> counter. A missing node counts as 0. */\nfinal class VClock {\n    enum Order { BEFORE, AFTER, EQUAL, CONCURRENT }\n    final TreeMap<String, Long> counters = new TreeMap<>();\n\n    /** BEFORE if every entry <= o's and one is <; AFTER the reverse; EQUAL if all equal; else CONCURRENT. */\n    Order compare(VClock o) {\n        return Order.EQUAL; // TODO\n    }\n\n    /** New clock with the per-node maximum. */\n    VClock merge(VClock o) {\n        return new VClock(); // TODO\n    }\n\n    /** New clock equal to this one with node's counter + 1. Do not modify this clock. */\n    VClock incremented(String node) {\n        return new VClock(); // TODO\n    }\n\n    @Override public String toString() { return counters.toString(); }\n}\n\nrecord Versioned(String value, VClock clock) {}\n\n/** Consistent-hash ring of virtual nodes (token -> physical node). */\nfinal class Ring {\n    final TreeMap<Long, String> tokens = new TreeMap<>();\n\n    void addVnode(long token, String node) { tokens.put(token, node); }\n\n    /** Walk clockwise from the first token >= pos (wrapping), collecting up to n distinct physical nodes. */\n    List<String> preferenceList(long pos, int n) {\n        return new ArrayList<>(); // TODO\n    }\n}\n\n/** A tiny Dynamo: N replicas, R/W quorums, sloppy quorum with hinted handoff, vector-clock siblings. */\nfinal class Dynamo {\n    final int n, r, w;\n    final Ring ring = new Ring();\n    private final Map<String, Boolean> up = new HashMap<>();\n    /** node -> key -> sibling versions (none dominates another). */\n    private final Map<String, Map<String, List<Versioned>>> store = new HashMap<>();\n    /** holder -> list of {intended node, key} hints, in arrival order. */\n    private final Map<String, List<String[]>> hints = new HashMap<>();\n\n    Dynamo(int n, int r, int w) { this.n = n; this.r = r; this.w = w; }\n\n    void setUp(String node, boolean isUp) { up.put(node, isUp); }\n    boolean isUp(String node) { return up.getOrDefault(node, true); }\n\n    /**\n     * put: targets = the first n HEALTHY nodes walking the full preference list. Each of the top-n nodes that is\n     * down is covered by one substitute beyond the top n, which records a hint {intended, key}.\n     * Fail (return false) if fewer than w targets. Coordinator = given node, else the first target.\n     * New version clock = context incremented at the coordinator. Store it on every target:\n     * drop versions it dominates; skip it if an existing version dominates or equals it.\n     */\n    boolean put(long pos, String key, String value, VClock context, String coordinator) {\n        return false; // TODO\n    }\n\n    /** Read the same targets as put; null if fewer than r; else all non-dominated versions, sorted by value. */\n    List<Versioned> get(long pos, String key) {\n        return new ArrayList<>(); // TODO\n    }\n\n    /**\n     * For every hint whose intended node and holder are up: copy the holder's versions of that key to the\n     * intended node, drop the hint, and drop the holder's copy once it holds no other hint for that key.\n     * Return the number of hints delivered.\n     */\n    int handoff() {\n        return 0; // TODO\n    }\n\n    // ----- test helpers -----\n    List<String> hintsHeldBy(String node) {\n        List<String> out = new ArrayList<>();\n        for (String[] h : hints.getOrDefault(node, List.of())) out.add(h[0] + \":\" + h[1]);\n        return out;\n    }\n    boolean has(String node, String key) { return !store.getOrDefault(node, Map.of()).getOrDefault(key, List.of()).isEmpty(); }\n    int replicaCount(String key) {\n        int c = 0;\n        for (String node : store.keySet()) if (has(node, key)) c++;\n        return c;\n    }\n}\n",
+  "solution": "import java.util.*;\n\npublic class DynamoLab {\n    static int failures = 0;\n\n    static void check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        if (!ok) failures++;\n    }\n\n    static VClock vc(Object... kv) {\n        VClock c = new VClock();\n        for (int i = 0; i < kv.length; i += 2) c.counters.put((String) kv[i], (Long) (long) (int) kv[i + 1]);\n        return c;\n    }\n\n    static Set<String> values(List<Versioned> vs) {\n        Set<String> s = new TreeSet<>();\n        if (vs != null) for (Versioned v : vs) s.add(v.value());\n        return s;\n    }\n\n    /** Five nodes A..E, two vnodes each, at fixed tokens on a ring of size 1000. */\n    static Dynamo fiveNodes(int n, int r, int w) {\n        Dynamo d = new Dynamo(n, r, w);\n        String[] names = {\"A\", \"B\", \"C\", \"D\", \"E\"};\n        for (int i = 0; i < 5; i++) {\n            d.ring.addVnode(i * 100 + 50, names[i]);        // 50 A, 150 B, 250 C, 350 D, 450 E\n            d.ring.addVnode(i * 100 + 550, names[i]);       // 550 A, 650 B, 750 C, 850 D, 950 E\n        }\n        return d;\n    }\n\n    public static void main(String[] args) {\n        // ---------- vector clocks ----------\n        check(\"empty vs empty is EQUAL\", new VClock().compare(new VClock()) == VClock.Order.EQUAL);\n        check(\"{A:1} BEFORE {A:1,B:1}\", vc(\"A\", 1).compare(vc(\"A\", 1, \"B\", 1)) == VClock.Order.BEFORE);\n        check(\"{A:2,B:1} AFTER {A:1}\", vc(\"A\", 2, \"B\", 1).compare(vc(\"A\", 1)) == VClock.Order.AFTER);\n        check(\"{A:2} vs {A:1,B:1} CONCURRENT\", vc(\"A\", 2).compare(vc(\"A\", 1, \"B\", 1)) == VClock.Order.CONCURRENT);\n        check(\"missing entry counts as 0: {A:1,B:0} EQUAL {A:1}\", vc(\"A\", 1, \"B\", 0).compare(vc(\"A\", 1)) == VClock.Order.EQUAL);\n        {\n            VClock m = vc(\"A\", 3, \"B\", 1).merge(vc(\"A\", 1, \"C\", 2));\n            check(\"merge takes per-node max\", m.compare(vc(\"A\", 3, \"B\", 1, \"C\", 2)) == VClock.Order.EQUAL);\n            VClock a = vc(\"A\", 1);\n            VClock b = a.incremented(\"A\");\n            check(\"increment returns a new clock and leaves the old one alone\",\n                  b.compare(vc(\"A\", 2)) == VClock.Order.EQUAL && a.compare(vc(\"A\", 1)) == VClock.Order.EQUAL);\n        }\n\n        // ---------- preference list ----------\n        {\n            Ring empty = new Ring();\n            check(\"empty ring gives empty preference list\", empty.preferenceList(10, 3).isEmpty());\n            Dynamo d = fiveNodes(3, 2, 2);\n            check(\"key 100 -> B, C, D\", d.ring.preferenceList(100, 3).equals(List.of(\"B\", \"C\", \"D\")));\n            check(\"key exactly on a token belongs to that token (150 -> B, C, D)\", d.ring.preferenceList(150, 3).equals(List.of(\"B\", \"C\", \"D\")));\n            check(\"wraps around: key 960 -> A, B, C\", d.ring.preferenceList(960, 3).equals(List.of(\"A\", \"B\", \"C\")));\n            check(\"asks for more than the physical nodes: returns each node once\",\n                  d.ring.preferenceList(0, 9).equals(List.of(\"A\", \"B\", \"C\", \"D\", \"E\")));\n            Ring r = new Ring();\n            r.addVnode(10, \"X\"); r.addVnode(20, \"X\"); r.addVnode(30, \"Y\"); r.addVnode(40, \"X\"); r.addVnode(50, \"Z\");\n            check(\"skips repeated vnodes of the same physical node\", r.preferenceList(5, 3).equals(List.of(\"X\", \"Y\", \"Z\")));\n        }\n\n        // ---------- quorum reads and writes ----------\n        {\n            Dynamo d = fiveNodes(3, 2, 2);\n            List<Versioned> g0 = d.get(100, \"k\");\n            check(\"get of unknown key returns empty list\", g0 != null && g0.isEmpty());\n            check(\"put succeeds with all nodes up\", d.put(100, \"k\", \"v1\", new VClock(), null));\n            List<Versioned> got = d.get(100, \"k\");\n            check(\"get returns the single version\", values(got).equals(Set.of(\"v1\")) && got != null && got.size() == 1);\n            check(\"stored on exactly the 3 preference nodes\", d.replicaCount(\"k\") == 3);\n            d.put(100, \"k\", \"v2\", got == null || got.isEmpty() ? new VClock() : got.get(0).clock(), null);\n            List<Versioned> g2 = d.get(100, \"k\");\n            check(\"write with context supersedes: one version v2\", values(g2).equals(Set.of(\"v2\")) && g2.size() == 1);\n        }\n        {\n            // concurrent writes from two coordinators without context -> siblings\n            Dynamo d = fiveNodes(3, 2, 2);\n            d.put(100, \"cart\", \"milk\", new VClock(), \"B\");\n            d.put(100, \"cart\", \"eggs\", new VClock(), \"C\");\n            List<Versioned> s = d.get(100, \"cart\");\n            check(\"concurrent writes produce two siblings\", values(s).equals(Set.of(\"milk\", \"eggs\")) && s != null && s.size() == 2);\n            VClock ctx = new VClock();\n            if (s != null) for (Versioned v : s) ctx = ctx.merge(v.clock());\n            d.put(100, \"cart\", \"milk+eggs\", ctx, \"B\");\n            check(\"write with merged context reconciles siblings\", values(d.get(100, \"cart\")).equals(Set.of(\"milk+eggs\")));\n            d.put(100, \"cart\", \"milk+eggs\", ctx, \"C\");    // a stale duplicate of the context, different coordinator\n            List<Versioned> s2 = d.get(100, \"cart\");\n            check(\"same context from another coordinator is concurrent again\", s2 != null && s2.size() == 2);\n        }\n\n        // ---------- sloppy quorum and hinted handoff ----------\n        {\n            Dynamo d = fiveNodes(3, 2, 2);\n            d.setUp(\"C\", false);                          // C is in the preference list B, C, D\n            check(\"put succeeds with one preference node down (sloppy quorum)\", d.put(100, \"k\", \"v\", new VClock(), null));\n            check(\"E holds a hint for C\", d.hintsHeldBy(\"E\").equals(List.of(\"C:k\")));\n            check(\"read still sees the value\", values(d.get(100, \"k\")).equals(Set.of(\"v\")));\n            d.setUp(\"C\", true);\n            int delivered = d.handoff();\n            check(\"handoff delivers 1 hint after C recovers\", delivered == 1);\n            check(\"hint removed from E and C now has the data\",\n                  d.hintsHeldBy(\"E\").isEmpty() && d.has(\"C\", \"k\") && !d.has(\"E\", \"k\"));\n            check(\"handoff again delivers nothing\", d.handoff() == 0);\n        }\n        {\n            Dynamo d = fiveNodes(3, 2, 2);\n            d.setUp(\"C\", false); d.setUp(\"D\", false);\n            d.put(100, \"k\", \"v\", new VClock(), null);\n            check(\"hints are held while the target is still down\", d.handoff() == 0 && d.hintsHeldBy(\"E\").size() == 1);\n            d.setUp(\"D\", true);\n            check(\"partial recovery delivers only D's hint\", d.handoff() == 1);\n        }\n        {\n            Dynamo d = fiveNodes(3, 2, 3);\n            for (String n : List.of(\"A\", \"B\", \"C\")) d.setUp(n, false);\n            check(\"W=3 with only 2 healthy nodes in the cluster fails\", !d.put(100, \"k\", \"v\", new VClock(), null));\n            Dynamo d2 = fiveNodes(3, 3, 2);\n            d2.put(100, \"k\", \"v\", new VClock(), null);\n            for (String n : List.of(\"A\", \"B\", \"C\")) d2.setUp(n, false);\n            check(\"R=3 with only 2 healthy nodes returns null\", d2.get(100, \"k\") == null);\n        }\n\n        // ---------- larger randomized check ----------\n        {\n            Dynamo d = fiveNodes(3, 2, 2);\n            Random rnd = new Random(5);\n            Map<String, String> latest = new HashMap<>();\n            String[] names = {\"A\", \"B\", \"C\", \"D\", \"E\"};\n            boolean ok = true;\n            for (int step = 0; step < 3_000; step++) {\n                for (String n : names) d.setUp(n, true);\n                d.setUp(names[rnd.nextInt(5)], false);           // one random node down per step\n                if (step % 7 == 0) d.handoff();\n                String key = \"k\" + rnd.nextInt(200);\n                long pos = Math.floorMod(key.hashCode() * 31L, 1000);\n                List<Versioned> cur = d.get(pos, key);\n                VClock ctx = new VClock();\n                if (cur != null) for (Versioned v : cur) ctx = ctx.merge(v.clock());\n                String val = \"v\" + step;\n                if (d.put(pos, key, val, ctx, null)) latest.put(key, val);\n            }\n            for (String n : names) d.setUp(n, true);\n            d.handoff();\n            for (Map.Entry<String, String> e : latest.entrySet()) {\n                long pos = Math.floorMod(e.getKey().hashCode() * 31L, 1000);\n                List<Versioned> got = d.get(pos, e.getKey());\n                if (got == null || got.size() != 1 || !got.get(0).value().equals(e.getValue())) { ok = false; break; }\n            }\n            check(\"3,000 read-modify-writes with rolling failures: every key reads its latest write, no siblings\", ok && !latest.isEmpty());\n            int hints = 0;\n            for (String n : names) hints += d.hintsHeldBy(n).size();\n            check(\"all hints drained after full recovery\", hints == 0);\n        }\n\n        System.out.println(failures == 0 ? \"ALL PASSED\" : failures + \" FAILED\");\n        if (failures > 0) System.exit(1);\n    }\n}\n\n/** Vector clock: node -> counter. A missing node counts as 0. */\nfinal class VClock {\n    enum Order { BEFORE, AFTER, EQUAL, CONCURRENT }\n    final TreeMap<String, Long> counters = new TreeMap<>();\n\n    Order compare(VClock o) {\n        boolean less = false, greater = false;\n        Set<String> keys = new TreeSet<>(counters.keySet());\n        keys.addAll(o.counters.keySet());\n        for (String k : keys) {\n            long a = counters.getOrDefault(k, 0L), b = o.counters.getOrDefault(k, 0L);\n            if (a < b) less = true;\n            if (a > b) greater = true;\n        }\n        if (less && greater) return Order.CONCURRENT;\n        if (less) return Order.BEFORE;\n        if (greater) return Order.AFTER;\n        return Order.EQUAL;\n    }\n\n    VClock merge(VClock o) {\n        VClock m = new VClock();\n        m.counters.putAll(counters);\n        for (Map.Entry<String, Long> e : o.counters.entrySet()) m.counters.merge(e.getKey(), e.getValue(), Math::max);\n        return m;\n    }\n\n    VClock incremented(String node) {\n        VClock c = new VClock();\n        c.counters.putAll(counters);\n        c.counters.merge(node, 1L, Long::sum);\n        return c;\n    }\n\n    @Override public String toString() { return counters.toString(); }\n}\n\nrecord Versioned(String value, VClock clock) {}\n\n/** Consistent-hash ring of virtual nodes (token -> physical node). */\nfinal class Ring {\n    final TreeMap<Long, String> tokens = new TreeMap<>();\n\n    void addVnode(long token, String node) { tokens.put(token, node); }\n\n    /** Walk clockwise from the first token >= pos (wrapping), collecting up to n distinct physical nodes. */\n    List<String> preferenceList(long pos, int n) {\n        List<String> out = new ArrayList<>();\n        if (tokens.isEmpty()) return out;\n        List<String> walk = new ArrayList<>(tokens.tailMap(pos, true).values());\n        walk.addAll(tokens.headMap(pos, false).values());\n        for (String node : walk) {\n            if (out.size() == n) break;\n            if (!out.contains(node)) out.add(node);\n        }\n        return out;\n    }\n}\n\n/** A tiny Dynamo: N replicas, R/W quorums, sloppy quorum with hinted handoff, vector-clock siblings. */\nfinal class Dynamo {\n    final int n, r, w;\n    final Ring ring = new Ring();\n    private final Map<String, Boolean> up = new HashMap<>();\n    private final Map<String, Map<String, List<Versioned>>> store = new HashMap<>();\n    /** holder -> list of (intended node, key) hints, in arrival order. */\n    private final Map<String, List<String[]>> hints = new HashMap<>();\n\n    Dynamo(int n, int r, int w) { this.n = n; this.r = r; this.w = w; }\n\n    void setUp(String node, boolean isUp) { up.put(node, isUp); }\n    boolean isUp(String node) { return up.getOrDefault(node, true); }\n\n    /** Store a version on one replica: drop versions it dominates; skip it if an existing version dominates or equals it. */\n    private void apply(String node, String key, Versioned v) {\n        List<Versioned> cur = store.computeIfAbsent(node, x -> new HashMap<>()).computeIfAbsent(key, x -> new ArrayList<>());\n        for (Versioned e : cur) {\n            VClock.Order o = v.clock().compare(e.clock());\n            if (o == VClock.Order.BEFORE || o == VClock.Order.EQUAL) return;\n        }\n        cur.removeIf(e -> v.clock().compare(e.clock()) == VClock.Order.AFTER);\n        cur.add(v);\n    }\n\n    /**\n     * Healthy nodes to contact: walk the full preference list; the first n healthy nodes are used.\n     * For each of the top-n nodes that is down, the substitute stores a hint naming it.\n     */\n    private List<String[]> targets(long pos) {\n        List<String> all = ring.preferenceList(pos, Integer.MAX_VALUE);\n        List<String> top = all.subList(0, Math.min(n, all.size()));\n        Deque<String> missing = new ArrayDeque<>();\n        for (String t : top) if (!isUp(t)) missing.add(t);\n        List<String[]> out = new ArrayList<>();\n        for (String node : all) {\n            if (out.size() == n) break;\n            if (!isUp(node)) continue;\n            String hintFor = top.contains(node) ? null : missing.poll();\n            out.add(new String[]{node, hintFor});\n        }\n        return out;\n    }\n\n    /** Coordinator = given node, or first healthy node of the preference list. Returns true if >= w replicas stored it. */\n    boolean put(long pos, String key, String value, VClock context, String coordinator) {\n        List<String[]> t = targets(pos);\n        if (t.size() < w) return false;\n        String coord = coordinator != null ? coordinator : t.get(0)[0];\n        Versioned v = new Versioned(value, context.incremented(coord));\n        for (String[] target : t) {\n            apply(target[0], key, v);\n            if (target[1] != null) hints.computeIfAbsent(target[0], x -> new ArrayList<>()).add(new String[]{target[1], key});\n        }\n        return true;\n    }\n\n    /** Read from the first n healthy nodes; null if fewer than r; otherwise the reconciled, non-dominated versions. */\n    List<Versioned> get(long pos, String key) {\n        List<String[]> t = targets(pos);\n        if (t.size() < r) return null;\n        List<Versioned> result = new ArrayList<>();\n        for (String[] target : t) {\n            for (Versioned v : store.getOrDefault(target[0], Map.of()).getOrDefault(key, List.of())) {\n                boolean dominated = false;\n                for (Versioned e : result) {\n                    VClock.Order o = v.clock().compare(e.clock());\n                    if (o == VClock.Order.BEFORE || o == VClock.Order.EQUAL) { dominated = true; break; }\n                }\n                if (dominated) continue;\n                result.removeIf(e -> v.clock().compare(e.clock()) == VClock.Order.AFTER);\n                result.add(v);\n            }\n        }\n        result.sort(Comparator.comparing(Versioned::value));\n        return result;\n    }\n\n    /** Deliver hints whose intended node is up; the holder then drops its hinted copy. Returns hints delivered. */\n    int handoff() {\n        int delivered = 0;\n        for (Map.Entry<String, List<String[]>> e : hints.entrySet()) {\n            String holder = e.getKey();\n            Iterator<String[]> it = e.getValue().iterator();\n            while (it.hasNext()) {\n                String[] h = it.next();\n                if (!isUp(h[0]) || !isUp(holder)) continue;\n                for (Versioned v : store.getOrDefault(holder, Map.of()).getOrDefault(h[1], List.of())) apply(h[0], h[1], v);\n                it.remove();\n                delivered++;\n                boolean stillHinted = false;\n                for (String[] other : e.getValue()) if (other[1].equals(h[1])) stillHinted = true;\n                if (!stillHinted) store.getOrDefault(holder, new HashMap<>()).remove(h[1]);\n            }\n        }\n        return delivered;\n    }\n\n    // ----- test helpers -----\n    List<String> hintsHeldBy(String node) {\n        List<String> out = new ArrayList<>();\n        for (String[] h : hints.getOrDefault(node, List.of())) out.add(h[0] + \":\" + h[1]);\n        return out;\n    }\n    boolean has(String node, String key) { return !store.getOrDefault(node, Map.of()).getOrDefault(key, List.of()).isEmpty(); }\n    int replicaCount(String key) {\n        int c = 0;\n        for (String node : store.keySet()) if (has(node, key)) c++;\n        return c;\n    }\n}\n",
+  "rubric": [
+   "vector clock compare treats missing entries as 0 and detects concurrency",
+   "increment returns a new clock without mutating the context",
+   "preference list wraps and skips duplicate physical nodes",
+   "substitutes beyond the top N carry hints for the specific down owners",
+   "replica keeps only non-dominated versions; reads reconcile across replicas",
+   "handoff delivers only when target and holder are up, then removes the hinted copy",
+   "put fails below W and get returns null below R"
+  ]
+ },
+ "test": [
+  {
+   "q": "Clock X = [A:3, B:1], clock Y = [A:2, B:2]. What is their relationship?",
+   "options": [
+    "X before Y",
+    "Y before X",
+    "Concurrent",
+    "Equal"
+   ],
+   "answer": 2,
+   "why": "X is ahead on A, Y is ahead on B, so neither descends from the other."
+  },
+  {
+   "q": "With (N, R, W) = (3, 2, 2), why does a read normally see the latest completed write?",
+   "options": [
+    "Because any 2 of 3 replicas overlap with any other 2 of 3 in at least one node",
+    "Because writes go to all replicas synchronously",
+    "Because the coordinator is always the same node",
+    "Because vector clocks order all writes totally"
+   ],
+   "answer": 0,
+   "why": "R + W = 4 > 3, so read and write sets share at least one replica (when strict quorums are used). Writes ack after 2, not all; coordinators vary; vector clocks give a partial order, not a total one."
+  },
+  {
+   "q": "What does hinted handoff do?",
+   "options": [
+    "Moves partitions to a new node permanently when one fails",
+    "Transfers leadership of a partition",
+    "Hands client connections to a less loaded node",
+    "A fallback node stores writes meant for a down node and delivers them when it recovers"
+   ],
+   "answer": 3,
+   "why": "The fallback keeps the data with a hint naming the intended owner and sends it on recovery, then deletes its copy. Permanent reassignment is an explicit membership change; Dynamo has no partition leaders."
+  },
+  {
+   "q": "Which statements about Merkle-tree anti-entropy are true? Select all that apply.",
+   "options": [
+    "Matching roots mean the whole range is identical",
+    "Traffic grows with the number of differences, not the range size",
+    "It decides which version of a key wins",
+    "Changing key range boundaries forces trees to be rebuilt"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Equal roots prove equality; descent only follows differing subtrees; trees are per range, so new boundaries mean new trees. Deciding versions is the vector clocks' job."
+  },
+  {
+   "q": "Building a preference list, the walk meets tokens B, C, B, A. With N = 3, what is the list?",
+   "options": [
+    "B, C, B",
+    "B, C, A",
+    "C, B, A",
+    "B, C"
+   ],
+   "answer": 1,
+   "why": "The second B token belongs to a physical node already chosen, so it is skipped and the walk continues to A."
+  },
+  {
+   "q": "A shopping cart merges siblings by set union. A user removes 'milk' on one replica while another replica concurrently adds 'eggs'. After merge, what happens?",
+   "options": [
+    "Milk stays removed and eggs are added",
+    "Milk reappears and eggs are added",
+    "The merge fails",
+    "Only the later write survives"
+   ],
+   "answer": 1,
+   "why": "The union of {milk, eggs-branch} and {milk removed} contains milk, because a plain set union cannot express removal. This is the anomaly the Dynamo paper reports; observed-remove sets (CRDTs) fix it."
+  },
+  {
+   "q": "How does Amazon DynamoDB (the AWS service) replicate a partition, per its 2022 paper?",
+   "options": [
+    "Leaderless sloppy quorums with vector clocks, like the 2007 paper",
+    "Asynchronous primary-backup with manual failover",
+    "Chain replication with a head and a tail",
+    "A Multi-Paxos replication group across availability zones with a leader handling writes"
+   ],
+   "answer": 3,
+   "why": "DynamoDB departed from Dynamo: each partition is a Multi-Paxos group across three AZs; the leader serves writes and strongly consistent reads."
+  },
+  {
+   "q": "Why does Dynamo use many virtual nodes per physical node?",
+   "options": [
+    "To spread load and recovery work evenly and to give bigger machines more tokens",
+    "To make each key's replicas live on the same machine",
+    "To avoid needing replication",
+    "To guarantee R + W > N"
+   ],
+   "answer": 0,
+   "why": "Small, numerous ranges spread data from a failed or new node across many peers and let capacity be proportional to tokens. Replicas are deliberately placed on distinct machines."
+  },
+  {
+   "q": "Dynamo truncates vector clocks above 10 entries by dropping the oldest. What is the risk?",
+   "options": [
+    "Data loss of the newest write",
+    "Clocks become totally ordered",
+    "A descendant may look concurrent with its ancestor, creating a needless sibling",
+    "Reads become slower than writes"
+   ],
+   "answer": 2,
+   "why": "Without the dropped entry the system can no longer prove one version descends from the other, so it may keep both; the client merges them. The paper reports this did not appear to be a problem in production."
+  },
+  {
+   "q": "Which use case fits a Dynamo-style store worst?",
+   "options": [
+    "Shopping cart",
+    "User session data",
+    "Product view counts that tolerate approximate values",
+    "Bank account balance with withdrawals"
+   ],
+   "answer": 3,
+   "why": "Concurrent withdrawals on two replicas would both succeed, and no merge restores the invariant 'balance ≥ 0'. It needs a single serial order (consensus or a single leader)."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Preference list?",
+   "a": "<p>The first N distinct physical nodes clockwise from the key's position; repeated tokens of a chosen node are skipped.</p>"
+  },
+  {
+   "q": "Sloppy quorum?",
+   "a": "<p>Reads and writes use the first N <i>healthy</i> nodes, so fallbacks outside the preference list can stand in, keeping writes available but weakening R + W &gt; N overlap.</p>"
+  },
+  {
+   "q": "When are two vector clocks concurrent?",
+   "a": "<p>When each has at least one counter greater than the other's.</p>"
+  },
+  {
+   "q": "What does a get's context carry, and why does put need it?",
+   "a": "<p>The merged vector clock of the versions read; it tells the coordinator which versions the new write supersedes.</p>"
+  },
+  {
+   "q": "Three repair mechanisms in Dynamo?",
+   "a": "<p>Read repair, hinted handoff, Merkle-tree anti-entropy.</p>"
+  },
+  {
+   "q": "How does Dynamo spread membership?",
+   "a": "<p>Gossip: each node reconciles membership with a random peer every second; seeds prevent logical partitions; changes are explicit admin actions.</p>"
+  },
+  {
+   "q": "Cassandra's conflict resolution vs Dynamo's?",
+   "a": "<p>Cassandra: last-write-wins by timestamp per cell. Dynamo: vector clocks with siblings merged by the application.</p>"
+  },
+  {
+   "q": "Amazon's typical (N, R, W)?",
+   "a": "<p>(3, 2, 2).</p>"
+  }
+ ]
+}

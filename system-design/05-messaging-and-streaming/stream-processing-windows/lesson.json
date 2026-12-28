@@ -1,0 +1,535 @@
+{
+ "id": "sd-stream-processing-windows-v1",
+ "title": "Stream processing: windows, watermarks and checkpoints",
+ "kind": "system-design",
+ "level": "hard",
+ "category": "05-messaging-and-streaming",
+ "minutes": 85,
+ "learner": "cloud engineer strong in distributed storage and file systems, codes Java, preparing for L5/SD3 and wanting the real mechanics of event time, watermarks, late data and Flink-style checkpointing",
+ "why": "<p>A stream job answers questions like \"clicks per ad per minute\" while events are still arriving. Events arrive late and out of order: a phone was offline, a Kafka partition lagged, a consumer restarted and replayed an hour. If you group by the time the event <i>reached</i> you, a replay or a slow partition silently moves counts into the wrong minute. If you group by the time it <i>happened</i>, you must decide when a minute is complete, though you can never be sure no older event is still in flight. Watermarks, allowed lateness and checkpoints are how real engines make that trade explicit while keeping exactly-once state across crashes.</p>",
+ "analogy": "<p>A teacher collecting exam papers by post. Grading by the day each envelope arrives (processing time) is easy but wrong when the post is slow. Grading by the date written on the paper (event time) is right, but she must pick a day to say \"I assume every paper dated up to Monday has arrived\" (the watermark) and publish marks, then decide whether to regrade for stragglers (allowed lateness) or log them separately (side output). Where it breaks: the teacher has one mailbox, while a stream job has many parallel inputs and can only be as sure as its slowest input, and it must also survive crashing halfway through grading without counting a paper twice.</p>",
+ "steps": [
+  {
+   "title": "Event time vs processing time",
+   "body": "<p><b>Event time</b>: when the thing happened, stamped by the producer (the click's timestamp). <b>Processing time</b>: the wall clock of the machine handling the record. The gap between them is skew, and it is not constant: it grows during a backlog, jumps on replay, and differs per partition.</p><p>Windowing by processing time is simple and has no waiting, but the result depends on <i>when</i> you ran: replaying yesterday's topic puts all of yesterday into the current minute. Windowing by event time gives the same answer on every run (deterministic, replayable), at the cost of buffering state and deciding when a window is done.</p><p>A third notion, <b>ingestion time</b> (stamped when the record enters the system), sits in between: stable on replay but blind to delays before ingestion, such as a phone that was offline.</p>",
+   "check": {
+    "q": "A job counts orders per minute using processing time. The consumer is down for 20 minutes, then catches up at 10x speed. Which statements are true?",
+    "options": [
+     "The 20 minutes of downtime show zero orders, and the catch-up minutes show huge spikes",
+     "Re-running the job tomorrow over the same Kafka data gives the same per-minute counts",
+     "Switching to event time makes each minute's count independent of when the job ran",
+     "Switching to event time removes the need to buffer any state",
+     "Ingestion time would fix it if records were stamped when the job read them from Kafka"
+    ],
+    "answer": [
+     0,
+     2
+    ],
+    "why": "Processing-time windows record when the job saw each order, so the outage shows zero and catch-up shows spikes. A rerun processes at a different wall time, giving different buckets. Event time keys on the order's own timestamp, so results are repeatable, but it needs buffered window state until each window is judged complete. Stamping at read time is processing time again; ingestion time means stamping when the record entered the system, here when it was produced to Kafka."
+   }
+  },
+  {
+   "title": "Window shapes: tumbling, sliding, session",
+   "body": "<ul><li><b>Tumbling</b> (fixed): size 60 s, no overlap, each event in exactly one window. Start = <code>ts - floorMod(ts, size)</code>. Use floor, not <code>/</code>, or negative timestamps land in the wrong window.</li><li><b>Sliding</b> (hopping): size 60 s, slide 10 s. Each event is in <code>size / slide</code> = 6 windows, so state and output are 6x a tumbling window. For \"last 5 minutes, updated every second\" that is 300 copies; engines often pre-aggregate into slide-sized panes and combine them instead of storing each window.</li><li><b>Session</b>: per key, a window that stays open while events keep arriving within a <b>gap</b>. Each event starts its own window <code>[ts, ts + gap)</code>, and overlapping windows merge. Session boundaries are data-dependent, so a late event can <i>merge two existing sessions into one</i>, which means already-emitted results can be wrong.</li><li><b>Global</b> windows with custom triggers (count-based, for example) exist too.</li></ul>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart TB\n subgraph TU[\"tumbling, size 10\"]\n  T1[\"[0,10)\"] --- T2[\"[10,20)\"] --- T3[\"[20,30)\"]\n end\n subgraph SL[\"sliding, size 10, slide 5: event at t=7 is in two windows\"]\n  S1[\"[0,10) contains 7\"]\n  S2[\"[5,15) contains 7\"]\n  S3[\"[10,20)\"]\n end\n subgraph SE[\"session, gap 5: events at 0, 4, 8\"]\n  E1[\"0 opens [0,5)\"] --> E2[\"4 extends to [0,9)\"] --> E3[\"8 extends to [0,13)\"]\n end\n"
+   },
+   "check": {
+    "q": "Session windows with gap 5. Events for one user arrive at 0 and 8 (two sessions, [0,5) and [8,13)), and both sessions have already been emitted. Then an event with timestamp 4 arrives within allowed lateness. Which statements are true?",
+    "options": [
+     "The engine merges everything into one session [0,13)",
+     "The event joins only [0,5), extending it to [0,9); the second session is untouched",
+     "Downstream consumers must handle a retraction or update of the two earlier results",
+     "Session windows can be assigned with a fixed formula from the timestamp alone, like tumbling windows",
+     "Each event in a session window belongs to exactly one final window after merging"
+    ],
+    "answer": [
+     0,
+     2,
+     4
+    ],
+    "why": "Event 4 opens [4,9), which overlaps [0,5) and [8,13), so all three merge into [0,13). The earlier two outputs are now wrong, so the sink must accept an update or retraction (upsert by key and window, or a retract stream). Session boundaries depend on the other events, so no closed-form assignment exists. After merging, each event ends in exactly one session."
+   }
+  },
+  {
+   "title": "Watermarks: deciding a window is complete",
+   "body": "<p>A <b>watermark</b> W is a promise flowing with the data: \"no more events with timestamp &lt;= W are expected\". When W passes a window's last timestamp (<code>end - 1</code> for <code>[start, end)</code>), the window fires.</p><p>The common generator is <b>bounded out-of-orderness</b>: <code>W = maxTimestampSeen - maxDelay - 1</code> (this is what Flink's built-in strategy computes; the <code>-1</code> makes events at exactly <code>max - delay</code> still on time). A bigger <code>maxDelay</code> means fewer late events but higher latency and more state. Watermarks are heuristics: they can be wrong, which is why late data handling exists.</p><p>With parallel inputs, an operator's watermark is the <b>minimum</b> of its input watermarks. One slow or idle partition therefore holds back every window downstream. Flink lets a source mark itself <b>idle</b> after a timeout so it is excluded from the minimum, and watermark alignment can pause sources that run far ahead.</p><p>Trace: size 10, maxDelay 5, allowed lateness 0, one key. Cells are event timestamps in arrival order.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       1,
+       12,
+       8,
+       16,
+       3
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "arrive": 0
+      },
+      "state": "max ts 1, W = 1 - 5 - 1 = -5\n[0,10): sum 1",
+      "note": "First event opens window [0,10). The watermark is far behind, nothing fires."
+     },
+     {
+      "cells": [
+       1,
+       12,
+       8,
+       16,
+       3
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "arrive": 1
+      },
+      "state": "max ts 12, W = 6\n[0,10): 1   [10,20): 12",
+      "note": "W = 6 < 9, so [0,10) stays open. The engine now holds two windows for this key."
+     },
+     {
+      "cells": [
+       1,
+       12,
+       8,
+       16,
+       3
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "arrive": 2
+      },
+      "state": "max ts 12, W = 6\n[0,10): 9   [10,20): 12",
+      "note": "8 arrived after 12, but 8 > W, so it is on time and joins [0,10). This is the out-of-orderness the bound allows."
+     },
+     {
+      "cells": [
+       1,
+       12,
+       8,
+       16,
+       3
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "arrive": 3
+      },
+      "state": "max ts 16, W = 10\nfire [0,10) = 9\n[10,20): 28",
+      "note": "W = 10 >= 9, the last timestamp of [0,10). The window fires and, with zero allowed lateness, its state is dropped."
+     },
+     {
+      "cells": [
+       1,
+       12,
+       8,
+       16,
+       3
+      ],
+      "hot": [
+       4
+      ],
+      "pointers": {
+       "arrive": 4
+      },
+      "state": "W = 10, event 3 belongs to [0,10)\n9 + 0 <= 10: late",
+      "note": "Its window has already closed, so 3 goes to the late side output instead of changing a published result."
+     }
+    ]
+   },
+   "check": {
+    "q": "A Flink job reads a 4-partition Kafka topic. Three partitions have watermarks at 12:05; partition 2 has received no data for an hour and its watermark is at 11:02. Which statements are true?",
+    "options": [
+     "The window operator's watermark is 11:02, so no window after 11:02 fires",
+     "The operator uses the maximum, 12:05, so the stalled partition does not matter",
+     "Marking the source idle after a timeout lets the other partitions drive the watermark",
+     "State for all unfired windows since 11:02 keeps growing while it is stuck",
+     "Raising maxDelay on the other partitions fixes this"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "An operator takes the minimum of its inputs' watermarks, so the quiet partition pins it at 11:02, nothing fires, and buffered window state grows. Using the maximum would make the other partitions' events late whenever one lags. Idleness detection removes the silent input from the minimum. A bigger maxDelay moves watermarks further back; it cannot move the stuck one forward."
+   }
+  },
+  {
+   "title": "Late data: allowed lateness, side outputs and refinements",
+   "body": "<p>An event is <b>late</b> if its window has already fired. Options:</p><ul><li><b>Drop</b> it (default with zero allowed lateness). Count drops as a metric.</li><li><b>Allowed lateness L</b>: keep window state until <code>W &gt;= end - 1 + L</code>. Each late event within L re-fires the window with an updated result, so the sink must accept updates (upsert by key and window). After that, state is freed.</li><li><b>Side output</b>: route too-late events to a separate stream (for a batch correction job or a DLQ) instead of losing them.</li></ul><p>The Google Dataflow model (Akidau et al., 2015) generalises this: <b>triggers</b> decide <i>when</i> to emit (early speculative results every 30 s, an on-time result at the watermark, late refinements), and <b>accumulation mode</b> decides <i>what</i> each emission contains: <i>discarding</i> (only the delta), <i>accumulating</i> (the full total so far), or <i>accumulating and retracting</i> (new total plus a retraction of the old one, needed when downstream regroups, as with merged sessions).</p><p>Trade-off triangle: completeness, latency, cost. You cannot maximise all three.</p>",
+   "check": {
+    "q": "Tumbling windows of 1 minute, maxDelay 10 s, allowed lateness 5 min, sink is a key-value store. Which statements are true?",
+    "options": [
+     "Each window's state is kept for about 5 more minutes after it first fires",
+     "An event 2 minutes late changes the stored count for its window, if the sink upserts by (key, window)",
+     "An event 20 minutes late is silently added to the current window",
+     "With a discarding mode and an upserting sink, a late firing would overwrite the full count with just the late delta",
+     "If the sink only appends rows, the same window can appear several times with different counts"
+    ],
+    "answer": [
+     0,
+     1,
+     3,
+     4
+    ],
+    "why": "Allowed lateness extends state retention by L past the watermark firing. A late event within L re-fires, and an upsert keyed by key and window corrects the count. A too-late event is dropped or sent to a side output, never moved into another window. Discarding emits only the new contribution, so an upsert would replace the total with the delta; use accumulating mode for upserts. An append-only sink sees each firing as a new row, so readers must take the latest per window."
+   }
+  },
+  {
+   "title": "Exactly-once state: checkpoints with barriers",
+   "body": "<p>Window state lives in operators (Flink keeps it on the heap or in RocksDB on local disk). To survive a crash without double counting, the engine needs a <b>consistent snapshot</b>: every operator's state plus the source offsets, all taken at the same logical point in the stream.</p><p>Flink's <b>asynchronous barrier snapshotting</b> (a variant of Chandy-Lamport):</p><ol><li>The JobManager's checkpoint coordinator tells sources to inject <b>barrier n</b> into their output streams and record their offsets.</li><li>An operator with several inputs <b>aligns</b>: once barrier n arrives on one input, it buffers that input until barrier n arrives on all inputs. Then it snapshots its state (asynchronously, copy-on-write or a RocksDB SST snapshot) and forwards the barrier.</li><li>When all sinks acknowledge barrier n, checkpoint n is complete. On failure, every operator restores checkpoint n and sources rewind to the stored offsets.</li></ol><p><b>Unaligned checkpoints</b> (Flink 1.11+) let barriers overtake buffered data and store in-flight buffers as part of the snapshot, so a backpressured job can still checkpoint quickly, at the cost of bigger snapshots.</p><p>Exactly-once <i>state</i> is not exactly-once <i>output</i>. End to end requires a replayable source (Kafka offsets) and a sink that is either idempotent (upsert by key and window) or <b>transactional</b>: the Kafka sink writes in a transaction and commits it only when the checkpoint completes (two-phase commit). Consumers reading with <code>read_committed</code> then see output only after each checkpoint, so output latency is at least the checkpoint interval.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n participant JM as Checkpoint coordinator\n participant S1 as Source p0\n participant S2 as Source p1\n participant W as Window operator\n participant K as Kafka sink (2PC)\n JM->>S1: trigger checkpoint 7\n JM->>S2: trigger checkpoint 7\n S1->>W: barrier 7 (offset p0=1042 saved)\n Note over W: input from S1 buffered until S2's barrier arrives (alignment)\n S2->>W: barrier 7 (offset p1=998 saved)\n W->>W: snapshot window state async\n W->>K: barrier 7\n K->>K: pre-commit open transaction\n K-->>JM: ack 7\n JM->>K: checkpoint 7 complete, commit transaction\n"
+   },
+   "check": {
+    "q": "A job crashes 40 s after checkpoint 7 completed (checkpoint interval 60 s). Sink: transactional Kafka. Which statement is true?",
+    "options": [
+     "Records processed in those 40 s are lost, because they were not in the checkpoint",
+     "Sources rewind to checkpoint 7's offsets and the 40 s of input is processed again; the sink's uncommitted transaction is aborted, so read_committed consumers see each result once",
+     "The window state is rebuilt by replaying the topic from the beginning",
+     "Exactly-once holds even if the job also sent emails from a map function during those 40 s"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "Restore means state from checkpoint 7 plus source offsets from checkpoint 7, and the 40 s are reprocessed, so nothing is lost. The open transaction holding those 40 s of output is never committed, so committed readers see no duplicates. No replay from the start is needed, that is the point of the snapshot. Emails are a side effect outside the checkpoint and transaction, so they would be sent twice."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<ul><li><b>Apache Flink</b>: per-record (true streaming) operators; watermarks as special records; <code>WatermarkStrategy.forBoundedOutOfOrderness</code> plus <code>withIdleness</code>; <code>allowedLateness</code> and <code>sideOutputLateData</code> on windowed streams; keyed state in heap or RocksDB with incremental checkpoints to S3/HDFS; <b>savepoints</b> are user-triggered snapshots used for upgrades and rescaling. Keyed state is split into <b>key groups</b> (count = max parallelism), the unit moved on rescaling, much like fixed virtual partitions in consistent hashing. Flink 2.0 (2025) added disaggregated state storage so state can live primarily in remote object storage.</li><li><b>Kafka Streams</b>: no watermark records. Each task tracks <b>stream time</b> (max timestamp seen) and a per-window <b>grace period</b>; records later than grace are dropped. Results are continuous updates to a changelog-backed table; <code>suppress(untilWindowCloses)</code> emits one final result. State lives in local RocksDB, backed up to compacted changelog topics, and exactly-once uses Kafka transactions.</li><li><b>Spark Structured Streaming</b>: micro-batches by default. <code>withWatermark(\"ts\", \"10 minutes\")</code> sets watermark = max event time - 10 min, recomputed between batches. With several watermarked inputs the global watermark is the minimum by default. Output modes append (final rows only after the watermark) and update.</li><li><b>Google Dataflow / Apache Beam</b>: the Dataflow model's triggers and accumulation modes; the service estimates watermarks from source backlog metadata (for Pub/Sub, the oldest unacked message). The model came out of MillWheel and FlumeJava at Google.</li></ul>",
+   "check": {
+    "q": "Which statements correctly match the system to its mechanism?",
+    "options": [
+     "Kafka Streams drops a record that is later than the window's grace period relative to stream time",
+     "Spark Structured Streaming moves its watermark forward record by record inside a micro-batch",
+     "Flink rescales keyed state by moving whole key groups, whose number is fixed by max parallelism",
+     "Flink's exactly-once Kafka sink commits its transaction when a checkpoint completes",
+     "Beam's accumulation mode chooses when a window fires"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "Kafka Streams uses stream time and grace instead of watermarks. Flink's key groups are fixed at max parallelism and are the unit reassigned on rescale. Its transactional sink commits on checkpoint completion. Spark updates the watermark between micro-batches, not per record. In Beam, triggers choose when to fire; accumulation mode chooses what each firing contains."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements: real-time ad click aggregation",
+   "prompt": "<p>Design a pipeline that counts clicks per ad per minute for advertiser dashboards and billing. Clicks come from mobile apps and web. List functional and non-functional requirements, and the questions that drive windowing choices.</p>",
+   "hints": [
+    "How late can a click arrive, and must billing include it?",
+    "Dashboards and billing need different trade-offs between speed and completeness."
+   ],
+   "reference": "<p><b>Functional</b>: count clicks per (ad_id, 1-minute event-time window); dashboards show near-real-time numbers; billing uses final numbers; dedupe click retries by click_id; filter bot clicks.</p><p><b>Non-functional</b>: dashboard freshness under 30 s; billing counts exactly-once and correct to the event minute; clicks up to 5 minutes late included in billing, later ones corrected by a daily batch; survive a worker crash without double counting.</p><p><b>Questions</b>: what timestamp do clients send, and can it be trusted (clock skew, offline phones)? Is late data rare or routine? Do dashboards tolerate early estimates that change? <b>Decision</b>: event time with bounded out-of-orderness, early firings for dashboards, allowed lateness 5 min, side output for anything later. Rejected: processing-time windows, which bill clicks into the wrong minute during backlogs.</p>",
+   "rubric": [
+    "chooses event time and explains why processing time fails",
+    "separates fast approximate results from final billing results",
+    "states a late-data tolerance",
+    "includes dedupe by click id",
+    "mentions a correction path for very late data"
+   ]
+  },
+  {
+   "title": "Capacity estimate",
+   "prompt": "<p>Assume 1 billion clicks a day, peak 5x average, 200 bytes per click, 2 million ads active in any minute, 1-minute windows, allowed lateness 5 minutes, and dedupe on click_id for 10 minutes. Estimate throughput, window state and dedupe state. Show the arithmetic.</p>",
+   "hints": [
+    "1e9 / 86,400 is about 11.6k/s.",
+    "A key holds roughly 1 + lateness/size windows at once."
+   ],
+   "reference": "<p><b>Throughput</b>: 1e9 / 86,400 = 11.6k/s average; peak 5x = about 58k/s; x 200 B = about 12 MB/s. Small for Kafka and a modest Flink cluster.</p><p><b>Window state</b>: each ad keeps the current window plus 5 late-eligible ones = 6 windows. 2M x 6 x ~50 B (key, window, count, overhead) = about 600 MB. Fits in heap, but RocksDB keeps GC and checkpoints manageable.</p><p><b>Dedupe state</b>: 58k/s x 600 s = about 35M click ids x ~40 B = about 1.4 GB. That pushes us to RocksDB state with TTL, and incremental checkpoints (only changed SST files uploaded).</p><p><b>Checkpoint</b>: every 30 s; incremental upload is a small fraction of 2 GB per interval. Output to the dashboard store: 2M rows per minute = 33k upserts/s at the on-time firing, plus early firings, so batch the writes.</p>",
+   "rubric": [
+    "computes about 11.6k/s average and 58k/s peak",
+    "derives window state from active keys times windows held",
+    "sizes dedupe state from rate times TTL",
+    "chooses state backend based on the numbers",
+    "estimates sink write rate"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the input event schema, the output record and the sink's key. Say how the job treats a missing or absurd client timestamp.</p>",
+   "hints": [
+    "The output must be safe to write several times for the same window.",
+    "Clients lie about time."
+   ],
+   "reference": "<p><b>Input</b> (Kafka topic <code>clicks</code>, key = ad_id): <code>{click_id, ad_id, user_id, event_ts (client), ingest_ts (server), ip, ua}</code>.</p><p><b>Timestamp rule</b>: use event_ts unless it is missing, in the future beyond 1 minute, or older than 1 day relative to ingest_ts; then use ingest_ts and count the substitution as a metric.</p><p><b>Output</b>: <code>{ad_id, window_start, window_end, count, is_final, version}</code>. Sink key = (ad_id, window_start); writes are upserts, so early, on-time and late firings overwrite with the accumulated count. Billing reads only rows with is_final = true, written once allowed lateness has passed.</p><p>Rejected: appending one row per firing (readers must pick the latest) and keying by processing time.</p>",
+   "rubric": [
+    "output keyed by (ad_id, window) for idempotent upserts",
+    "uses accumulating results",
+    "defines a rule for bad client timestamps",
+    "marks final vs provisional results",
+    "names a rejected alternative"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Draw the pipeline from clients to dashboards and billing. Place dedupe, bot filtering, windowing and sinks, and say where the watermark comes from.</p>",
+   "hints": [
+    "Watermarks are generated per source partition.",
+    "Billing and dashboards can share the windowing operator but use different outputs."
+   ],
+   "reference": "<p>Clients -&gt; edge collectors -&gt; Kafka <code>clicks</code> (64 partitions, RF 3). Flink job: Kafka source with <code>forBoundedOutOfOrderness(10 s)</code> and <code>withIdleness(1 min)</code>, watermarks per partition -&gt; filter bots -&gt; keyBy(click_id) dedupe with 10-minute TTL state -&gt; keyBy(ad_id) tumbling 1-minute windows with an early trigger every 10 s, allowed lateness 5 min, side output for later events -&gt; sinks: (a) upserts to the dashboard store (Cassandra / Pinot); (b) a transactional Kafka topic <code>ad_counts_final</code> written when lateness expires, consumed by billing; (c) late side output to S3 for the daily batch reconciliation.</p><p>Checkpoints every 30 s to S3, RocksDB incremental. Rejected: a single global counter service with per-click RPCs (no time semantics, a hot spot), and Lambda architecture with full batch recompute for every dashboard query (too slow, two code paths).</p>",
+   "rubric": [
+    "watermarks generated per source partition with idleness handling",
+    "dedupe before counting",
+    "windowing with early firings and allowed lateness",
+    "separate final output for billing",
+    "side output for very late data",
+    "checkpointing to durable storage"
+   ]
+  },
+  {
+   "title": "Deep dive: watermark and lateness tuning",
+   "prompt": "<p>The product team says: dashboards are 70 s behind and billing misses 0.3% of clicks. Explain which knobs move each number and what they cost. Then explain why one slow Kafka partition makes every window late.</p>",
+   "hints": [
+    "Separate on-time latency from completeness.",
+    "Watermark = min over inputs."
+   ],
+   "reference": "<p>On-time latency is about window size + maxDelay + pipeline delay. Early firings fix dashboard freshness without touching correctness: show provisional counts every 10 s. Completeness for billing depends on maxDelay plus allowed lateness. Measure the event-time lag distribution and set maxDelay near p99 and lateness near p99.99; anything later goes to the side output and is fixed by the daily batch. Each extra minute of lateness costs one more window of state per key (about 100 MB here).</p><p>The operator's watermark is the minimum across its input partitions. A lagging partition, often from a slow broker or an uneven key, pins it, so all windows wait and state grows. Fixes: monitor per-partition watermark lag, use idleness for empty partitions, watermark alignment to throttle fast partitions, and fix the source skew itself.</p>",
+   "rubric": [
+    "separates freshness (early triggers) from completeness (delay and lateness)",
+    "sets delay from a measured lag distribution",
+    "quantifies the state cost of more lateness",
+    "explains min-of-inputs watermark propagation",
+    "names idleness and alignment as fixes"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>Cover: a TaskManager crash, a checkpoint that never completes because of backpressure, a poison event, a client clock 3 hours in the future, and redeploying the job with new code.</p>",
+   "hints": [
+    "What is the unit of recovery?",
+    "A far-future timestamp moves maxTimestampSeen."
+   ],
+   "reference": "<ul><li><b>TaskManager crash</b>: the job restarts from the last completed checkpoint; sources rewind to its offsets; the open Kafka transaction is aborted; upsert sinks absorb repeated writes.</li><li><b>Checkpoints timing out under backpressure</b>: barriers are stuck behind buffered data. Enable unaligned checkpoints or buffer debloating, fix the slow operator, and alert on checkpoint duration and failures.</li><li><b>Poison event</b>: catch parse errors, route to a DLQ side output, count them; never let one record fail the whole job in a restart loop.</li><li><b>Future timestamp</b>: one event 3 hours ahead pushes the watermark 3 hours forward, and every normal event becomes late. Clamp event_ts to ingest_ts + tolerance before watermark generation; this is why the timestamp rule exists.</li><li><b>Redeploy</b>: take a savepoint, deploy new code, restore from it. Keep operator uids stable and state schemas compatible; rescaling redistributes key groups.</li></ul>",
+   "rubric": [
+    "restores from the last checkpoint and rewinds sources",
+    "addresses checkpoint timeouts with unaligned checkpoints or fixing backpressure",
+    "isolates poison records",
+    "explains why a future timestamp breaks the watermark and how to clamp it",
+    "uses savepoints with stable uids for upgrades"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why does an operator take the minimum of its input watermarks rather than the maximum or the average?",
+   "rubric": [
+    "the watermark is a lower bound promise",
+    "any input could still deliver events at its own watermark",
+    "using max would declare events from slow inputs late",
+    "cost: slowest input dictates progress"
+   ],
+   "model": "<p>A watermark promises no earlier events will come. The operator can only promise what all its inputs promise, so it takes the smallest. The max would close windows while a slower input still holds events for them, turning on-time data into late data. The price is that the slowest input sets the pace, so idle or lagging inputs need explicit handling.</p>"
+  },
+  {
+   "q": "What breaks if you rely on Flink's exactly-once checkpoints but write results to a sink that only appends and is not transactional?",
+   "rubric": [
+    "records between the last checkpoint and the crash are reprocessed",
+    "an append-only sink receives them twice",
+    "exactly-once state does not imply exactly-once output",
+    "fix with idempotent upsert keys or a transactional sink"
+   ],
+   "model": "<p>After a crash, the job rewinds to the last checkpoint and replays input processed since then. The state is correct, but the sink already received outputs from that replayed interval and now receives them again. Use an idempotent sink (upsert by key and window) or a two-phase-commit sink that only publishes on checkpoint completion.</p>"
+  },
+  {
+   "q": "When would you choose processing-time windows on purpose?",
+   "rubric": [
+    "when the question is about the system's own behaviour (throughput per second, alerting on current load)",
+    "when latency matters more than correctness to the event minute",
+    "when no trustworthy event timestamp exists",
+    "accepts non-determinism on replay"
+   ],
+   "model": "<p>When you are measuring the pipeline itself (records per second right now, alerting on load), or when there is no trustworthy event timestamp, or when lowest latency matters more than putting each event in its true minute. You accept that replays and backlogs change the results.</p>"
+  },
+  {
+   "q": "Aligned vs unaligned checkpoints: what is the trade-off, and when does alignment hurt?",
+   "rubric": [
+    "alignment blocks inputs that delivered the barrier first",
+    "under backpressure barriers wait behind full buffers, so checkpoints take long or time out",
+    "unaligned lets barriers overtake data and stores in-flight buffers in the snapshot",
+    "cost is larger checkpoints and more I/O on restore"
+   ],
+   "model": "<p>Aligned checkpoints keep snapshots small, holding only operator state, but an operator must pause inputs whose barrier came first. Under backpressure, barriers sit behind full network buffers, so checkpoints take minutes or time out, and a crash then loses more progress. Unaligned checkpoints let the barrier jump ahead and persist the in-flight buffers as state, so checkpoints finish quickly at the cost of larger snapshots and slower restores.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build the core of an event-time window operator: <code>windowStart</code> (floor for negative times), <code>slidingStarts</code>, <code>sessions</code> (merge overlapping or touching <code>[ts, ts+gap)</code> windows), and a <code>Tumbling</code> engine with a bounded-out-of-orderness watermark (<code>max - delay - 1</code>), firing when <code>end - 1 &lt;= W</code>, allowed lateness with update re-fires, a late side output, deterministic (end, key) firing order and state cleanup. No clocks or threads: events and watermarks are fed in by the tests. Java 17 or later.</p>",
+  "filename": "WindowLab.java",
+  "run": "java WindowLab.java",
+  "starter": "import java.util.*;\n\npublic class WindowLab {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        failed += check(\"windowStart floors, including negative timestamps\", () ->\n            windowStart(25, 10) == 20 && windowStart(20, 10) == 20 && windowStart(0, 10) == 0\n            && windowStart(-1, 10) == -10 && windowStart(-10, 10) == -10);\n\n        failed += check(\"slidingStarts lists every window containing ts\", () ->\n            slidingStarts(7, 10, 5).equals(List.of(0L, 5L)) && slidingStarts(10, 10, 5).equals(List.of(5L, 10L))\n            && slidingStarts(-3, 10, 5).equals(List.of(-10L, -5L)) && slidingStarts(4, 10, 10).equals(List.of(0L)));\n\n        failed += check(\"empty engine emits nothing, even at end of stream\", () -> {\n            Tumbling t = new Tumbling(10, 0, 0);\n            return t.advanceWatermark(Long.MAX_VALUE).isEmpty() && t.late().isEmpty() && t.stateSize() == 0;\n        });\n\n        failed += check(\"in-order events: window fires once the watermark passes its end\", () -> {\n            Tumbling t = new Tumbling(10, 0, 0);\n            List<String> out = new ArrayList<>();\n            out.addAll(str(t.onEvent(\"a\", 1, 1)));\n            out.addAll(str(t.onEvent(\"a\", 5, 2)));\n            boolean nothingYet = out.isEmpty();\n            out.addAll(str(t.onEvent(\"a\", 12, 3)));   // watermark 11 >= 9\n            out.addAll(str(t.advanceWatermark(Long.MAX_VALUE)));\n            return nothingYet && out.equals(List.of(\"a[0,10)=3\", \"a[10,20)=3\")) && t.watermark() == Long.MAX_VALUE;\n        });\n\n        failed += check(\"out-of-order within the bound is still counted\", () -> {\n            Tumbling t = new Tumbling(10, 5, 0);\n            List<String> out = new ArrayList<>();\n            out.addAll(str(t.onEvent(\"a\", 1, 1)));\n            out.addAll(str(t.onEvent(\"a\", 12, 1)));   // watermark 6: [0,10) still open\n            out.addAll(str(t.onEvent(\"a\", 8, 10)));   // arrives late in wall time but on time for the watermark\n            boolean wm6 = t.watermark() == 6;\n            out.addAll(str(t.onEvent(\"a\", 16, 1)));   // watermark 10 >= 9: fire\n            return wm6 && out.equals(List.of(\"a[0,10)=11\")) && t.late().isEmpty();\n        });\n\n        failed += check(\"event later than allowed lateness goes to the late side output\", () -> {\n            Tumbling t = new Tumbling(10, 0, 0);\n            t.onEvent(\"a\", 1, 1);\n            List<String> fired = str(t.onEvent(\"a\", 15, 1));\n            List<String> after = str(t.onEvent(\"a\", 3, 5));\n            return fired.equals(List.of(\"a[0,10)=1\")) && after.isEmpty() && t.late().equals(List.of(\"a@3\"));\n        });\n\n        failed += check(\"within allowed lateness: window re-fires with an updated result, then is cleaned up\", () -> {\n            Tumbling t = new Tumbling(10, 0, 10);\n            t.onEvent(\"a\", 1, 1);\n            List<String> first = str(t.onEvent(\"a\", 15, 4));   // wm 14: fire [0,10)=1, keep state until wm >= 19\n            List<String> upd = str(t.onEvent(\"a\", 3, 2));      // 9 + 10 = 19 > 14: accepted, update\n            List<String> next = str(t.onEvent(\"a\", 30, 1));    // wm 29: fire [10,20)=4; [0,10) cleaned\n            List<String> tooLate = str(t.onEvent(\"a\", 4, 7));\n            return first.equals(List.of(\"a[0,10)=1\")) && upd.equals(List.of(\"a[0,10)=3 (update)\"))\n                && next.equals(List.of(\"a[10,20)=4\")) && tooLate.isEmpty() && t.late().equals(List.of(\"a@4\"));\n        });\n\n        failed += check(\"several keys fire in (end, key) order\", () -> {\n            Tumbling t = new Tumbling(10, 0, 0);\n            List<String> out = new ArrayList<>();\n            out.addAll(str(t.onEvent(\"b\", 2, 1))); out.addAll(str(t.onEvent(\"a\", 3, 1)));\n            out.addAll(str(t.onEvent(\"c\", 11, 1)));   // watermark 10: [0,10) fires for a then b\n            out.addAll(str(t.onEvent(\"a\", 14, 1)));\n            out.addAll(str(t.advanceWatermark(Long.MAX_VALUE)));\n            return out.equals(List.of(\"a[0,10)=1\", \"b[0,10)=1\", \"a[10,20)=1\", \"c[10,20)=1\"));\n        });\n\n        failed += check(\"duplicate events at the same timestamp are both summed\", () -> {\n            Tumbling t = new Tumbling(10, 0, 0);\n            t.onEvent(\"a\", 4, 2); t.onEvent(\"a\", 4, 2);\n            return str(t.advanceWatermark(Long.MAX_VALUE)).equals(List.of(\"a[0,10)=4\"));\n        });\n\n        failed += check(\"watermark never moves backwards\", () -> {\n            Tumbling t = new Tumbling(10, 0, 0);\n            t.advanceWatermark(100);\n            t.advanceWatermark(50);\n            t.onEvent(\"a\", 60, 1);            // max ts 60 gives 59 < 100: watermark stays 100\n            return t.watermark() == 100 && t.late().equals(List.of(\"a@60\"));\n        });\n\n        failed += check(\"state is freed after windows expire\", () -> {\n            Tumbling t = new Tumbling(10, 0, 5);\n            for (int i = 0; i < 50; i++) t.onEvent(\"k\" + (i % 3), i, 1);\n            boolean some = t.stateSize() > 0;\n            t.advanceWatermark(Long.MAX_VALUE);\n            return some && t.stateSize() == 0;\n        });\n\n        failed += check(\"sessions: gaps split, unsorted input, empty input\", () -> {\n            List<String> s = sess(sessions(List.of(25L, 1L, 3L, 20L, 2L, 40L), 5));\n            return s.equals(List.of(\"[1,8)\", \"[20,30)\", \"[40,45)\")) && sessions(List.of(), 5).isEmpty();\n        });\n\n        failed += check(\"sessions: one late event bridges two sessions into one\", () -> {\n            boolean apart = sess(sessions(List.of(0L, 8L), 5)).equals(List.of(\"[0,5)\", \"[8,13)\"));\n            boolean bridged = sess(sessions(List.of(0L, 8L, 4L), 5)).equals(List.of(\"[0,13)\"));\n            boolean touching = sess(sessions(List.of(0L, 5L), 5)).equals(List.of(\"[0,10)\"));\n            boolean dup = sess(sessions(List.of(7L, 7L), 5)).equals(List.of(\"[7,12)\"));\n            return apart && bridged && touching && dup;\n        });\n\n        failed += check(\"large: 100k events over 10 keys\", () -> {\n            Tumbling t = new Tumbling(1000, 0, 0);\n            int fired = 0;\n            for (int i = 0; i < 100_000; i++) fired += t.onEvent(\"k\" + (i % 10), i, 1).size();\n            List<Result> rest = t.advanceWatermark(Long.MAX_VALUE);\n            boolean allSums = true;\n            for (Result r : rest) allSums &= r.sum() == 100;\n            return fired + rest.size() == 1000 && allSums && t.stateSize() == 0;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    interface Case { boolean run() throws Exception; }\n\n    static int check(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n\n    static List<String> str(List<Result> rs) { List<String> o = new ArrayList<>(); for (Result r : rs) o.add(r.toString()); return o; }\n    static List<String> sess(List<long[]> ss) { List<String> o = new ArrayList<>(); for (long[] s : ss) o.add(\"[\" + s[0] + \",\" + s[1] + \")\"); return o; }\n\n    // One emitted window result. update == true means a re-fire caused by a late (but allowed) event.\n    record Result(String key, long start, long end, long sum, boolean update) {\n        public String toString() { return key + \"[\" + start + \",\" + end + \")=\" + sum + (update ? \" (update)\" : \"\"); }\n    }\n\n    // Start of the tumbling window of length `size` that contains ts. Must floor for negative ts.\n    static long windowStart(long ts, long size) {\n        throw new UnsupportedOperationException(\"TODO windowStart\");\n    }\n\n    // Starts, ascending, of every sliding window [s, s+size) with step `slide` that contains ts.\n    static List<Long> slidingStarts(long ts, long size, long slide) {\n        throw new UnsupportedOperationException(\"TODO slidingStarts\");\n    }\n\n    // Session windows: each event opens [ts, ts + gap); overlapping or touching windows merge.\n    // Returns {start, end} pairs sorted by start. Input may be unsorted and contain duplicates.\n    static List<long[]> sessions(List<Long> timestamps, long gap) {\n        throw new UnsupportedOperationException(\"TODO sessions\");\n    }\n\n    // Event-time tumbling-window sum per key, with a bounded-out-of-orderness watermark and allowed lateness.\n    //  - watermark = (max event time seen) - maxOutOfOrder - 1, starting at Long.MIN_VALUE; it never decreases.\n    //  - a window [start, end) fires (emits its sum) once end - 1 <= watermark.\n    //  - an event whose window has end - 1 + allowedLateness <= watermark (checked BEFORE this event moves the\n    //    watermark) is late: record \"key@ts\" in late() and drop it.\n    //  - otherwise add it; if its window has already fired, emit an updated result at once (update = true).\n    //  - after moving the watermark: fire newly complete windows sorted by (end, key), then drop the state of\n    //    windows with end - 1 + allowedLateness <= watermark.\n    static class Tumbling {\n        final long size, maxOutOfOrder, allowedLateness;\n        long watermark = Long.MIN_VALUE;\n        long maxTs = Long.MIN_VALUE;\n        final List<String> late = new ArrayList<>();\n        final Map<String, Win> state = new HashMap<>();\n\n        static final class Win { String key; long start, end, sum; boolean fired; }\n\n        Tumbling(long size, long maxOutOfOrder, long allowedLateness) {\n            this.size = size; this.maxOutOfOrder = maxOutOfOrder; this.allowedLateness = allowedLateness;\n        }\n\n        long watermark() { return watermark; }\n        List<String> late() { return late; }\n        int stateSize() { return state.size(); }\n\n        List<Result> onEvent(String key, long ts, long value) {\n            throw new UnsupportedOperationException(\"TODO onEvent\");\n        }\n\n        // Move the watermark forward (e.g. an idle source, or Long.MAX_VALUE at end of input). Never backwards.\n        List<Result> advanceWatermark(long wm) {\n            throw new UnsupportedOperationException(\"TODO advanceWatermark\");\n        }\n    }\n}\n",
+  "solution": "import java.util.*;\n\npublic class WindowLab {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        failed += check(\"windowStart floors, including negative timestamps\", () ->\n            windowStart(25, 10) == 20 && windowStart(20, 10) == 20 && windowStart(0, 10) == 0\n            && windowStart(-1, 10) == -10 && windowStart(-10, 10) == -10);\n\n        failed += check(\"slidingStarts lists every window containing ts\", () ->\n            slidingStarts(7, 10, 5).equals(List.of(0L, 5L)) && slidingStarts(10, 10, 5).equals(List.of(5L, 10L))\n            && slidingStarts(-3, 10, 5).equals(List.of(-10L, -5L)) && slidingStarts(4, 10, 10).equals(List.of(0L)));\n\n        failed += check(\"empty engine emits nothing, even at end of stream\", () -> {\n            Tumbling t = new Tumbling(10, 0, 0);\n            return t.advanceWatermark(Long.MAX_VALUE).isEmpty() && t.late().isEmpty() && t.stateSize() == 0;\n        });\n\n        failed += check(\"in-order events: window fires once the watermark passes its end\", () -> {\n            Tumbling t = new Tumbling(10, 0, 0);\n            List<String> out = new ArrayList<>();\n            out.addAll(str(t.onEvent(\"a\", 1, 1)));\n            out.addAll(str(t.onEvent(\"a\", 5, 2)));\n            boolean nothingYet = out.isEmpty();\n            out.addAll(str(t.onEvent(\"a\", 12, 3)));   // watermark 11 >= 9\n            out.addAll(str(t.advanceWatermark(Long.MAX_VALUE)));\n            return nothingYet && out.equals(List.of(\"a[0,10)=3\", \"a[10,20)=3\")) && t.watermark() == Long.MAX_VALUE;\n        });\n\n        failed += check(\"out-of-order within the bound is still counted\", () -> {\n            Tumbling t = new Tumbling(10, 5, 0);\n            List<String> out = new ArrayList<>();\n            out.addAll(str(t.onEvent(\"a\", 1, 1)));\n            out.addAll(str(t.onEvent(\"a\", 12, 1)));   // watermark 6: [0,10) still open\n            out.addAll(str(t.onEvent(\"a\", 8, 10)));   // arrives late in wall time but on time for the watermark\n            boolean wm6 = t.watermark() == 6;\n            out.addAll(str(t.onEvent(\"a\", 16, 1)));   // watermark 10 >= 9: fire\n            return wm6 && out.equals(List.of(\"a[0,10)=11\")) && t.late().isEmpty();\n        });\n\n        failed += check(\"event later than allowed lateness goes to the late side output\", () -> {\n            Tumbling t = new Tumbling(10, 0, 0);\n            t.onEvent(\"a\", 1, 1);\n            List<String> fired = str(t.onEvent(\"a\", 15, 1));\n            List<String> after = str(t.onEvent(\"a\", 3, 5));\n            return fired.equals(List.of(\"a[0,10)=1\")) && after.isEmpty() && t.late().equals(List.of(\"a@3\"));\n        });\n\n        failed += check(\"within allowed lateness: window re-fires with an updated result, then is cleaned up\", () -> {\n            Tumbling t = new Tumbling(10, 0, 10);\n            t.onEvent(\"a\", 1, 1);\n            List<String> first = str(t.onEvent(\"a\", 15, 4));   // wm 14: fire [0,10)=1, keep state until wm >= 19\n            List<String> upd = str(t.onEvent(\"a\", 3, 2));      // 9 + 10 = 19 > 14: accepted, update\n            List<String> next = str(t.onEvent(\"a\", 30, 1));    // wm 29: fire [10,20)=4; [0,10) cleaned\n            List<String> tooLate = str(t.onEvent(\"a\", 4, 7));\n            return first.equals(List.of(\"a[0,10)=1\")) && upd.equals(List.of(\"a[0,10)=3 (update)\"))\n                && next.equals(List.of(\"a[10,20)=4\")) && tooLate.isEmpty() && t.late().equals(List.of(\"a@4\"));\n        });\n\n        failed += check(\"several keys fire in (end, key) order\", () -> {\n            Tumbling t = new Tumbling(10, 0, 0);\n            List<String> out = new ArrayList<>();\n            out.addAll(str(t.onEvent(\"b\", 2, 1))); out.addAll(str(t.onEvent(\"a\", 3, 1)));\n            out.addAll(str(t.onEvent(\"c\", 11, 1)));   // watermark 10: [0,10) fires for a then b\n            out.addAll(str(t.onEvent(\"a\", 14, 1)));\n            out.addAll(str(t.advanceWatermark(Long.MAX_VALUE)));\n            return out.equals(List.of(\"a[0,10)=1\", \"b[0,10)=1\", \"a[10,20)=1\", \"c[10,20)=1\"));\n        });\n\n        failed += check(\"duplicate events at the same timestamp are both summed\", () -> {\n            Tumbling t = new Tumbling(10, 0, 0);\n            t.onEvent(\"a\", 4, 2); t.onEvent(\"a\", 4, 2);\n            return str(t.advanceWatermark(Long.MAX_VALUE)).equals(List.of(\"a[0,10)=4\"));\n        });\n\n        failed += check(\"watermark never moves backwards\", () -> {\n            Tumbling t = new Tumbling(10, 0, 0);\n            t.advanceWatermark(100);\n            t.advanceWatermark(50);\n            t.onEvent(\"a\", 60, 1);            // max ts 60 gives 59 < 100: watermark stays 100\n            return t.watermark() == 100 && t.late().equals(List.of(\"a@60\"));\n        });\n\n        failed += check(\"state is freed after windows expire\", () -> {\n            Tumbling t = new Tumbling(10, 0, 5);\n            for (int i = 0; i < 50; i++) t.onEvent(\"k\" + (i % 3), i, 1);\n            boolean some = t.stateSize() > 0;\n            t.advanceWatermark(Long.MAX_VALUE);\n            return some && t.stateSize() == 0;\n        });\n\n        failed += check(\"sessions: gaps split, unsorted input, empty input\", () -> {\n            List<String> s = sess(sessions(List.of(25L, 1L, 3L, 20L, 2L, 40L), 5));\n            return s.equals(List.of(\"[1,8)\", \"[20,30)\", \"[40,45)\")) && sessions(List.of(), 5).isEmpty();\n        });\n\n        failed += check(\"sessions: one late event bridges two sessions into one\", () -> {\n            boolean apart = sess(sessions(List.of(0L, 8L), 5)).equals(List.of(\"[0,5)\", \"[8,13)\"));\n            boolean bridged = sess(sessions(List.of(0L, 8L, 4L), 5)).equals(List.of(\"[0,13)\"));\n            boolean touching = sess(sessions(List.of(0L, 5L), 5)).equals(List.of(\"[0,10)\"));\n            boolean dup = sess(sessions(List.of(7L, 7L), 5)).equals(List.of(\"[7,12)\"));\n            return apart && bridged && touching && dup;\n        });\n\n        failed += check(\"large: 100k events over 10 keys\", () -> {\n            Tumbling t = new Tumbling(1000, 0, 0);\n            int fired = 0;\n            for (int i = 0; i < 100_000; i++) fired += t.onEvent(\"k\" + (i % 10), i, 1).size();\n            List<Result> rest = t.advanceWatermark(Long.MAX_VALUE);\n            boolean allSums = true;\n            for (Result r : rest) allSums &= r.sum() == 100;\n            return fired + rest.size() == 1000 && allSums && t.stateSize() == 0;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    interface Case { boolean run() throws Exception; }\n\n    static int check(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n\n    static List<String> str(List<Result> rs) { List<String> o = new ArrayList<>(); for (Result r : rs) o.add(r.toString()); return o; }\n    static List<String> sess(List<long[]> ss) { List<String> o = new ArrayList<>(); for (long[] s : ss) o.add(\"[\" + s[0] + \",\" + s[1] + \")\"); return o; }\n\n    // One emitted window result. update == true means a re-fire caused by a late (but allowed) event.\n    record Result(String key, long start, long end, long sum, boolean update) {\n        public String toString() { return key + \"[\" + start + \",\" + end + \")=\" + sum + (update ? \" (update)\" : \"\"); }\n    }\n\n    // Start of the tumbling window of length `size` that contains ts. Must floor for negative ts.\n    static long windowStart(long ts, long size) {\n        return ts - Math.floorMod(ts, size);\n    }\n\n    // Starts, ascending, of every sliding window [s, s+size) with step `slide` that contains ts.\n    static List<Long> slidingStarts(long ts, long size, long slide) {\n        List<Long> out = new ArrayList<>();\n        long last = windowStart(ts, slide);\n        for (long s = last - size + slide; s <= last; s += slide) if (s + size > ts) out.add(s);\n        return out;\n    }\n\n    // Session windows: each event opens [ts, ts + gap); overlapping or touching windows merge.\n    // Returns {start, end} pairs sorted by start. Input may be unsorted and contain duplicates.\n    static List<long[]> sessions(List<Long> timestamps, long gap) {\n        List<Long> ts = new ArrayList<>(timestamps);\n        Collections.sort(ts);\n        List<long[]> out = new ArrayList<>();\n        for (long t : ts) {\n            long[] cur = out.isEmpty() ? null : out.get(out.size() - 1);\n            if (cur != null && t <= cur[1]) cur[1] = Math.max(cur[1], t + gap);\n            else out.add(new long[]{t, t + gap});\n        }\n        return out;\n    }\n\n    // Event-time tumbling-window sum per key, with a bounded-out-of-orderness watermark and allowed lateness.\n    //  - watermark = (max event time seen) - maxOutOfOrder - 1, starting at Long.MIN_VALUE; it never decreases.\n    //  - a window [start, end) fires (emits its sum) once end - 1 <= watermark.\n    //  - an event whose window has end - 1 + allowedLateness <= watermark (checked BEFORE this event moves the\n    //    watermark) is late: record \"key@ts\" in late() and drop it.\n    //  - otherwise add it; if its window has already fired, emit an updated result at once (update = true).\n    //  - after moving the watermark: fire newly complete windows sorted by (end, key), then drop the state of\n    //    windows with end - 1 + allowedLateness <= watermark.\n    static class Tumbling {\n        final long size, maxOutOfOrder, allowedLateness;\n        long watermark = Long.MIN_VALUE;\n        long maxTs = Long.MIN_VALUE;\n        final List<String> late = new ArrayList<>();\n        final Map<String, Win> state = new HashMap<>();\n\n        static final class Win { String key; long start, end, sum; boolean fired; }\n\n        Tumbling(long size, long maxOutOfOrder, long allowedLateness) {\n            this.size = size; this.maxOutOfOrder = maxOutOfOrder; this.allowedLateness = allowedLateness;\n        }\n\n        long watermark() { return watermark; }\n        List<String> late() { return late; }\n        int stateSize() { return state.size(); }\n\n        List<Result> onEvent(String key, long ts, long value) {\n            List<Result> out = new ArrayList<>();\n            long start = windowStart(ts, size), end = start + size;\n            if (end - 1 + allowedLateness <= watermark) { late.add(key + \"@\" + ts); return out; }\n            Win w = state.computeIfAbsent(key + \"|\" + start, k -> { Win n = new Win(); n.key = key; n.start = start; n.end = end; return n; });\n            w.sum += value;\n            if (w.fired) out.add(new Result(w.key, w.start, w.end, w.sum, true));\n            maxTs = Math.max(maxTs, ts);\n            out.addAll(advanceWatermark(maxTs - maxOutOfOrder - 1));\n            return out;\n        }\n\n        // Move the watermark forward (e.g. an idle source, or Long.MAX_VALUE at end of input). Never backwards.\n        List<Result> advanceWatermark(long wm) {\n            List<Result> out = new ArrayList<>();\n            if (wm <= watermark) return out;\n            watermark = wm;\n            List<Win> ready = new ArrayList<>();\n            for (Win w : state.values()) if (!w.fired && w.end - 1 <= watermark) ready.add(w);\n            ready.sort(Comparator.comparingLong((Win w) -> w.end).thenComparing(w -> w.key));\n            for (Win w : ready) { w.fired = true; out.add(new Result(w.key, w.start, w.end, w.sum, false)); }\n            state.values().removeIf(w -> w.end - 1 + allowedLateness <= watermark);\n            return out;\n        }\n    }\n}\n",
+  "rubric": [
+   "window start uses floorMod so negative timestamps work",
+   "watermark is max - delay - 1 and never decreases",
+   "lateness checked against the watermark before this event advances it",
+   "late-but-allowed events emit an update",
+   "too-late events go to the side output",
+   "state freed once end - 1 + lateness <= watermark",
+   "sessions merge overlapping and touching windows from unsorted input"
+  ]
+ },
+ "test": [
+  {
+   "q": "Tumbling windows of size 60. Which window contains the event with timestamp -1?",
+   "options": [
+    "[0, 60)",
+    "[-1, 59)",
+    "[-60, 0)",
+    "None, negative timestamps are rejected"
+   ],
+   "answer": 2,
+   "why": "Floor of -1 to a multiple of 60 is -60. Integer division in Java truncates toward zero and would give 0, which is the classic bug."
+  },
+  {
+   "q": "Sliding windows: size 10 minutes, slide 1 minute. How many windows does each event belong to?",
+   "options": [
+    "10",
+    "1",
+    "11",
+    "600"
+   ],
+   "answer": 0,
+   "why": "size / slide = 10. This multiplies state and output by 10 compared with tumbling windows."
+  },
+  {
+   "q": "Bounded out-of-orderness of 5 s. The largest event time seen is 12:00:30.000. What is the watermark?",
+   "options": [
+    "12:00:30.000",
+    "12:00:25.000",
+    "12:00:35.000",
+    "12:00:24.999"
+   ],
+   "answer": 3,
+   "why": "W = max - delay - 1 ms = 12:00:24.999, so an event stamped exactly 12:00:25.000 is still on time."
+  },
+  {
+   "q": "Window [0, 60) and allowed lateness 30. At what watermark is the window's state removed?",
+   "options": [
+    "59",
+    "89",
+    "60",
+    "90"
+   ],
+   "answer": 1,
+   "why": "State is kept until W >= end - 1 + lateness = 59 + 30 = 89."
+  },
+  {
+   "q": "A Flink job reads 3 Kafka partitions with watermarks 100, 140 and 95. What is the window operator's watermark (single input stream, all partitions in one source)?",
+   "options": [
+    "100",
+    "95",
+    "140",
+    "111"
+   ],
+   "answer": 1,
+   "why": "The watermark is the minimum over inputs: 95."
+  },
+  {
+   "q": "Which statements about Flink checkpoints are true?",
+   "options": [
+    "Barriers flow with the data and divide records into before and after the snapshot",
+    "Sources store their read offsets as part of the checkpoint",
+    "Unaligned checkpoints include in-flight buffered records in the snapshot",
+    "A completed checkpoint guarantees external HTTP calls made by operators are not repeated"
+   ],
+   "answer": [
+    0,
+    1,
+    2
+   ],
+   "why": "Barriers split the stream, sources store offsets so they can rewind, and unaligned checkpoints persist in-flight buffers. External side effects are not covered and can repeat after restore."
+  },
+  {
+   "q": "One phone's clock is 3 hours fast. Its clicks are used as event time with bounded out-of-orderness. What happens?",
+   "options": [
+    "The watermark jumps 3 hours ahead and nearly all other events become late",
+    "Only that phone's clicks are late",
+    "Nothing, watermarks ignore outliers",
+    "The job crashes"
+   ],
+   "answer": 0,
+   "why": "The watermark is driven by the maximum timestamp seen, so one far-future event moves it forward for everyone in that source partition. Clamp timestamps against ingest time."
+  },
+  {
+   "q": "Kafka Streams has no watermark records. What decides that a window is closed?",
+   "options": [
+    "Wall-clock time on the broker",
+    "The consumer group's committed offset",
+    "Stream time (max timestamp seen by the task) passing window end plus grace period",
+    "A ZooKeeper timer"
+   ],
+   "answer": 2,
+   "why": "Kafka Streams tracks stream time per task and closes windows after end + grace; later records are dropped."
+  },
+  {
+   "q": "A dashboard store upserts by (ad_id, window). Which accumulation mode should the window operator use for its repeated firings?",
+   "options": [
+    "Discarding: each firing contains only new events since the last firing",
+    "Either; upserts make them equivalent",
+    "Neither; firings must be suppressed until the window closes",
+    "Accumulating: each firing contains the full count so far"
+   ],
+   "answer": 3,
+   "why": "An upsert replaces the stored value, so each firing must carry the full total. Discarding would overwrite the total with a delta."
+  },
+  {
+   "q": "End-to-end exactly-once from Kafka through Flink to Kafka requires which combination?",
+   "options": [
+    "Replayable source offsets in checkpoints, plus a transactional sink committed on checkpoint completion",
+    "Checkpoints only",
+    "acks=all on the sink producer",
+    "Idempotent producer without transactions"
+   ],
+   "answer": 0,
+   "why": "State is restored from checkpoints, sources rewind to stored offsets, and the sink commits its transaction only when the checkpoint is done, so replayed output is never visible twice."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Event time vs processing time?",
+   "a": "<p>Event time: when it happened (in the record). Processing time: when the job saw it. Event time is deterministic on replay; processing time is not.</p>"
+  },
+  {
+   "q": "Bounded out-of-orderness watermark formula?",
+   "a": "<p><code>W = maxTimestampSeen - maxDelay - 1</code>. A window [start, end) fires when W &gt;= end - 1.</p>"
+  },
+  {
+   "q": "Watermark of an operator with several inputs?",
+   "a": "<p>The minimum of its inputs' watermarks. Idle inputs must be marked idle or they stall everything.</p>"
+  },
+  {
+   "q": "What does allowed lateness do?",
+   "a": "<p>Keeps window state until W &gt;= end - 1 + L, and re-fires with an updated result for each late event within L. Later events are dropped or sent to a side output.</p>"
+  },
+  {
+   "q": "Why are session windows hard?",
+   "a": "<p>Boundaries depend on the data: a late event can merge two emitted sessions, so results need updates or retractions.</p>"
+  },
+  {
+   "q": "What is a checkpoint barrier?",
+   "a": "<p>A marker injected by sources that flows with records; operators snapshot state when barriers from all inputs arrive, giving a consistent cut (Chandy-Lamport style).</p>"
+  },
+  {
+   "q": "Exactly-once state vs exactly-once output?",
+   "a": "<p>Checkpoints make state exactly-once. Output also needs an idempotent or transactional (2PC on checkpoint) sink.</p>"
+  },
+  {
+   "q": "Triggers vs accumulation mode (Dataflow model)?",
+   "a": "<p>Triggers decide when to emit (early, on-time, late). Accumulation decides what: discarding deltas, accumulating totals, or accumulating plus retractions.</p>"
+  }
+ ]
+}

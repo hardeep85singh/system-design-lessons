@@ -1,0 +1,509 @@
+{
+ "id": "sd-pastebin-v1",
+ "title": "Design Pastebin",
+ "kind": "system-design",
+ "level": "basic",
+ "category": "07-design-problems",
+ "minutes": 55,
+ "learner": "cloud engineer strong in distributed storage and file systems, codes Java, preparing for L5/SD3 and building internals knowledge; angle: separating metadata from blobs, expiry at scale, content addressing, and how S3, DynamoDB TTL, Redis and Cassandra expire and store data",
+ "why": "<p>Pastebin looks like the URL shortener with bigger values, and that difference changes the design. A paste can be 10 KB or 10 MB. Put that in a database row and you replicate, cache and back up megabytes on every write. Pastes also <b>expire</b>, so billions of objects must be deleted on time without a full scan, and \"unlisted\" pastes are only private if their IDs cannot be guessed.</p><p>The lesson: split small, hot <b>metadata</b> from large, immutable <b>content</b>, and make expiry an indexed, incremental job.</p>",
+ "analogy": "<p>A file system: the inode (metadata: owner, size, timestamps, block pointers) is small and lives in a table; the data blocks are big and live elsewhere. Reading a file is a metadata lookup and then a data fetch. It breaks down on deletion: a file system frees blocks synchronously on unlink, while at Pastebin scale you mark metadata expired at once and reclaim the blobs lazily in the background, hours or days later.</p>",
+ "steps": [
+  {
+   "title": "Requirements, and how it differs from a URL shortener",
+   "body": "<p><b>Functional</b>: create a paste (text up to, say, 10 MB; optional title, syntax, expiry: 10 min, 1 day, 1 month, never; visibility: public, unlisted, private); view it by URL; raw download; delete by owner.</p><p><b>Non-functional</b>: view p99 under ~100 ms for typical sizes; durable until expiry; unlisted pastes not discoverable; expired pastes never served.</p><p>Differences from a URL shortener:</p><ul><li>Values are 10 KB on average and up to 10 MB, not 500 bytes.</li><li>Read:write is lower (maybe 5:1, not 100:1): many pastes are read a few times.</li><li>Expiry is a core feature, not an extra.</li><li>Privacy depends on the ID: an unlisted paste is protected only by the ID being unguessable.</li></ul><p>Naive design: a SQL table <code>pastes(id, content TEXT, expires_at)</code>. Works for a prototype; at scale, large rows bloat the buffer pool, replication and backups, and <code>DELETE WHERE expires_at &lt; now()</code> over billions of rows is a slow, lock-heavy scan.</p>",
+   "check": {
+    "q": "Which statements are true?",
+    "options": [
+     "Storing 10 MB pastes inline in the DB makes every replica, backup and buffer-pool page carry that content",
+     "Unlisted pastes need IDs that are infeasible to guess, unlike short links",
+     "A periodic DELETE scanning the whole table for expired rows scales fine to billions of rows",
+     "Expired pastes must never be served, even if their bytes are not yet deleted",
+     "Pastebin is more read-heavy than a URL shortener, so it needs a bigger cache"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Inline blobs flow through every DB mechanism (WAL, replication, backup, cache), which is costly for data that is read rarely. Unlisted means 'anyone with the link', so the link must be unguessable. A full scan for expiry is O(table) each run, with lock and I/O pressure; you want an index ordered by expiry. Correctness on read (checking expiresAt) must not depend on how fast the background deletion runs. Pastebin is typically less read-heavy (about 5:1 vs 100:1)."
+   }
+  },
+  {
+   "title": "Split metadata from content",
+   "body": "<p>Store two things:</p><ul><li><b>Metadata</b> in a KV store or SQL: <code>id → (blobKey, size, owner, visibility, syntax, createdAt, expiresAt)</code>. Small (a few hundred bytes), hot, queried by id and by owner.</li><li><b>Content</b> in object storage (S3, GCS): <code>blobKey → bytes</code>. Large, immutable, cheap per GB, replicated and durable by the service.</li></ul><p>Write path: upload content (small pastes through the API; large ones directly to S3 with a <b>presigned PUT URL</b> so bytes never pass through your servers), then write the metadata row. Order matters: write the blob first and the metadata second. If the process dies between them, you leave an orphan blob (garbage, cleaned up later), never a metadata row pointing at nothing.</p><p>Read path: metadata lookup (cached), check expiry and visibility, then serve the content. Public and unlisted content is immutable, so a CDN can cache it by id; private content goes through the API or a short-lived presigned GET.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n U[\"client\"] -->|\"POST /pastes\"| API[\"paste API\"]\n API -->|\"1. PUT content\"| S3[\"object store (content, by blobKey)\"]\n API -->|\"2. put metadata\"| KV[\"metadata KV (id -> blobKey, expiresAt, visibility)\"]\n U -->|\"GET /{id}\"| CDN[\"CDN\"]\n CDN -->|miss| API\n API --> C[\"metadata cache\"]\n C --> KV\n API -->|\"fetch content\"| S3\n SW[\"expiry sweeper\"] --> KV\n SW --> S3"
+   },
+   "check": {
+    "q": "The API writes metadata first, then uploads to S3, and crashes in between. Which statements are true?",
+    "options": [
+     "Readers now find a paste whose content does not exist and get an error",
+     "The reverse order (blob first) would leave at worst an unreferenced blob that a cleanup job can delete",
+     "S3 would roll back the metadata write automatically",
+     "Writing both in one cross-system transaction is the standard fix",
+     "Nothing is wrong, because S3 is strongly consistent"
+    ],
+    "answer": [
+     0,
+     1
+    ],
+    "why": "Metadata-first exposes a dangling pointer. Blob-first means a crash leaves only garbage no one references, which a periodic job (or an S3 lifecycle rule on an 'uploads/' prefix) removes. S3 and your KV store share no transaction, and distributed transactions across them are not standard practice. S3's strong read-after-write consistency is about reading an object after writing it, not about a write that never happened."
+   }
+  },
+  {
+   "title": "IDs and privacy",
+   "body": "<p>For the URL shortener, a short sequential-then-scrambled code was fine. Here an <b>unlisted</b> paste is protected only by its ID, so the ID must be random with enough bits that guessing fails.</p><p>Math: if there are <code>n</code> live pastes in an ID space of <code>N</code>, each random guess hits one with probability <code>n/N</code>. With 18 billion pastes and 8 base62 characters (62^8 ≈ 2.2 × 10^14), that is 1 in ~12,000 per guess: a bot making a million guesses finds ~80 pastes. With 12 characters (62^12 ≈ 3.2 × 10^21), it is about 1 in 180 billion. Add rate limiting on 404s, and the difference matters.</p><p>Random IDs can collide, so the metadata write is conditional (put-if-absent) and retries with a new ID: at these fill ratios retries are vanishingly rare.</p><p><b>Private</b> pastes need real authorization: check the owner on every read, and serve content via the API or a presigned URL valid for minutes, never a public CDN URL.</p>",
+   "check": {
+    "q": "18 billion live pastes. Which ID scheme makes unlisted pastes safe against a bot sending a million random guesses?",
+    "options": [
+     "7 base62 characters from a scrambled counter",
+     "8 random base62 characters",
+     "12 random base62 characters, with rate limiting on not-found responses",
+     "The SHA-256 of the content, so equal content gets equal IDs",
+     "Sequential integers, hidden by HTTPS"
+    ],
+    "answer": [
+     2
+    ],
+    "why": "With 12 random characters each guess succeeds with probability ~18e9 / 3.2e21 ≈ 5.6e-12, so a million guesses find nothing (expected 5.6e-6 hits), and rate limiting stops large campaigns. 7 characters give 3.5e12 codes, so ~0.5% of guesses hit a paste. 8 characters still yield ~80 hits per million guesses. Content hashes let anyone who knows or guesses the content (a leaked config template) confirm and fetch it. HTTPS hides traffic, not the ID space."
+   }
+  },
+  {
+   "title": "Expiry: lazy on read, active in the background",
+   "body": "<p>Two mechanisms, both needed:</p><ul><li><b>Lazy</b>: every read checks <code>expiresAt</code>; if past, it returns 404/410 (and may delete). This is what guarantees correctness.</li><li><b>Active</b>: a sweeper reclaims storage. It must not scan everything: keep an index ordered by expiry time (a sorted set, a secondary index on <code>expiresAt</code>, or per-hour expiry buckets) and pop from the front in small batches, so each run costs O(expired) not O(all).</li></ul><p>Redis does exactly this pairing: keys are expired lazily when touched, and a periodic active cycle samples keys with a TTL and keeps going while many of the samples are expired. Many managed stores do only the active part, slowly: DynamoDB TTL deletes expired items in the background, typically within a few days, and until then a read still returns them, so you filter on read.</p><p>Step through an expiry index with now = 350 and a sweep limit of 2.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       100,
+       200,
+       300,
+       500,
+       900
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "expiry index (sorted), now = 350",
+      "note": "Each cell is one paste's expiresAt, in order. Three are already past, but nothing has removed them yet."
+     },
+     {
+      "cells": [
+       100,
+       200,
+       300,
+       500,
+       900
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "read": 3
+      },
+      "state": "GET paste(500): 350 < 500",
+      "note": "Lazy check: still valid, serve it."
+     },
+     {
+      "cells": [
+       100,
+       300,
+       500,
+       900
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "GET paste(200): 350 >= 200 -> 404, removed",
+      "note": "Lazy expiry: the read finds it expired, never serves it, and removes it."
+     },
+     {
+      "cells": [
+       300,
+       500,
+       900
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "front": 0
+      },
+      "state": "sweep(limit 2): removed 100",
+      "note": "Active sweep pops from the front of the index, the earliest expiry first."
+     },
+     {
+      "cells": [
+       500,
+       900
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "front": 0
+      },
+      "state": "sweep: removed 300 (limit reached)",
+      "note": "Two removed. A batch limit keeps each run short and its load predictable."
+     },
+     {
+      "cells": [
+       500,
+       900
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "front": 0
+      },
+      "state": "next sweep: front = 500 > now -> stop",
+      "note": "The sweeper stops at the first unexpired entry. It never touches the pastes that are still alive."
+     }
+    ]
+   },
+   "check": {
+    "q": "Metadata is in DynamoDB with TTL enabled on expiresAt, and content is in S3. Which statements are true?",
+    "options": [
+     "Reads must still check expiresAt, because DynamoDB can return an item for some time after it expires",
+     "DynamoDB TTL deletes can feed a stream (DynamoDB Streams) that triggers deletion of the S3 blob",
+     "An S3 lifecycle rule can expire objects by age, which fits fixed-duration pastes stored under a prefix per duration",
+     "Once DynamoDB TTL is on, the S3 objects are removed automatically with no extra work",
+     "Lazy expiry alone, with no background process, eventually frees all storage"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "TTL deletion is a background process (typically within a few days), so filter on read. TTL deletions appear in DynamoDB Streams, and a consumer can delete the blob. S3 lifecycle rules expire objects a number of days after creation, filtered by prefix or tag, so 'expires-30d/' style prefixes work (for minute-level expiries you still need your own sweeper). DynamoDB knows nothing about S3. Lazy expiry only touches pastes someone reads; never-read expired pastes stay forever."
+   }
+  },
+  {
+   "title": "Content addressing and dedupe",
+   "body": "<p>Name the blob by the SHA-256 of its content. Identical pastes (a popular error message, a config template, spam) then share one blob: <code>blobKey = sha256(content)</code>. This is how Git stores objects and how container registries store image layers.</p><p>What it costs:</p><ul><li><b>Deletion needs reference counting</b> (or a mark-and-sweep GC): a blob can be removed only when no metadata row points to it. Counting across a distributed store is racy: a new paste can reference a blob in the same moment the last old reference is deleted. Real systems use GC with a grace period rather than eager deletion.</li><li><b>Privacy side channel</b>: if the upload path says \"already exists\" (or is faster), a user can test whether someone else pasted a given secret. Keep dedupe invisible to clients, or scope it per user.</li><li>Benefit depends on the workload: for unique human-written pastes, savings are small. Measure before adding the complexity.</li></ul><p>The paste <b>id</b> stays random and separate from the blob key: two users pasting the same text get different ids, different expiry and different visibility, pointing at one blob.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n P1[\"paste k3J9...: expires 1d\"] --> B1[\"blob sha256:9f86...\"]\n P2[\"paste Qz71...: never\"] --> B1\n P3[\"paste a8Lx...: expires 10m\"] --> B2[\"blob sha256:e3b0...\"]\n B1 --- R1[\"refs = 2\"]\n B2 --- R2[\"refs = 1\"]"
+   },
+   "check": {
+    "q": "With content-addressed blobs and reference counts, which statements are true?",
+    "options": [
+     "When the 1-day paste expires, blob 9f86 must stay because the 'never' paste still references it",
+     "The paste id can be the content hash, which saves a lookup",
+     "If dedupe is visible to clients, a user can check whether some secret text was ever pasted",
+     "A blob can be deleted as soon as one of its pastes expires",
+     "Reference counts in a distributed store can race with a new paste referencing the same blob, so a GC with a grace period is safer"
+    ],
+    "answer": [
+     0,
+     2,
+     4
+    ],
+    "why": "The blob lives until its last reference is gone. Using the hash as the paste id makes ids guessable from content and merges the visibility and expiry of different users' pastes, so ids stay random. A visible 'already exists' answer leaks whether content exists. Deleting on the first expiry would break the other paste. Eager deletion races with new references, so systems mark blobs unreferenced and delete them only after a grace period, re-checking first."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<ul><li><b>Amazon S3</b>: strong read-after-write consistency for all operations since December 2020, so a GET right after a successful PUT sees the new object. Lifecycle rules expire objects by age per prefix or tag, applied asynchronously. Presigned URLs give time-limited GET or PUT access without exposing credentials. Multipart upload handles large bodies in parts.</li><li><b>DynamoDB TTL</b>: you name an attribute holding an epoch-seconds expiry; a background process deletes expired items at no write cost, typically within a few days, and expired items can still appear in reads until then. Deletions show up in DynamoDB Streams.</li><li><b>Redis</b>: per-key TTL with lazy expiry on access plus an active expire cycle that samples keys with a TTL and repeats while the share of expired samples is high, which bounds both memory waste and CPU.</li><li><b>Cassandra</b>: per-write TTL. An expired cell becomes a <b>tombstone</b>, which is purged only at compaction after <code>gc_grace_seconds</code> (default 10 days), so deleted data still costs disk and read work for a while. Mass expiry can cause tombstone-heavy reads; time-window compaction (TWCS) suits TTL data because whole SSTables expire together and are dropped.</li><li><b>GitHub Gist</b>: every gist is a Git repository, so content is stored as content-addressed Git objects.</li><li>Pastebin.com's own architecture is not publicly documented, so this lesson designs from requirements rather than copying it.</li></ul>",
+   "check": {
+    "q": "You store paste metadata in Cassandra with per-row TTLs. Which statements are true?",
+    "options": [
+     "Expired rows turn into tombstones that use disk until compaction after gc_grace_seconds",
+     "Time-window compaction suits this because an SSTable whose data has all expired can be dropped whole",
+     "TTL in Cassandra deletes data instantly from disk at the expiry moment",
+     "Reads scanning many expired rows can slow down because tombstones must be read and skipped",
+     "gc_grace_seconds exists so that a replica that missed the delete does not resurrect the data after repair"
+    ],
+    "answer": [
+     0,
+     1,
+     3,
+     4
+    ],
+    "why": "An expired cell is treated as a tombstone and kept until compaction after gc_grace_seconds. TWCS groups data by write time, so with uniform TTLs whole SSTables expire and are dropped cheaply. Nothing is removed from disk at the expiry instant. Tombstone-heavy reads are a known Cassandra performance trap. The grace period gives repair time to spread the tombstone to every replica; purge it too early and a replica that never saw it can bring the data back."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements",
+   "prompt": "<p>Scope Pastebin with the interviewer. Functional and non-functional requirements, limits, and what is out of scope.</p>",
+   "hints": [
+    "Size limit per paste?",
+    "Which visibilities, and what does each promise?",
+    "What must hold for expired pastes?"
+   ],
+   "reference": "<p><b>Functional</b>: create (≤ 10 MB, optional expiry 10m/1h/1d/1w/1m/never, visibility public/unlisted/private, syntax), view, raw download, delete by owner, list my pastes. <b>Non-functional</b>: 10M creates/day; read:write 5:1; view p99 &lt; 100 ms for ≤ 100 KB; expired pastes never served; unlisted not enumerable; 99.9% availability for reads. <b>Out of scope</b>: editing (pastes are immutable; edit = new paste), comments, full-text search across public pastes (mention it as an extension).</p>",
+   "rubric": [
+    "sets a size limit",
+    "defines visibility levels and what each guarantees",
+    "requires expired pastes never served",
+    "treats pastes as immutable",
+    "states out-of-scope items"
+   ]
+  },
+  {
+   "title": "Capacity estimate (show the arithmetic)",
+   "prompt": "<p>10M new pastes/day, average 10 KB, read:write 5:1, metadata ~300 bytes. Compute QPS, daily and 5-year storage for content and metadata, and the ID length.</p>",
+   "hints": [
+    "One day ≈ 86,400 s.",
+    "Split content bytes from metadata bytes.",
+    "Use the guessing math from the IDs step."
+   ],
+   "reference": "<ul><li>Writes: 1e7 / 86,400 ≈ <b>116/s</b> (peak ~350/s). Reads: ≈ <b>580/s</b> (peak ~1,700/s). Small; this is a storage problem, not a QPS problem.</li><li>Content: 1e7 × 10 KB = <b>100 GB/day</b>; 36.5 TB/year; <b>~183 TB</b> in 5 years before expiry and dedupe. Object storage handles replication.</li><li>Metadata: 1e7 × 300 B = 3 GB/day; ~5.5 TB in 5 years: a modest KV cluster.</li><li>IDs: 1.8e10 pastes in 5 years. Enumeration safety, not capacity, sets the length: 12 random base62 characters (62^12 ≈ 3.2e21).</li><li>Bandwidth: 580 reads/s × 10 KB ≈ 5.8 MB/s average, spiky for viral pastes: CDN.</li></ul>",
+   "rubric": [
+    "computes ~116 writes/s and ~580 reads/s",
+    "computes 100 GB/day and ~183 TB over 5 years",
+    "sizes metadata separately",
+    "picks ID length for unguessability with numbers"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the endpoints, status codes, and the metadata and blob schemas. How do large uploads avoid passing through your servers?</p>",
+   "hints": [
+    "Presigned PUT for big content.",
+    "Which status for expired: 404 or 410?",
+    "Index by owner for 'my pastes'."
+   ],
+   "reference": "<ul><li><code>POST /api/pastes {content?, size, ttl, visibility, syntax}</code> → <code>201 {id, url}</code>; for size &gt; 1 MB → <code>201 {id, uploadUrl}</code> (presigned S3 PUT) and the paste becomes visible after a completion call.</li><li><code>GET /{id}</code> → HTML view; <code>GET /raw/{id}</code> → content; <code>404</code> unknown or not yours (private); <code>410</code> expired (or 404 to avoid confirming it existed).</li><li><code>DELETE /api/pastes/{id}</code> → owner only.</li><li>Metadata: PK <code>id</code>; <code>blobKey, size, ownerId, visibility, syntax, createdAt, expiresAt, state (pending/ready)</code>; GSI <code>ownerId, createdAt</code>.</li><li>Blob: S3 key <code>blobs/{sha256}</code> (or <code>blobs/{id}</code> without dedupe).</li></ul><p>Rejected: content in the metadata table. It forces every metadata read to carry the content and couples their scaling.</p>",
+   "rubric": [
+    "create returns id and handles large uploads by presigned URL",
+    "distinguishes 404 and 410 and hides private pastes",
+    "metadata schema includes expiresAt, visibility and state",
+    "secondary index for listing by owner"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Draw the write path, the read path and the expiry path. Mark what is cached and where.</p>",
+   "hints": [
+    "Content is immutable: where can it be cached?",
+    "Metadata may change (delete, expiry).",
+    "Expiry needs an ordered index."
+   ],
+   "reference": "<p><b>Write</b>: LB → paste API → S3 PUT (or presigned) → conditional metadata put (random 12-char id) → 201.</p><p><b>Read</b>: CDN (public/unlisted, cache key = id, TTL capped at the paste's remaining lifetime) → API → metadata cache (Redis, short TTL) → KV → check expiry and visibility → content from S3 (or redirect to a presigned GET).</p><p><b>Expiry</b>: KV TTL or a sweeper over an expiry index (per-hour buckets: key <code>expiry:{yyyyMMddHH}</code> → ids), deleting metadata, then blob references; S3 lifecycle as a safety net for orphaned uploads.</p><p>Rejected: caching content in Redis. Large values waste RAM; the CDN and S3 already serve immutable bytes well.</p>",
+   "rubric": [
+    "writes blob before metadata",
+    "caps CDN TTL by remaining lifetime",
+    "checks expiry and visibility on every read",
+    "uses an ordered or bucketed expiry index"
+   ]
+  },
+  {
+   "title": "Deep dive: expiry at scale",
+   "prompt": "<p>Each day 10M pastes are created and a similar number expire, with spikes when many 10-minute pastes expire together. Design the sweeper: how it finds expired pastes, how it deletes safely, how it scales and how it recovers.</p>",
+   "hints": [
+    "Bucket by expiry time so the sweeper reads one bucket at a time.",
+    "Deletion order: metadata first or blob first?",
+    "What if the sweeper falls behind?"
+   ],
+   "reference": "<ul><li><b>Find</b>: write <code>(expiryBucket = floor(expiresAt / 1 min), id)</code> into an index at create time. Sweepers own bucket ranges (sharded by bucket hash) and read only due buckets: O(expired).</li><li><b>Delete order</b>: metadata first (so nothing points at the blob), then decrement or mark the blob; physical blob deletion after a grace period by a GC. Reverse of the create order, for the same reason.</li><li><b>Idempotent</b>: every step can be retried; checkpoint the last fully processed bucket.</li><li><b>Falling behind</b>: harmless for correctness (reads check expiresAt); only storage lags. Alert on sweeper lag; add workers.</li><li><b>Spikes</b>: batch limits and rate limits on deletes so the KV store does not see a delete storm; Cassandra users prefer TWCS so whole SSTables drop.</li></ul>",
+   "rubric": [
+    "indexes by expiry bucket so sweeping costs O(expired)",
+    "deletes metadata before blob with GC grace period",
+    "makes steps idempotent and checkpointed",
+    "explains lag affects storage, not correctness",
+    "throttles delete storms"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>Cover: S3 slow or erroring, metadata store partition down, crash between blob and metadata writes, CDN serving an expired or deleted paste, and abuse (malware, leaked secrets, huge uploads).</p>",
+   "hints": [
+    "What does a reader see in each case?",
+    "How long can a CDN keep serving a deleted paste?",
+    "Rate limits and scanning."
+   ],
+   "reference": "<ul><li><b>S3 errors</b>: retry with backoff and a circuit breaker; reads of cached content continue via CDN; creates fail fast with 503.</li><li><b>Metadata partition down</b>: reads for those ids fail (do not serve content without checking visibility/expiry); replication across AZs makes this rare.</li><li><b>Crash between writes</b>: blob-first leaves orphans; a GC lists blobs older than 1 day with no metadata and deletes them (or 'pending' metadata never completed).</li><li><b>CDN after delete/expiry</b>: TTL capped at remaining lifetime handles expiry; deletes and takedowns need a CDN purge API call, and private content is never cached at the edge.</li><li><b>Abuse</b>: per-user/IP rate limits and size quotas; async malware and secret scanning (e.g. cloud keys) with takedown; presigned uploads enforce max size via policy conditions.</li></ul>",
+   "rubric": [
+    "degrades creates while keeping cached reads",
+    "never serves content without checking metadata",
+    "garbage-collects orphan blobs",
+    "caps CDN TTL and purges on delete",
+    "rate-limits and scans for abuse"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why write the blob before the metadata, and delete the metadata before the blob?",
+   "rubric": [
+    "no transaction spans the two stores",
+    "metadata is the pointer; a dangling pointer is worse than garbage",
+    "orphans are cleaned by a GC"
+   ],
+   "model": "<p>The two stores share no transaction, so some crash will leave one side done and not the other. The metadata row is the pointer users follow. If it exists without the blob, users see errors; if the blob exists without metadata, nobody sees anything and a GC can remove it later. So on create, blob first; on delete, metadata first. It is the same ordering file systems use: write data blocks before the inode that points to them, and on unlink drop the directory entry before freeing blocks.</p>"
+  },
+  {
+   "q": "What breaks if you rely only on DynamoDB TTL (or only on a background sweeper) to enforce expiry?",
+   "rubric": [
+    "background deletion lags (days for DynamoDB TTL)",
+    "expired pastes would be served in that window",
+    "correctness needs a check on every read"
+   ],
+   "model": "<p>Background deletion is a storage reclamation mechanism with no timing promise; DynamoDB TTL typically deletes within a few days. A 10-minute paste would stay readable for days, which breaks the product's promise and can leak data people expected to vanish. Reads must check expiresAt themselves; the background job only frees space.</p>"
+  },
+  {
+   "q": "When would you NOT deduplicate content?",
+   "rubric": [
+    "mostly unique content gives little saving",
+    "privacy side channel",
+    "complexity of reference counting and GC"
+   ],
+   "model": "<p>When pastes are mostly unique (human-written code and notes), savings are small while you take on reference counting, GC races and a privacy side channel where a user can probe whether certain content exists. Dedupe pays when there is heavy duplication (bots, templates, spam) or large identical files. Measure the duplicate ratio first; you can also dedupe only within one user's pastes.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Implement the storage core of Pastebin with an injected clock and id generator:</p><ul><li><code>create(content, ttlMillis)</code>: reject empty or oversized content; store content once per SHA-256 (reference-counted blobs); record metadata with <code>expiresAt</code> (0 = never) and add expiring pastes to an index ordered by expiry.</li><li><code>get(id)</code>: lazy expiry. An expired paste (now ≥ expiresAt) is never returned and is removed on that read.</li><li><code>remove</code>: drop metadata and its expiry entry, decrement the blob's references, free the blob at zero. Removing twice is harmless.</li><li><code>sweep(limit)</code>: active expiry. Pop earliest-expiring entries while expired, at most <code>limit</code>, and stop at the first live one.</li></ul>",
+  "filename": "PasteStore.java",
+  "run": "java PasteStore.java",
+  "starter": "import java.nio.charset.StandardCharsets;\nimport java.security.MessageDigest;\nimport java.util.*;\nimport java.util.function.LongSupplier;\nimport java.util.function.Supplier;\n\npublic class PasteStore {\n\n    public static void main(String[] args) {\n        int failed = 0;\n\n        failed += check(\"create then get returns content\", () -> {\n            Env e = new Env();\n            String id = e.s.create(\"hello world\", 0);\n            return \"hello world\".equals(e.s.get(id)) && e.s.blobCount() == 1;\n        });\n        failed += check(\"unknown id returns null\", () -> new Env().s.get(\"nope\") == null);\n        failed += check(\"empty and oversized content rejected\", () -> {\n            Env e = new Env();\n            boolean empty = false, big = false;\n            try { e.s.create(\"\", 0); } catch (IllegalArgumentException x) { empty = true; }\n            try { e.s.create(\"x\".repeat(1025), 0); } catch (IllegalArgumentException x) { big = true; }\n            return empty && big && e.s.pasteCount() == 0;\n        });\n        failed += check(\"exactly max size accepted\", () -> {\n            Env e = new Env();\n            return e.s.get(e.s.create(\"x\".repeat(1024), 0)).length() == 1024;\n        });\n        failed += check(\"duplicate content shares one blob\", () -> {\n            Env e = new Env();\n            String a = e.s.create(\"same text\", 0), b = e.s.create(\"same text\", 0);\n            return !a.equals(b) && e.s.blobCount() == 1 && e.s.storedBytes() == 9 && e.s.pasteCount() == 2;\n        });\n        failed += check(\"delete keeps a shared blob until the last reference goes\", () -> {\n            Env e = new Env();\n            String a = e.s.create(\"shared\", 0), b = e.s.create(\"shared\", 0);\n            e.s.delete(a);\n            boolean stillThere = \"shared\".equals(e.s.get(b)) && e.s.blobCount() == 1;\n            e.s.delete(b);\n            return stillThere && e.s.blobCount() == 0 && e.s.storedBytes() == 0 && e.s.get(a) == null;\n        });\n        failed += check(\"delete twice is harmless\", () -> {\n            Env e = new Env();\n            String a = e.s.create(\"once\", 0), b = e.s.create(\"once\", 0);\n            e.s.delete(a); e.s.delete(a);\n            return \"once\".equals(e.s.get(b)) && e.s.blobCount() == 1;\n        });\n        failed += check(\"lazy expiry: readable before, gone at expiresAt\", () -> {\n            Env e = new Env();\n            String id = e.s.create(\"temp\", 1000);      // expires at t = 1000\n            e.now = 999;\n            boolean before = \"temp\".equals(e.s.get(id));\n            e.now = 1000;\n            boolean after = e.s.get(id) == null;\n            return before && after && e.s.pasteCount() == 0 && e.s.blobCount() == 0;\n        });\n        failed += check(\"sweep removes at most limit, oldest expiry first\", () -> {\n            Env e = new Env();\n            List<String> ids = new ArrayList<>();\n            for (int i = 1; i <= 10; i++) ids.add(e.s.create(\"p\" + i, i * 100L));   // expire at 100..1000\n            e.s.create(\"forever\", 0);\n            e.now = 2000;\n            int first = e.s.sweep(3);\n            boolean oldestGone = e.s.peek(ids.get(0)) == null && e.s.peek(ids.get(2)) == null && e.s.peek(ids.get(3)) != null;\n            int rest = e.s.sweep(100);\n            return first == 3 && oldestGone && rest == 7 && e.s.pasteCount() == 1 && e.s.sweep(100) == 0;\n        });\n        failed += check(\"sweep leaves unexpired pastes alone\", () -> {\n            Env e = new Env();\n            e.s.create(\"a\", 500); e.s.create(\"b\", 1500);\n            e.now = 1000;\n            return e.s.sweep(10) == 1 && e.s.pasteCount() == 1;\n        });\n        failed += check(\"sweep skips pastes already deleted\", () -> {\n            Env e = new Env();\n            String a = e.s.create(\"a\", 100);\n            e.s.delete(a);\n            e.now = 500;\n            return e.s.sweep(10) == 0 && e.s.pasteCount() == 0;\n        });\n        failed += check(\"10k pastes over 100 distinct contents -> 100 blobs\", () -> {\n            Env e = new Env();\n            for (int i = 0; i < 10_000; i++) e.s.create(\"content-\" + (i % 100), 0);\n            return e.s.pasteCount() == 10_000 && e.s.blobCount() == 100;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    // Test fixture: a controllable clock and a deterministic id generator.\n    static class Env {\n        long now = 0;\n        int seq = 0;\n        final Store s = new Store(() -> now, () -> \"id\" + (seq++), 1024);\n    }\n\n    interface Case { boolean run(); }\n\n    static int check(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n\n    static String sha256(String s) {\n        try {\n            byte[] d = MessageDigest.getInstance(\"SHA-256\").digest(s.getBytes(StandardCharsets.UTF_8));\n            return HexFormat.of().formatHex(d);\n        } catch (Exception e) { throw new RuntimeException(e); }\n    }\n\n    record Meta(String id, String blobKey, long expiresAt) {}   // expiresAt 0 = never\n    static class Blob { final byte[] bytes; int refs; Blob(byte[] b) { bytes = b; } }\n\n    // ---------------------------------------------------------------\n    // Metadata (id -> blob key, expiry) is separate from content (blob key -> bytes),\n    // like a metadata table in a KV store plus objects in S3.\n    static class Store {\n        final LongSupplier clock;\n        final Supplier<String> ids;\n        final int maxBytes;\n        final Map<String, Meta> meta = new HashMap<>();\n        final Map<String, Blob> blobs = new HashMap<>();\n        // expiry index: (expiresAt, id) ordered, for the active sweeper\n        final TreeSet<Meta> byExpiry = new TreeSet<>(\n            Comparator.comparingLong(Meta::expiresAt).thenComparing(Meta::id));\n        long storedBytes;\n\n        Store(LongSupplier clock, Supplier<String> ids, int maxBytes) {\n            this.clock = clock; this.ids = ids; this.maxBytes = maxBytes;\n        }\n\n        // ttlMillis = 0 means never expires.\n        String create(String content, long ttlMillis) {\n            // TODO: reject empty or > maxBytes (UTF-8 bytes). Blob key = sha256(content); reuse an existing\n            // blob (refs++) or store a new one (count storedBytes). New id from ids.get(); expiresAt = now + ttl\n            // (0 = never); record meta and, if it expires, add it to byExpiry.\n            throw new UnsupportedOperationException(\"TODO\");\n        }\n\n        // Lazy expiry: an expired paste is never served, and is removed on the read that finds it.\n        String get(String id) {\n            // TODO: null if unknown; if expired, remove it and return null; else decode the blob bytes\n            return null;\n        }\n\n        // Metadata lookup without side effects (for tests and admin tools).\n        Meta peek(String id) { return meta.get(id); }\n\n        boolean expired(Meta m) { return m.expiresAt() != 0 && clock.getAsLong() >= m.expiresAt(); }\n\n        void delete(String id) {\n            Meta m = meta.get(id);\n            if (m != null) remove(m);\n        }\n\n        void remove(Meta m) {\n            // TODO: remove meta (no-op if already gone) and its expiry entry; drop one blob reference and\n            // free the blob (and its bytes) when the count reaches 0\n        }\n\n        // Active expiry: remove up to `limit` expired pastes, earliest expiry first. Returns how many.\n        int sweep(int limit) {\n            // TODO: pop from the front of byExpiry while expired and fewer than limit removed\n            return 0;\n        }\n\n        int pasteCount() { return meta.size(); }\n        int blobCount() { return blobs.size(); }\n        long storedBytes() { return storedBytes; }\n    }\n}\n",
+  "solution": "import java.nio.charset.StandardCharsets;\nimport java.security.MessageDigest;\nimport java.util.*;\nimport java.util.function.LongSupplier;\nimport java.util.function.Supplier;\n\npublic class PasteStore {\n\n    public static void main(String[] args) {\n        int failed = 0;\n\n        failed += check(\"create then get returns content\", () -> {\n            Env e = new Env();\n            String id = e.s.create(\"hello world\", 0);\n            return \"hello world\".equals(e.s.get(id)) && e.s.blobCount() == 1;\n        });\n        failed += check(\"unknown id returns null\", () -> new Env().s.get(\"nope\") == null);\n        failed += check(\"empty and oversized content rejected\", () -> {\n            Env e = new Env();\n            boolean empty = false, big = false;\n            try { e.s.create(\"\", 0); } catch (IllegalArgumentException x) { empty = true; }\n            try { e.s.create(\"x\".repeat(1025), 0); } catch (IllegalArgumentException x) { big = true; }\n            return empty && big && e.s.pasteCount() == 0;\n        });\n        failed += check(\"exactly max size accepted\", () -> {\n            Env e = new Env();\n            return e.s.get(e.s.create(\"x\".repeat(1024), 0)).length() == 1024;\n        });\n        failed += check(\"duplicate content shares one blob\", () -> {\n            Env e = new Env();\n            String a = e.s.create(\"same text\", 0), b = e.s.create(\"same text\", 0);\n            return !a.equals(b) && e.s.blobCount() == 1 && e.s.storedBytes() == 9 && e.s.pasteCount() == 2;\n        });\n        failed += check(\"delete keeps a shared blob until the last reference goes\", () -> {\n            Env e = new Env();\n            String a = e.s.create(\"shared\", 0), b = e.s.create(\"shared\", 0);\n            e.s.delete(a);\n            boolean stillThere = \"shared\".equals(e.s.get(b)) && e.s.blobCount() == 1;\n            e.s.delete(b);\n            return stillThere && e.s.blobCount() == 0 && e.s.storedBytes() == 0 && e.s.get(a) == null;\n        });\n        failed += check(\"delete twice is harmless\", () -> {\n            Env e = new Env();\n            String a = e.s.create(\"once\", 0), b = e.s.create(\"once\", 0);\n            e.s.delete(a); e.s.delete(a);\n            return \"once\".equals(e.s.get(b)) && e.s.blobCount() == 1;\n        });\n        failed += check(\"lazy expiry: readable before, gone at expiresAt\", () -> {\n            Env e = new Env();\n            String id = e.s.create(\"temp\", 1000);      // expires at t = 1000\n            e.now = 999;\n            boolean before = \"temp\".equals(e.s.get(id));\n            e.now = 1000;\n            boolean after = e.s.get(id) == null;\n            return before && after && e.s.pasteCount() == 0 && e.s.blobCount() == 0;\n        });\n        failed += check(\"sweep removes at most limit, oldest expiry first\", () -> {\n            Env e = new Env();\n            List<String> ids = new ArrayList<>();\n            for (int i = 1; i <= 10; i++) ids.add(e.s.create(\"p\" + i, i * 100L));   // expire at 100..1000\n            e.s.create(\"forever\", 0);\n            e.now = 2000;\n            int first = e.s.sweep(3);\n            boolean oldestGone = e.s.peek(ids.get(0)) == null && e.s.peek(ids.get(2)) == null && e.s.peek(ids.get(3)) != null;\n            int rest = e.s.sweep(100);\n            return first == 3 && oldestGone && rest == 7 && e.s.pasteCount() == 1 && e.s.sweep(100) == 0;\n        });\n        failed += check(\"sweep leaves unexpired pastes alone\", () -> {\n            Env e = new Env();\n            e.s.create(\"a\", 500); e.s.create(\"b\", 1500);\n            e.now = 1000;\n            return e.s.sweep(10) == 1 && e.s.pasteCount() == 1;\n        });\n        failed += check(\"sweep skips pastes already deleted\", () -> {\n            Env e = new Env();\n            String a = e.s.create(\"a\", 100);\n            e.s.delete(a);\n            e.now = 500;\n            return e.s.sweep(10) == 0 && e.s.pasteCount() == 0;\n        });\n        failed += check(\"10k pastes over 100 distinct contents -> 100 blobs\", () -> {\n            Env e = new Env();\n            for (int i = 0; i < 10_000; i++) e.s.create(\"content-\" + (i % 100), 0);\n            return e.s.pasteCount() == 10_000 && e.s.blobCount() == 100;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    // Test fixture: a controllable clock and a deterministic id generator.\n    static class Env {\n        long now = 0;\n        int seq = 0;\n        final Store s = new Store(() -> now, () -> \"id\" + (seq++), 1024);\n    }\n\n    interface Case { boolean run(); }\n\n    static int check(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n\n    static String sha256(String s) {\n        try {\n            byte[] d = MessageDigest.getInstance(\"SHA-256\").digest(s.getBytes(StandardCharsets.UTF_8));\n            return HexFormat.of().formatHex(d);\n        } catch (Exception e) { throw new RuntimeException(e); }\n    }\n\n    record Meta(String id, String blobKey, long expiresAt) {}   // expiresAt 0 = never\n    static class Blob { final byte[] bytes; int refs; Blob(byte[] b) { bytes = b; } }\n\n    // ---------------------------------------------------------------\n    // Metadata (id -> blob key, expiry) is separate from content (blob key -> bytes),\n    // like a metadata table in a KV store plus objects in S3.\n    static class Store {\n        final LongSupplier clock;\n        final Supplier<String> ids;\n        final int maxBytes;\n        final Map<String, Meta> meta = new HashMap<>();\n        final Map<String, Blob> blobs = new HashMap<>();\n        // expiry index: (expiresAt, id) ordered, for the active sweeper\n        final TreeSet<Meta> byExpiry = new TreeSet<>(\n            Comparator.comparingLong(Meta::expiresAt).thenComparing(Meta::id));\n        long storedBytes;\n\n        Store(LongSupplier clock, Supplier<String> ids, int maxBytes) {\n            this.clock = clock; this.ids = ids; this.maxBytes = maxBytes;\n        }\n\n        // ttlMillis = 0 means never expires.\n        String create(String content, long ttlMillis) {\n            byte[] bytes = content.getBytes(StandardCharsets.UTF_8);\n            if (bytes.length == 0 || bytes.length > maxBytes) throw new IllegalArgumentException(\"size\");\n            String key = sha256(content);\n            Blob b = blobs.get(key);\n            if (b == null) {\n                b = new Blob(bytes);\n                blobs.put(key, b);\n                storedBytes += bytes.length;\n            }\n            b.refs++;\n            String id = ids.get();\n            Meta m = new Meta(id, key, ttlMillis == 0 ? 0 : clock.getAsLong() + ttlMillis);\n            meta.put(id, m);\n            if (m.expiresAt() != 0) byExpiry.add(m);\n            return id;\n        }\n\n        // Lazy expiry: an expired paste is never served, and is removed on the read that finds it.\n        String get(String id) {\n            Meta m = meta.get(id);\n            if (m == null) return null;\n            if (expired(m)) { remove(m); return null; }\n            return new String(blobs.get(m.blobKey()).bytes, StandardCharsets.UTF_8);\n        }\n\n        // Metadata lookup without side effects (for tests and admin tools).\n        Meta peek(String id) { return meta.get(id); }\n\n        boolean expired(Meta m) { return m.expiresAt() != 0 && clock.getAsLong() >= m.expiresAt(); }\n\n        void delete(String id) {\n            Meta m = meta.get(id);\n            if (m != null) remove(m);\n        }\n\n        void remove(Meta m) {\n            if (meta.remove(m.id()) == null) return;\n            byExpiry.remove(m);\n            Blob b = blobs.get(m.blobKey());\n            if (--b.refs == 0) {\n                blobs.remove(m.blobKey());\n                storedBytes -= b.bytes.length;\n            }\n        }\n\n        // Active expiry: remove up to `limit` expired pastes, earliest expiry first. Returns how many.\n        int sweep(int limit) {\n            int n = 0;\n            while (n < limit && !byExpiry.isEmpty()) {\n                Meta m = byExpiry.first();\n                if (!expired(m)) break;\n                remove(m);\n                n++;\n            }\n            return n;\n        }\n\n        int pasteCount() { return meta.size(); }\n        int blobCount() { return blobs.size(); }\n        long storedBytes() { return storedBytes; }\n    }\n}\n",
+  "rubric": [
+   "rejects empty and oversized content, accepts exactly max size",
+   "identical content shares one blob, counted once in storedBytes",
+   "blob freed only when its last reference is removed",
+   "expired paste never served (expiry inclusive at expiresAt)",
+   "sweep respects the limit, goes in expiry order and stops at the first unexpired entry",
+   "removal is idempotent"
+  ]
+ },
+ "test": [
+  {
+   "q": "Why put paste content in object storage instead of the metadata database?",
+   "options": [
+    "Object storage is faster for tiny reads",
+    "Large immutable bytes are cheaper there and do not bloat DB replication, cache and backups",
+    "Databases cannot store text",
+    "To get strong consistency"
+   ],
+   "answer": 1,
+   "why": "Separating large blobs keeps the DB small and hot; object storage is built for cheap, durable bytes."
+  },
+  {
+   "q": "Content storage for 10M pastes/day at 10 KB average, over one year?",
+   "options": [
+    "3.65 TB",
+    "36.5 TB",
+    "365 TB",
+    "100 GB"
+   ],
+   "answer": 1,
+   "why": "1e7 × 10 KB = 100 GB/day; × 365 ≈ 36.5 TB."
+  },
+  {
+   "q": "Which order of writes on create avoids dangling references if the server crashes midway?",
+   "options": [
+    "Metadata, then blob",
+    "Blob, then metadata",
+    "Both in parallel",
+    "Order does not matter with S3"
+   ],
+   "answer": 1,
+   "why": "Blob first leaves at worst an orphan blob, which a GC removes; metadata first can point at nothing."
+  },
+  {
+   "q": "An expiry index holds [100, 300, 500, 900]; now = 600; sweep(limit = 5). How many pastes are removed?",
+   "options": [
+    "2",
+    "3",
+    "4",
+    "5"
+   ],
+   "answer": 1,
+   "why": "100, 300 and 500 are ≤ 600, so they are removed; 900 is in the future and stops the sweep."
+  },
+  {
+   "q": "Which statements about DynamoDB TTL are true? Select all that apply.",
+   "options": [
+    "Deletion happens in the background, typically within a few days",
+    "Expired items may still be returned by reads until deleted",
+    "TTL deletes are visible in DynamoDB Streams",
+    "TTL deletes the item at the exact expiry second"
+   ],
+   "answer": [
+    0,
+    1,
+    2
+   ],
+   "why": "TTL is a background, best-effort process with no exact-time guarantee; filter on read, and consume Streams for follow-up work like deleting blobs."
+  },
+  {
+   "q": "Why must unlisted paste IDs be long and random?",
+   "options": [
+    "To fit base62",
+    "The ID is the only protection; short or sequential IDs can be guessed or enumerated",
+    "To spread load across partitions",
+    "To make URLs readable"
+   ],
+   "answer": 1,
+   "why": "Unlisted means anyone holding the link can read it, so the link must be infeasible to guess."
+  },
+  {
+   "q": "In Cassandra, why does mass expiry of TTL'd rows hurt reads for a while?",
+   "options": [
+    "TTL rows are locked",
+    "Expired cells become tombstones that reads must scan past until compaction purges them after gc_grace_seconds",
+    "Cassandra rebuilds the table",
+    "Bloom filters are disabled"
+   ],
+   "answer": 1,
+   "why": "Tombstones remain on disk and in read paths until compaction after the grace period."
+  },
+  {
+   "q": "Two users paste the same text with different expiries. With content addressing, what is stored?",
+   "options": [
+    "Two blobs and two metadata rows",
+    "One blob and two metadata rows with their own ids and expiries",
+    "One blob and one metadata row",
+    "Nothing for the second user"
+   ],
+   "answer": 1,
+   "why": "The blob is shared (same hash); each paste keeps its own random id, expiry and visibility."
+  },
+  {
+   "q": "A paste is deleted for abuse but the CDN keeps serving it. What fixes it?",
+   "options": [
+    "Wait for the KV TTL",
+    "Call the CDN purge API on delete and cap edge TTLs",
+    "Switch to 301",
+    "Disable lazy expiry"
+   ],
+   "answer": 1,
+   "why": "The edge does not know about your delete; purge it, and keep TTLs short enough to bound the damage."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Core design move for Pastebin?",
+   "a": "<p>Split small hot metadata (KV) from large immutable content (object storage).</p>"
+  },
+  {
+   "q": "Write and delete order across metadata and blob?",
+   "a": "<p>Create: blob, then metadata. Delete: metadata, then blob (after a GC grace period).</p>"
+  },
+  {
+   "q": "Two expiry mechanisms?",
+   "a": "<p>Lazy: check expiresAt on every read (correctness). Active: a sweeper over an expiry-ordered index (reclaims storage).</p>"
+  },
+  {
+   "q": "Why random 12-char IDs for unlisted pastes?",
+   "a": "<p>62^12 ≈ 3.2 × 10^21, so guessing among ~10^10 pastes almost never hits.</p>"
+  },
+  {
+   "q": "Cost of content-addressed dedupe?",
+   "a": "<p>Reference counting or GC on delete, races with new references, and a privacy side channel if dedupe is visible.</p>"
+  },
+  {
+   "q": "What does Cassandra do with an expired TTL cell?",
+   "a": "<p>Treats it as a tombstone, purged at compaction after gc_grace_seconds (default 10 days).</p>"
+  },
+  {
+   "q": "How do large uploads skip your servers?",
+   "a": "<p>A presigned S3 PUT URL: the client uploads straight to object storage.</p>"
+  }
+ ]
+}

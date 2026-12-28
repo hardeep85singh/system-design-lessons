@@ -1,0 +1,519 @@
+{
+ "id": "sd-video-streaming-youtube-v1",
+ "title": "Design video streaming (YouTube / Netflix): upload, transcode, adaptive bitrate, CDN",
+ "kind": "system-design",
+ "level": "hard",
+ "category": "07-design-problems",
+ "minutes": 75,
+ "learner": "cloud engineer strong in distributed systems, large data and file systems, prepping L5/SD3 and building internals depth; angle: a write-once read-many blob pipeline (parallel transcode DAG), HLS/DASH segment mechanics, ABR control loops, and CDN economics",
+ "why": "<p>Serving one MP4 file over HTTP \"works\" until real networks show up. A phone on a train drops from 20 Mbps to 1 Mbps, and a single 1080p file stalls. A user seeks to minute 40 and must not download minutes 1 to 39. A 4K TV and a 2G phone want different files. And the bytes add up: at roughly a billion hours watched per day, video is most of the system's cost, all of it egress.</p><p>The design is three systems joined by an object store: an <b>ingest/transcode pipeline</b> (write once, heavy CPU), a <b>delivery path</b> (short segments in several qualities, a manifest, a CDN), and a <b>player-side control loop</b> (adaptive bitrate) that picks a quality for every segment.</p>",
+ "analogy": "<p>A water utility. Water (video) is treated once at the plant (transcoding), stored in tanks close to neighbourhoods (CDN edges), and each house opens its tap as far as its pipe allows (ABR). Where it breaks: water is fungible and any tank serves any house, but video has a long tail: most titles are watched rarely, so most edge \"tanks\" don't have them, and a cache miss goes all the way back to the plant.</p>",
+ "steps": [
+  {
+   "title": "Why one file over HTTP is not enough",
+   "body": "<p>Progressive download of a single MP4 (an HTTP range request on one file) has three problems:</p><ul><li><b>One bitrate.</b> If the link drops below the file's bitrate, the buffer drains and playback stalls. Rebuffering is the metric users punish most.</li><li><b>Coarse caching.</b> CDNs cache objects; a 2 GB file cached whole wastes space on parts nobody watches (many viewers leave early).</li><li><b>No device fit.</b> A phone does not need 4K, and not every device decodes AV1.</li></ul><p>The fix is to cut each rendition into <b>short segments</b> (2 to 6 s), encode several renditions (a <b>bitrate ladder</b>, e.g. 240p at 235 kbps up to 1080p at 5.8 Mbps), and publish a <b>manifest</b> listing them. The player fetches segment by segment, choosing a rendition each time. Every segment is a small, immutable, cacheable HTTP object.</p>",
+   "check": {
+    "q": "Which statements explain why segmented multi-bitrate delivery beats a single file?",
+    "options": [
+     "The player can switch quality at each segment boundary as bandwidth changes",
+     "Segments make the total bytes stored smaller than a single file",
+     "Each segment is an immutable object with a stable URL, so any HTTP cache or CDN can store it",
+     "Segments let a seek start near the target time without downloading earlier content",
+     "Segmenting removes the need for a CDN"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "Switching happens at segment boundaries. True. Storage grows: every rendition is stored, typically several times the size of one file. False. Small immutable objects cache well on standard HTTP infrastructure. True. The player looks up the segment covering the seek time. True. Segments make CDN caching better; they do not replace the CDN. False."
+   }
+  },
+  {
+   "title": "Upload and transcode: a parallel DAG over chunks",
+   "body": "<p><b>Upload:</b> large files over unreliable links need <b>resumable upload</b>: the client gets an upload session id and sends chunks (e.g. 8 MB) with offsets; after a failure it asks the server for the committed offset and continues. The raw file lands in an object store (durable, replicated).</p><p><b>Transcode:</b> encoding a 2-hour 4K film serially takes hours. Split it at <b>keyframes</b> (closed GOPs: groups of pictures that decode without reference to earlier frames) into chunks of a few seconds to a minute, encode each chunk for each rendition in parallel on a worker fleet, then stitch. The work is a <b>DAG</b>: probe, split, (encode chunk x rendition) fan-out, merge, package into HLS/DASH segments, generate manifests and thumbnails, run content checks (copyright matching, safety), then publish.</p><p>Each task is <b>idempotent</b> (output path derived from input hash plus rendition), so a crashed worker's task just reruns. A queue (Kafka/SQS/Pub/Sub) feeds workers; a workflow engine tracks the DAG state.</p><p>Encoding choices: H.264 everywhere for compatibility; VP9 and AV1 save about 30% or more bits at equal quality but cost much more CPU, so they are worth it only for videos that will be watched a lot.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  C[\"Client\"] -- \"resumable chunks\" --> UP[\"Upload service\"]\n  UP --> RAW[(\"Raw object store\")]\n  UP --> Q[\"Job queue\"]\n  Q --> SP[\"Probe + split at keyframes\"]\n  SP --> E1[\"encode chunk 1 x ladder\"]\n  SP --> E2[\"encode chunk 2 x ladder\"]\n  SP --> EN[\"encode chunk N x ladder\"]\n  E1 --> M[\"Merge + package HLS/DASH\"]\n  E2 --> M\n  EN --> M\n  M --> SEG[(\"Segment store\")]\n  M --> MAN[\"Manifest + metadata DB\"]\n  MAN --> PUB[\"Publish: video playable\"]"
+   },
+   "check": {
+    "q": "Why split at keyframes (closed GOP boundaries) before parallel encoding?",
+    "options": [
+     "Each chunk can then be decoded and encoded on its own, with no frames from another chunk",
+     "It makes every chunk exactly the same number of bytes",
+     "Splitting mid-GOP would leave frames whose reference frames are in another chunk",
+     "Keyframes are where the audio track is stored",
+     "It means only one worker can handle a video at a time"
+    ],
+    "answer": [
+     0,
+     2
+    ],
+    "why": "A closed GOP starts with an I-frame and needs nothing before it, so chunks are independent units of work. True. Chunk sizes vary with content complexity. False. P and B frames reference other frames; cutting inside a GOP breaks those references. True. Audio is a separate track with no link to video keyframes. False. Independence is what enables many workers per video. False."
+   }
+  },
+  {
+   "title": "HLS and DASH: manifests, segments, aligned keyframes",
+   "body": "<p><b>HLS</b> (Apple): a <b>master playlist</b> (<code>.m3u8</code>) lists variant streams with bandwidth and resolution; each variant's <b>media playlist</b> lists segment URLs and durations. Apple's guidance targets 6-second segments. <b>MPEG-DASH</b>: one XML <b>MPD</b> describing periods, adaptation sets and representations, often with segment URL templates (<code>$Number$</code>) instead of listing each URL.</p><pre>#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\n360p/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080\n1080p/index.m3u8</pre><p><b>Switching rule:</b> renditions must have <b>keyframes at the same timestamps</b>, so segment k of 360p and segment k of 1080p cover the same time and each starts with a keyframe. Then the player can play 360p segment 7 followed by 1080p segment 8 seamlessly.</p><p><b>CMAF</b> (fragmented MP4) lets HLS and DASH share the same segment files, so a CDN caches one copy instead of two. For live streams, short segments or <b>chunked transfer of partial segments</b> (LL-HLS, low-latency DASH) bring latency down from about 20-30 s to a few seconds.</p><p>Segment length trade-off: short segments react faster and start faster, but mean more requests, more manifest entries and worse compression (a keyframe every segment).</p>",
+   "check": {
+    "q": "Your encoder places keyframes wherever scenes change, independently per rendition, and players glitch when switching. Which single change fixes switching at every segment boundary?",
+    "options": [
+     "Force keyframes at the same fixed interval in every rendition, and cut segments on those keyframes",
+     "Give every rendition the same bitrate",
+     "Use 30-second segments so switches are rarer",
+     "List every segment in the master playlist instead of in media playlists",
+     "Encode every rendition at the same resolution"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "Switching needs segment k of every rendition to cover the same time range and begin with a keyframe; forcing aligned keyframes at a fixed interval (scene-cut keyframes may be added in between) gives exactly that. Equal bitrates or equal resolutions would defeat the point of a ladder and still leave boundaries misaligned. Longer segments only make the glitch rarer and the player slower to adapt. Where segment URLs are listed does not change what is inside the segments."
+   }
+  },
+  {
+   "title": "Adaptive bitrate: the player's control loop",
+   "body": "<p>Before each segment the player picks a rendition. Three families:</p><ul><li><b>Throughput-based:</b> estimate bandwidth from recent segment downloads and pick the highest rung below it times a safety factor. Use a <b>harmonic mean</b> (or EWMA): one segment served instantly from a cache must not make the estimate jump.</li><li><b>Buffer-based</b> (BBA, Huang et al., SIGCOMM 2014, tested at Netflix): choose by buffer level alone. A low buffer picks low rungs, a full buffer picks high ones. Fewer rebuffers, because the buffer is what you actually protect.</li><li><b>Hybrid / optimisation:</b> BOLA (Lyapunov optimisation over the buffer, used in the dash.js reference player) and MPC combine both.</li></ul><p>The lab's controller is a simple hybrid: <b>panic</b> to the lowest rung below 5 s of buffer, go <b>down immediately</b> when throughput drops, go <b>up one rung at a time</b> and only with more than 10 s buffered. The asymmetry avoids oscillation, because frequent switches look worse to viewers than a steady lower quality. The trace uses the ladder 235 / 750 / 1750 / 3000 / 5800 kbps.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       235,
+       750,
+       1750,
+       3000,
+       5800
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "cur": 0
+      },
+      "state": "samples = none\nbuffer = 0 s",
+      "note": "Startup: no throughput estimate yet, so start at the lowest rung for fast start."
+     },
+     {
+      "cells": [
+       235,
+       750,
+       1750,
+       3000,
+       5800
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "cur": 0
+      },
+      "state": "estimate = 10,000 kbps, budget = 8,000\nbuffer = 8 s",
+      "note": "The budget allows 5800, but the buffer is under 10 s, so it stays at 235."
+     },
+     {
+      "cells": [
+       235,
+       750,
+       1750,
+       3000,
+       5800
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "cur": 1
+      },
+      "state": "estimate = 10,000, budget = 8,000\nbuffer = 12 s",
+      "note": "Buffer is healthy: step up exactly one rung to 750."
+     },
+     {
+      "cells": [
+       235,
+       750,
+       1750,
+       3000,
+       5800
+      ],
+      "hot": [
+       4
+      ],
+      "pointers": {
+       "cur": 4
+      },
+      "state": "three more decisions, buffer >= 10 s",
+      "note": "One rung per decision: 1750, 3000, then 5800."
+     },
+     {
+      "cells": [
+       235,
+       750,
+       1750,
+       3000,
+       5800
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "cur": 1
+      },
+      "state": "estimate = 1,000, budget = 800\nbuffer = 20 s",
+      "note": "Throughput collapses. Go down at once to the highest rung within budget: 750."
+     },
+     {
+      "cells": [
+       235,
+       750,
+       1750,
+       3000,
+       5800
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "cur": 0
+      },
+      "state": "buffer = 3 s",
+      "note": "Below the 5 s panic level: lowest rung regardless of the estimate, to refill the buffer."
+     }
+    ]
+   },
+   "check": {
+    "q": "Five recent segments downloaded at 2,000, 2,000, 2,000, 2,000 and 100,000 kbps (the last one was a cache hit). Which statements are true?",
+    "options": [
+     "The arithmetic mean is 21,600 kbps and would push the player to the top rung",
+     "The harmonic mean is about 2,490 kbps, close to the real link speed",
+     "With safety factor 0.8 and the harmonic mean, the player picks 1750 kbps",
+     "A buffer-based algorithm would ignore the 100,000 sample's effect on the choice",
+     "Harmonic and arithmetic means give the same rung here"
+    ],
+    "answer": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "why": "(4 x 2000 + 100000) / 5 = 21,600. True. 5 / (4/2000 + 1/100000) ≈ 2,488. True. 2,488 x 0.8 ≈ 1,990, so the highest rung within budget is 1750. True. Buffer-based choice depends on buffer level, not the throughput samples. True. The arithmetic mean picks 5800, the harmonic picks 1750. False."
+   }
+  },
+  {
+   "title": "How real systems do it: CDNs, Open Connect, and transcoding at scale",
+   "body": "<ul><li><b>Netflix Open Connect:</b> Netflix's own CDN of appliances placed inside ISPs and at internet exchanges. Because the catalogue is known in advance, Netflix <b>pre-positions</b> (proactively fills) content to appliances during off-peak hours, using popularity predictions, so peak-hour traffic is almost all cache hits close to the viewer.</li><li><b>Netflix per-title (and later per-shot) encoding:</b> instead of one fixed ladder for every title, the ladder is chosen by content complexity. A cartoon needs far fewer bits than a grainy action film for the same quality. Quality is measured with <b>VMAF</b>, a perceptual metric Netflix open-sourced.</li><li><b>YouTube:</b> a user-generated long tail (hundreds of hours uploaded every minute, by its own public figures), served from Google's network and edge caches (Google Global Cache appliances inside ISPs). In 2021 Google described <b>Argos</b>, a custom video transcoding chip (VCU) in its data centres, to make VP9/AV1 encoding affordable at upload volume. YouTube's metadata tier gave rise to <b>Vitess</b>, the MySQL sharding layer later donated to the CNCF.</li><li><b>Popularity-tiered encoding:</b> a common pattern (and a good interview answer) is encoding new uploads first in H.264 to publish quickly, and adding expensive codecs (VP9, AV1) for videos once they get views. Exact thresholds are not public.</li></ul><p>The core economic fact: <b>egress bandwidth dominates</b>. A CDN hit inside the viewer's ISP costs the streaming company almost no transit; a miss to origin costs backbone capacity. Caches are judged by byte hit ratio.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  P[\"Player\"] -- \"GET manifest\" --> API[\"Playback API (auth, DRM license, pick CDN)\"]\n  P -- \"GET segment\" --> E[\"Edge cache in ISP\"]\n  E -- \"miss\" --> R[\"Regional / mid-tier cache (origin shield)\"]\n  R -- \"miss\" --> O[(\"Origin: segment object store\")]\n  F[\"Off-peak fill from popularity forecast\"] -.-> E"
+   },
+   "check": {
+    "q": "Which of these lower the cost of delivering a viral video?",
+    "options": [
+     "A regional cache tier (origin shield) so thousands of edge misses become one origin fetch per segment",
+     "Pre-positioning the segments on edge caches before the expected traffic peak",
+     "Changing segment URLs on each request so caches stay fresh",
+     "Encoding it additionally in AV1/VP9 once it is popular, cutting bytes per view",
+     "Serving all requests directly from the origin store for consistency"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "A shield collapses concurrent misses into one origin fetch. True. Pre-filling turns peak traffic into edge hits. True. Unique URLs defeat caching entirely; segments are immutable, so stable URLs are right. False. Better codecs reduce egress for every future view, which repays the extra encode on popular videos. True. Origin-only serving maximises backbone cost and latency, and immutable segments have no consistency problem to solve. False."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements",
+   "prompt": "<p>Functional and non-functional requirements for a YouTube-like service. Decide whether live streaming is in scope.</p>",
+   "hints": [
+    "Upload and watch are two very different paths.",
+    "What playback metrics matter: start time, rebuffer ratio, quality?"
+   ],
+   "reference": "<p><b>Functional:</b> upload video (resumable), process it into streamable renditions, watch with seek on any device, see metadata (title, views, thumbnails), search/recommend (out of deep scope).</p><p><b>Non-functional:</b> video start under 2 s p90; rebuffer ratio under 0.5%; upload to playable in minutes for typical videos; uploaded content never lost (11 nines durability on the original); highly available playback; cost-efficient egress.</p><p><b>Scope:</b> VOD only; live streaming, comments, ads, recommendations out of scope (mention LL-HLS for live).</p>",
+   "rubric": [
+    "separates upload/processing from playback",
+    "playback QoE metrics named (startup, rebuffer)",
+    "durability of originals",
+    "processing latency target",
+    "explicit scope decision on live"
+   ]
+  },
+  {
+   "title": "Capacity estimate",
+   "prompt": "<p>Estimate daily upload storage and peak egress bandwidth. Show the arithmetic.</p>",
+   "hints": [
+    "Assume 500 hours uploaded per minute and 1 B hours watched per day.",
+    "Average delivered bitrate about 3 Mbps; all renditions together about 10 Mbps per hour of content."
+   ],
+   "reference": "<p><b>Uploads:</b> 500 h/min x 1,440 min = <b>720 k hours/day</b>. Renditions at a total of about 10 Mbps: 10 x 10^6 x 3,600 / 8 = 4.5 GB per hour of content, so 720 k x 4.5 GB ≈ <b>3.2 PB/day</b> of encoded output, plus originals (say another 2 PB/day) and replication/erasure coding overhead (about 1.5x with EC).</p><p><b>Egress:</b> 1 B hours/day x 3,600 s = 3.6 x 10^12 viewing-seconds / 86,400 s ≈ <b>42 M concurrent streams</b> on average; x 3 Mbps ≈ <b>125 Tbps</b> average, about 250 Tbps at peak. No single origin can serve that, so a CDN with a very high hit ratio is mandatory.</p><p><b>Transcode compute:</b> 720 k hours/day x several renditions x encode time several times real time for VP9/AV1 means a fleet of tens of thousands of cores, or dedicated hardware.</p>",
+   "rubric": [
+    "upload hours per day arithmetic",
+    "bytes per content-hour from bitrate",
+    "concurrent streams from watch hours",
+    "egress in Tbps with peak",
+    "concludes CDN is mandatory and egress dominates cost"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the upload API, the playback API and the metadata model. Where do segments live and how are they named?</p>",
+   "hints": [
+    "Resumable uploads need a session and offsets.",
+    "Immutable content can use content-derived or versioned paths."
+   ],
+   "reference": "<pre>POST /uploads -&gt; {upload_id, chunk_size}\nPUT  /uploads/{id}?offset=N   (chunk bytes)\nGET  /uploads/{id}             -&gt; {committed_offset}\nPOST /uploads/{id}/complete    -&gt; {video_id, status: PROCESSING}\nGET  /videos/{id}/play?device= -&gt; {manifest_url (signed, CDN host), drm_license_url}</pre><p><b>videos</b>(video_id, owner_id, title, status [UPLOADING, PROCESSING, READY, FAILED], duration, created_at), sharded by video_id (Vitess-style).<br><b>renditions</b>(video_id, codec, height, bitrate, manifest_path).<br><b>Segments</b> in the object store at <code>/v/{video_id}/{version}/{codec}_{height}/{seg_no}.m4s</code>; immutable, so the CDN caches them with a long TTL. A re-encode writes a new version and repoints the manifest.</p><p><b>View counts</b>: not a row update per view; aggregate in a stream (Kafka) and flush counts periodically.</p>",
+   "rubric": [
+    "resumable upload with offset query",
+    "status state machine on video",
+    "signed manifest URL pointing at CDN",
+    "immutable versioned segment paths",
+    "view counts aggregated, not per-view row writes"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Draw the upload/processing path and the playback path, and say where the boundary between them is.</p>",
+   "hints": [
+    "The object store and metadata DB are the hand-off.",
+    "The playback API is small; the CDN carries the bytes."
+   ],
+   "reference": "<p><b>Upload path:</b> client, upload service (resumable sessions), raw object store, job queue, workflow engine running the DAG (probe, split, encode fan-out, merge, package, thumbnails, content checks), segment store, metadata DB set to READY, notification.</p><p><b>Playback path:</b> player, playback API (auth, entitlement, DRM, CDN selection by geography/load, signed URLs), CDN edge, mid-tier/shield, origin segment store. Player runs ABR over segments.</p><p>The boundary is the immutable segment set plus the READY flag. Rejected alternative: transcoding on demand at play time (saves storage for never-watched videos, but adds startup latency and burst CPU on the read path; viable only as a fallback for rare renditions).</p>",
+   "rubric": [
+    "DAG with parallel encode fan-out",
+    "workflow engine/queue with retry",
+    "playback API separate from byte delivery",
+    "CDN tiering",
+    "on-demand transcode considered and rejected or limited"
+   ]
+  },
+  {
+   "title": "Deep dive: adaptive bitrate and the ladder",
+   "prompt": "<p>Design the player's ABR logic and say how the ladder itself is chosen. What prevents oscillation, and what happens at startup?</p>",
+   "hints": [
+    "Throughput estimates are noisy; buffer is what you protect.",
+    "Per-title ladders depend on content complexity."
+   ],
+   "reference": "<p>Startup: lowest or a conservative rung (or one picked from the last session's bandwidth) to start within 2 s. Steady state: harmonic-mean throughput x 0.8 sets a target; buffer gates it (panic below 5 s, upswitch only above 10 s, one rung at a time); downswitch immediately. That asymmetry plus hysteresis stops oscillation. Alternatives: pure buffer-based (BBA), BOLA in dash.js, MPC.</p><p>Ladder: per-title encoding picks rungs from the content's rate-quality curve (VMAF) so each rung is a visible step up; mobile gets capped ladders; codecs by device capability. Rejected: one fixed ladder for all titles, which wastes bits on simple content and starves complex content.</p>",
+   "rubric": [
+    "startup strategy",
+    "harmonic mean or EWMA with safety factor",
+    "buffer thresholds and asymmetric switching",
+    "names BBA/BOLA as alternatives",
+    "per-title ladder from quality metric"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>Cover: upload interrupted, transcode worker crash, poisoned input file, CDN edge outage, origin overload when a video goes viral, and metadata DB failover.</p>",
+   "hints": [
+    "Idempotent tasks and resumable sessions.",
+    "What protects origin from a thundering herd?"
+   ],
+   "reference": "<ul><li><b>Upload interrupted:</b> resume from committed offset; sessions expire after a day; checksum per chunk and for the whole file.</li><li><b>Worker crash:</b> task lease times out, task reruns; outputs at deterministic paths make reruns idempotent.</li><li><b>Poisoned input:</b> retry with backoff up to N times, then dead-letter and mark FAILED with a reason; never block the queue.</li><li><b>Edge outage:</b> DNS/anycast or the playback API steers to another edge or CDN (multi-CDN); the player retries a segment on an alternate host from the manifest.</li><li><b>Viral video:</b> origin shield and request coalescing (one fetch per segment per tier), pre-warm edges, rate-limit origin.</li><li><b>Metadata DB failover:</b> replicas promote; playback of READY videos can be served from cached manifests even if the DB is briefly read-only.</li></ul>",
+   "rubric": [
+    "resumable upload with checksums",
+    "idempotent retry of DAG tasks",
+    "dead-letter for bad inputs",
+    "multi-CDN/alternate host failover",
+    "request coalescing at shield for viral load"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why is the harmonic mean a better throughput estimate than the arithmetic mean for ABR?",
+   "rubric": [
+    "throughput is a rate",
+    "time-weighted average of rates",
+    "outlier fast samples dominate arithmetic mean",
+    "conservative estimate avoids rebuffering"
+   ],
+   "model": "<p>Throughput is bytes per time. Averaging the time each segment takes, then inverting, is the harmonic mean, the right average for rates over equal amounts of work. One very fast sample (a cache hit) dominates an arithmetic mean and would push the player up to a rung the link cannot sustain; the harmonic mean barely moves.</p>"
+  },
+  {
+   "q": "What breaks if renditions are not keyframe-aligned?",
+   "rubric": [
+    "switching at segment boundary needs decodable start",
+    "segment boundaries differ in time",
+    "glitches or need to download overlapping data",
+    "encoder must force keyframes at fixed intervals"
+   ],
+   "model": "<p>Segment k in two renditions would cover different time ranges, or not start with a keyframe, so after switching the decoder lacks reference frames: you get artefacts or must fetch overlapping data. Encoders force a keyframe at fixed intervals (e.g. every 2 s) across all renditions.</p>"
+  },
+  {
+   "q": "When would you transcode on demand instead of ahead of time?",
+   "rubric": [
+    "long tail rarely watched",
+    "storage cost vs compute at read time",
+    "startup latency penalty",
+    "cache the result after first request"
+   ],
+   "model": "<p>For the long tail of videos that will almost never be watched in a rare rendition, storing every rung costs more than encoding it on first request. You pay startup latency on that first view and need burst capacity. A common middle ground: pre-encode the popular renditions and lazily create rare ones, then cache them.</p>"
+  },
+  {
+   "q": "Why does egress, not storage or compute, dominate the cost model?",
+   "rubric": [
+    "write once, read many",
+    "bytes per view x views",
+    "CDN hit ratio as the main lever",
+    "codec efficiency pays back on popular videos"
+   ],
+   "model": "<p>Each video is stored and encoded once but delivered millions of times. Egress = bytes per view x views, so the big levers are CDN hit ratio (especially inside ISPs) and bits per view (better codecs, per-title ladders). Spending more compute on popular videos to shave bits pays back many times.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build the player-side ABR controller: validate the ladder, record segment downloads as kbps samples (window of 5), estimate bandwidth with a harmonic mean, and choose the next rung with panic (below 5 s buffer), immediate downswitch, and one-rung upswitch gated at 10 s of buffer. The tests include the cache-hit spike, the budget boundary and a 2,000-segment simulated bandwidth trace checking invariants. Needs Java 17 or later.</p>",
+  "filename": "AbrController.java",
+  "run": "java AbrController.java",
+  "starter": "import java.util.*;\n\npublic class AbrController {\n    static final int WINDOW = 5;\n    static final double SAFETY = 0.8;\n    static final double PANIC_SEC = 5.0;\n    static final double UPSWITCH_SEC = 10.0;\n\n    final int[] ladderKbps;\n    final ArrayDeque<Double> samples = new ArrayDeque<>();\n    int current = 0;\n\n    // TODO: reject null/empty or non-strictly-ascending ladders (IllegalArgumentException).\n    AbrController(int[] ladderKbps) {\n        this.ladderKbps = ladderKbps;\n    }\n\n    // TODO: store bytes*8/ms (kbps); keep only the last WINDOW samples;\n    // ignore non-positive bytes or time.\n    void recordSegment(long bytes, long downloadMillis) {\n    }\n\n    // TODO: harmonic mean of the samples; 0 if none.\n    double estimateKbps() {\n        return 0;\n    }\n\n    // TODO: no samples or buffer < PANIC_SEC -> rung 0. Otherwise target = highest\n    // rung <= estimate * SAFETY. Go down at once; go up only one rung and only\n    // when buffer >= UPSWITCH_SEC. Remember the choice in `current`.\n    int chooseNext(double bufferSec) {\n        return ladderKbps.length - 1;\n    }\n\n    // bytes for a segment that took `ms` at `kbps`\n    static long bytesAt(double kbps, long ms) { return (long) (kbps * ms / 8.0); }\n\n    public static void main(String[] args) {\n        int failed = 0;\n        int[] ladder = {235, 750, 1750, 3000, 5800};   // kbps, 240p..1080p\n        failed += check(\"rejects empty ladder\", throwsIAE(new int[]{}));\n        failed += check(\"rejects unsorted ladder\", throwsIAE(new int[]{750, 235}));\n        failed += check(\"rejects duplicate rungs\", throwsIAE(new int[]{750, 750}));\n\n        AbrController a = new AbrController(ladder);\n        failed += check(\"no estimate yet\", a.estimateKbps() == 0);\n        failed += check(\"startup picks lowest\", a.chooseNext(30) == 0);\n\n        a.recordSegment(bytesAt(4000, 2000), 2000);\n        failed += check(\"single sample estimate\", Math.abs(a.estimateKbps() - 4000) < 1e-6);\n        a.recordSegment(0, 100);\n        a.recordSegment(1000, 0);\n        failed += check(\"ignores bad samples\", a.samples.size() == 1);\n\n        AbrController h = new AbrController(ladder);\n        for (int i = 0; i < 4; i++) h.recordSegment(bytesAt(2000, 2000), 2000);\n        h.recordSegment(bytesAt(100_000, 2000), 2000);       // one cache-hit burst\n        failed += check(\"harmonic mean resists spike\", h.estimateKbps() < 2600);\n\n        AbrController w = new AbrController(ladder);\n        for (int i = 0; i < 5; i++) w.recordSegment(bytesAt(500, 2000), 2000);\n        for (int i = 0; i < 5; i++) w.recordSegment(bytesAt(8000, 2000), 2000);\n        failed += check(\"window keeps last 5\", w.samples.size() == 5 && Math.abs(w.estimateKbps() - 8000) < 1e-6);\n\n        AbrController u = new AbrController(ladder);\n        for (int i = 0; i < 5; i++) u.recordSegment(bytesAt(10_000, 2000), 2000);\n        failed += check(\"low buffer blocks upswitch\", u.chooseNext(8) == 0);\n        failed += check(\"up one rung at a time\", u.chooseNext(12) == 1 && u.chooseNext(12) == 2 && u.chooseNext(12) == 3 && u.chooseNext(12) == 4);\n        failed += check(\"stays at top\", u.chooseNext(20) == 4);\n        for (int i = 0; i < 5; i++) u.recordSegment(bytesAt(1000, 2000), 2000);\n        failed += check(\"downswitch is immediate\", u.chooseNext(20) == 1);   // 1000*0.8=800 -> 750\n        failed += check(\"panic drops to lowest\", u.chooseNext(3) == 0);\n\n        AbrController edge = new AbrController(ladder);\n        for (int i = 0; i < 5; i++) edge.recordSegment(bytesAt(2187.5, 8000), 8000);   // 2187.5*0.8 = 1750 exactly\n        edge.chooseNext(15); \n        failed += check(\"budget boundary inclusive\", edge.chooseNext(15) == 2);\n\n        AbrController one = new AbrController(new int[]{400});\n        one.recordSegment(bytesAt(50, 1000), 1000);\n        failed += check(\"single-rung ladder\", one.chooseNext(30) == 0);\n\n        // Large: 2000-segment bandwidth trace. Never climbs more than one rung per\n        // decision, never picks above budget, and ends at the top on a fast link.\n        AbrController sim = new AbrController(ladder);\n        Random r = new Random(3);\n        double buffer = 0;\n        boolean ok = true;\n        int prev = 0;\n        for (int s = 0; s < 2000 && ok; s++) {\n            double bw = (s / 200) % 2 == 0 ? 600 + r.nextDouble() * 400 : 6000 + r.nextDouble() * 4000;\n            if (s >= 1900) bw = 20_000;\n            int q = sim.chooseNext(buffer);\n            if (q > prev + 1) ok = false;\n            if (buffer >= PANIC_SEC && q > prev && ladder[q] > sim.estimateKbps() * SAFETY + 1e-9) ok = false;\n            prev = q;\n            double segSec = 4.0;\n            long ms = (long) Math.max(1, ladder[q] * segSec / bw * 1000);\n            sim.recordSegment(bytesAt(ladder[q] * segSec / (ms / 1000.0), ms), ms);\n            buffer = Math.max(0, buffer - ms / 1000.0) + segSec;\n            buffer = Math.min(buffer, 30);\n        }\n        failed += check(\"large trace invariants\", ok && prev == 4);\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static boolean throwsIAE(int[] ladder) {\n        try { new AbrController(ladder); return false; } catch (IllegalArgumentException e) { return true; }\n    }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n}\n",
+  "solution": "import java.util.*;\n\npublic class AbrController {\n    // Hybrid ABR: throughput estimate picks the target, the buffer level gates it.\n    static final int WINDOW = 5;              // samples in the harmonic mean\n    static final double SAFETY = 0.8;         // use 80% of estimated bandwidth\n    static final double PANIC_SEC = 5.0;      // below this: lowest rung, now\n    static final double UPSWITCH_SEC = 10.0;  // need this much buffer to step up\n\n    final int[] ladderKbps;                   // ascending bitrates of the renditions\n    final ArrayDeque<Double> samples = new ArrayDeque<>();\n    int current = 0;                          // index into ladder\n\n    AbrController(int[] ladderKbps) {\n        if (ladderKbps == null || ladderKbps.length == 0) throw new IllegalArgumentException(\"empty ladder\");\n        for (int i = 1; i < ladderKbps.length; i++)\n            if (ladderKbps[i] <= ladderKbps[i - 1]) throw new IllegalArgumentException(\"ladder must be strictly ascending\");\n        this.ladderKbps = ladderKbps.clone();\n    }\n\n    // One finished segment download. bytes * 8 / ms = kilobits per second.\n    void recordSegment(long bytes, long downloadMillis) {\n        if (bytes <= 0 || downloadMillis <= 0) return;   // ignore cache hits reported as 0 ms, aborted downloads\n        samples.addLast(bytes * 8.0 / downloadMillis);\n        if (samples.size() > WINDOW) samples.removeFirst();\n    }\n\n    // Harmonic mean: one fast segment (CDN cache hit, burst) cannot inflate it.\n    double estimateKbps() {\n        if (samples.isEmpty()) return 0;\n        double inv = 0;\n        for (double s : samples) inv += 1.0 / s;\n        return samples.size() / inv;\n    }\n\n    // Decide the rendition for the next segment.\n    int chooseNext(double bufferSec) {\n        if (samples.isEmpty() || bufferSec < PANIC_SEC) { current = 0; return current; }\n        double budget = estimateKbps() * SAFETY;\n        int target = 0;\n        for (int i = 0; i < ladderKbps.length; i++) if (ladderKbps[i] <= budget) target = i;\n        if (target < current) current = target;                       // down: immediately\n        else if (target > current && bufferSec >= UPSWITCH_SEC) current = current + 1;  // up: one rung\n        return current;\n    }\n\n    // bytes for a segment that took `ms` at `kbps`\n    static long bytesAt(double kbps, long ms) { return (long) (kbps * ms / 8.0); }\n\n    public static void main(String[] args) {\n        int failed = 0;\n        int[] ladder = {235, 750, 1750, 3000, 5800};   // kbps, 240p..1080p\n        failed += check(\"rejects empty ladder\", throwsIAE(new int[]{}));\n        failed += check(\"rejects unsorted ladder\", throwsIAE(new int[]{750, 235}));\n        failed += check(\"rejects duplicate rungs\", throwsIAE(new int[]{750, 750}));\n\n        AbrController a = new AbrController(ladder);\n        failed += check(\"no estimate yet\", a.estimateKbps() == 0);\n        failed += check(\"startup picks lowest\", a.chooseNext(30) == 0);\n\n        a.recordSegment(bytesAt(4000, 2000), 2000);\n        failed += check(\"single sample estimate\", Math.abs(a.estimateKbps() - 4000) < 1e-6);\n        a.recordSegment(0, 100);\n        a.recordSegment(1000, 0);\n        failed += check(\"ignores bad samples\", a.samples.size() == 1);\n\n        AbrController h = new AbrController(ladder);\n        for (int i = 0; i < 4; i++) h.recordSegment(bytesAt(2000, 2000), 2000);\n        h.recordSegment(bytesAt(100_000, 2000), 2000);       // one cache-hit burst\n        failed += check(\"harmonic mean resists spike\", h.estimateKbps() < 2600);\n\n        AbrController w = new AbrController(ladder);\n        for (int i = 0; i < 5; i++) w.recordSegment(bytesAt(500, 2000), 2000);\n        for (int i = 0; i < 5; i++) w.recordSegment(bytesAt(8000, 2000), 2000);\n        failed += check(\"window keeps last 5\", w.samples.size() == 5 && Math.abs(w.estimateKbps() - 8000) < 1e-6);\n\n        AbrController u = new AbrController(ladder);\n        for (int i = 0; i < 5; i++) u.recordSegment(bytesAt(10_000, 2000), 2000);\n        failed += check(\"low buffer blocks upswitch\", u.chooseNext(8) == 0);\n        failed += check(\"up one rung at a time\", u.chooseNext(12) == 1 && u.chooseNext(12) == 2 && u.chooseNext(12) == 3 && u.chooseNext(12) == 4);\n        failed += check(\"stays at top\", u.chooseNext(20) == 4);\n        for (int i = 0; i < 5; i++) u.recordSegment(bytesAt(1000, 2000), 2000);\n        failed += check(\"downswitch is immediate\", u.chooseNext(20) == 1);   // 1000*0.8=800 -> 750\n        failed += check(\"panic drops to lowest\", u.chooseNext(3) == 0);\n\n        AbrController edge = new AbrController(ladder);\n        for (int i = 0; i < 5; i++) edge.recordSegment(bytesAt(2187.5, 8000), 8000);   // 2187.5*0.8 = 1750 exactly\n        edge.chooseNext(15); \n        failed += check(\"budget boundary inclusive\", edge.chooseNext(15) == 2);\n\n        AbrController one = new AbrController(new int[]{400});\n        one.recordSegment(bytesAt(50, 1000), 1000);\n        failed += check(\"single-rung ladder\", one.chooseNext(30) == 0);\n\n        // Large: 2000-segment bandwidth trace. Never climbs more than one rung per\n        // decision, never picks above budget, and ends at the top on a fast link.\n        AbrController sim = new AbrController(ladder);\n        Random r = new Random(3);\n        double buffer = 0;\n        boolean ok = true;\n        int prev = 0;\n        for (int s = 0; s < 2000 && ok; s++) {\n            double bw = (s / 200) % 2 == 0 ? 600 + r.nextDouble() * 400 : 6000 + r.nextDouble() * 4000;\n            if (s >= 1900) bw = 20_000;\n            int q = sim.chooseNext(buffer);\n            if (q > prev + 1) ok = false;\n            if (buffer >= PANIC_SEC && q > prev && ladder[q] > sim.estimateKbps() * SAFETY + 1e-9) ok = false;\n            prev = q;\n            double segSec = 4.0;\n            long ms = (long) Math.max(1, ladder[q] * segSec / bw * 1000);\n            sim.recordSegment(bytesAt(ladder[q] * segSec / (ms / 1000.0), ms), ms);\n            buffer = Math.max(0, buffer - ms / 1000.0) + segSec;\n            buffer = Math.min(buffer, 30);\n        }\n        failed += check(\"large trace invariants\", ok && prev == 4);\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static boolean throwsIAE(int[] ladder) {\n        try { new AbrController(ladder); return false; } catch (IllegalArgumentException e) { return true; }\n    }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n}\n",
+  "rubric": [
+   "rejects empty or non-ascending ladder",
+   "ignores zero-byte or zero-time samples",
+   "harmonic mean over last 5 samples",
+   "panic to lowest rung below 5 s buffer",
+   "downswitch immediate, upswitch one rung and buffer-gated"
+  ]
+ },
+ "test": [
+  {
+   "q": "Why are short segments (2 to 6 s) used instead of one file?",
+   "options": [
+    "They compress better",
+    "They allow switching quality per segment and cache well as small immutable objects",
+    "They avoid the need for a manifest",
+    "They reduce the number of HTTP requests"
+   ],
+   "answer": 1,
+   "why": "Per-segment switching and cacheability are the point; they cost requests and some compression."
+  },
+  {
+   "q": "What must be true of renditions so a player can switch from 360p to 1080p between segments?",
+   "options": [
+    "Keyframes at the same timestamps",
+    "Same codec profile",
+    "Same bitrate",
+    "Same file size per segment"
+   ],
+   "answer": 0,
+   "why": "Aligned keyframes make every segment boundary a clean switch point across renditions."
+  },
+  {
+   "q": "Samples 2,000, 2,000, 2,000, 2,000, 100,000 kbps; safety 0.8; ladder 235/750/1750/3000/5800. Harmonic-mean controller picks?",
+   "options": [
+    "5800",
+    "3000",
+    "750",
+    "1750"
+   ],
+   "answer": 3,
+   "why": "Harmonic mean ≈ 2,488; x 0.8 ≈ 1,990; the highest rung within budget is 1750."
+  },
+  {
+   "q": "500 hours uploaded per minute. How many hours per day?",
+   "options": [
+    "30 k",
+    "7.2 M",
+    "720 k",
+    "50 k"
+   ],
+   "answer": 2,
+   "why": "500 x 1,440 = 720,000 hours/day."
+  },
+  {
+   "q": "42 M concurrent streams at 3 Mbps average is about:",
+   "options": [
+    "12.6 Tbps",
+    "126 Tbps",
+    "1.26 Pbps",
+    "126 Gbps"
+   ],
+   "answer": 1,
+   "why": "42 x 10^6 x 3 x 10^6 = 1.26 x 10^14 bit/s ≈ 126 Tbps."
+  },
+  {
+   "q": "Why does transcoding split the video at closed-GOP boundaries?",
+   "options": [
+    "So chunks encode independently in parallel",
+    "So the audio stays in sync",
+    "So each chunk is the same size",
+    "So the CDN can cache chunks"
+   ],
+   "answer": 0,
+   "why": "Closed GOPs have no references outside the chunk, so workers can encode them in parallel."
+  },
+  {
+   "q": "Which describe Netflix Open Connect?",
+   "options": [
+    "Appliances placed inside ISPs and at exchanges",
+    "Content pre-positioned during off-peak hours using popularity forecasts",
+    "A peer-to-peer network between viewers",
+    "A Netflix-operated CDN"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Open Connect is Netflix's own CDN of appliances in ISPs/IXPs, filled proactively off-peak. It is not peer-to-peer."
+  },
+  {
+   "q": "A video goes viral and 10,000 edges miss on the same segment at once. What protects the origin?",
+   "options": [
+    "Shorter TTLs",
+    "Switching all players to the lowest rung",
+    "Unique URLs per viewer",
+    "An origin shield tier with request coalescing"
+   ],
+   "answer": 3,
+   "why": "The shield collapses concurrent misses into one origin fetch per segment."
+  },
+  {
+   "q": "Why would a buffer-based ABR (like BBA) rebuffer less than a pure throughput-based one?",
+   "options": [
+    "It measures bandwidth more accurately",
+    "It always picks the lowest rung",
+    "It reacts to the buffer level, which is exactly what a stall depletes",
+    "It downloads segments in parallel"
+   ],
+   "answer": 2,
+   "why": "The buffer directly measures the stall risk; throughput estimates are noisy proxies."
+  }
+ ],
+ "recall": [
+  {
+   "q": "HLS structure?",
+   "a": "<p>Master playlist of variants (bandwidth, resolution) pointing to media playlists that list segments.</p>"
+  },
+  {
+   "q": "What does CMAF give you?",
+   "a": "<p>One fragmented-MP4 segment format usable by both HLS and DASH, so one cached copy serves both.</p>"
+  },
+  {
+   "q": "Why a harmonic mean in ABR?",
+   "a": "<p>It averages rates correctly and is not inflated by one fast (cache-hit) sample.</p>"
+  },
+  {
+   "q": "ABR switching asymmetry?",
+   "a": "<p>Down immediately, up one rung at a time and only with enough buffer.</p>"
+  },
+  {
+   "q": "Unit of parallel transcoding?",
+   "a": "<p>A chunk split at closed-GOP keyframes, encoded per rendition by independent idempotent tasks.</p>"
+  },
+  {
+   "q": "Per-title encoding?",
+   "a": "<p>Choosing the bitrate ladder per title from its rate-quality curve (VMAF), instead of one fixed ladder.</p>"
+  },
+  {
+   "q": "Biggest cost lever?",
+   "a": "<p>Egress: CDN hit ratio inside ISPs and bits per view.</p>"
+  },
+  {
+   "q": "Google's custom transcoding chip?",
+   "a": "<p>Argos, a video coding unit (VCU) Google described in 2021.</p>"
+  }
+ ]
+}

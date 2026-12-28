@@ -1,0 +1,590 @@
+{
+ "id": "sd-ad-click-aggregation-v1",
+ "title": "Design ad click aggregation: stream windows, exactly-once, reconciliation, lambda vs kappa",
+ "kind": "system-design",
+ "level": "hard",
+ "category": "07-design-problems",
+ "minutes": 80,
+ "learner": "cloud engineer strong in distributed storage and OS internals, codes Java, preparing for L5/SD3 and building deep knowledge; angle: event-time windows and watermarks, end-to-end exactly-once with Kafka and Flink, hot keys, and batch reconciliation of a streaming pipeline",
+ "why": "<p>Advertisers pay per click, and they watch a dashboard that shows clicks per ad per minute. A billion clicks a day arrive from phones that go offline, SDKs that retry, and bots. The numbers drive <b>billing</b>, so a click counted twice is overcharging and a click lost is lost revenue; they also drive <b>real-time budget pacing</b>, so they must be fresh within a minute or two.</p><p>Writing each click to a database and running <code>GROUP BY minute</code> collapses under the write rate and re-scans constantly. A naive streaming counter is fast but counts retries twice, assigns late clicks to the wrong minute, and loses or duplicates counts when a worker crashes. The design needs <b>event-time windows with watermarks</b>, <b>deduplication</b>, <b>end-to-end exactly-once state</b>, and a <b>batch path that reconciles</b> the fast numbers.</p>",
+ "analogy": "<p>Counting votes on election night. Each polling station tallies per hour (a tumbling window); postal ballots arriving within the grace period still count for their day (allowed lateness); serial numbers stop a ballot being counted twice (dedup by click id); and an official recount days later (the batch job) confirms or corrects the election-night numbers (the stream).</p><p>Where it breaks: an election closes at a fixed, announced time and everyone knows when all ballots are in. A stream never knows that. The <b>watermark</b> is only the system's estimate that no earlier events remain, so it trades latency against completeness, and some clicks will always arrive after it.</p>",
+ "steps": [
+  {
+   "title": "Why pre-aggregate, and on what key",
+   "body": "<p>Naive design: insert every click into a table and query <code>SELECT ad_id, date_trunc('minute', ts), count(*) ... GROUP BY 1, 2</code>. At 1 billion clicks/day (about 11,600/s average, 50,000/s at peak) the insert rate alone needs a sharded store, and every dashboard refresh scans raw rows.</p><p>Pre-aggregation: count in the stream and write one row per <b>(ad_id, minute)</b>. If 200,000 ads get clicks in a given minute, that is 200,000 rows per minute instead of 700,000 to 3,000,000 raw clicks, and dashboard queries read small, pre-summed rows. Raw clicks still go to cheap storage (object store, partitioned by hour) as the source of truth for audits and recomputation.</p><p>The aggregation key is chosen for the queries: per ad per minute, plus a few roll-ups (per campaign, per country). Pre-aggregating on every possible dimension combination explodes the row count, so keep raw events for ad-hoc questions and a columnar OLAP store (Druid, Pinot, ClickHouse) for flexible slicing.</p>",
+   "check": {
+    "q": "1 billion clicks per day, peak 5x average, 2 million ads of which about 10% get clicks in any given minute. Which statements are true?",
+    "options": [
+     "Average click rate is about 11,600 per second",
+     "Per-minute aggregates are about 200,000 rows per minute, far fewer than raw clicks at peak",
+     "Once aggregated, the raw clicks can be deleted, since the aggregate holds all the information",
+     "Peak raw rate is about 580,000 clicks per second"
+    ],
+    "answer": [
+     0,
+     1
+    ],
+    "why": "10^9 / 86,400 = about 11,574/s, and 5x that is about 58,000/s, not 580,000. 10% of 2M ads is 200,000 (ad, minute) rows each minute against about 3.5M raw clicks per peak minute. Raw clicks must be kept: billing disputes, fraud analysis, recomputation after a bug and the batch reconciliation all need them, and an aggregate cannot be split back into its clicks."
+   }
+  },
+  {
+   "title": "Event time, windows and watermarks",
+   "body": "<p>A click has an <b>event time</b> (when the user clicked, set by the device or the ad server) and a <b>processing time</b> (when your pipeline sees it). They differ by seconds normally and by hours for a phone that was offline. Billing and dashboards must use event time, otherwise a network delay moves a click into a different minute and a replay of old data lands in \"now\".</p><p>A <b>tumbling window</b> of one minute groups clicks by <code>floor(eventTime / 60s)</code>. But when is the 10:00 window complete? The pipeline tracks a <b>watermark</b>: an assertion that no more events with event time below W are expected. A common heuristic is <i>max event time seen minus a bound</i> (bounded out-of-orderness). When the watermark passes a window's end (plus any allowed lateness), the window fires and its state is freed. Events that arrive later are <b>late</b>: dropped, sent to a side output, or used to emit a correction.</p><p>The trace uses 60-second windows, watermark = max event time seen - 10 s, and no allowed lateness. Cells are clicks in arrival order, labelled by event time in seconds.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       12,
+       47,
+       8,
+       65,
+       58,
+       71,
+       30
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "next": 0
+      },
+      "state": "W[0,60) = 1\nmax = 12, watermark = 2",
+      "note": "First click lands in window [0, 60)."
+     },
+     {
+      "cells": [
+       12,
+       47,
+       8,
+       65,
+       58,
+       71,
+       30
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "next": 1
+      },
+      "state": "W[0,60) = 2\nmax = 47, watermark = 37",
+      "note": "Watermark follows the newest event time minus the 10 s bound."
+     },
+     {
+      "cells": [
+       12,
+       47,
+       8,
+       65,
+       58,
+       71,
+       30
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "next": 2
+      },
+      "state": "W[0,60) = 3\nmax = 47, watermark = 37",
+      "note": "Out of order (8 after 47), but its window is still open, so it counts. The watermark does not move back."
+     },
+     {
+      "cells": [
+       12,
+       47,
+       8,
+       65,
+       58,
+       71,
+       30
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "next": 3
+      },
+      "state": "W[0,60) = 3, W[60,120) = 1\nmax = 65, watermark = 55",
+      "note": "A click in the next window. Watermark 55 < 60, so [0, 60) stays open."
+     },
+     {
+      "cells": [
+       12,
+       47,
+       8,
+       65,
+       58,
+       71,
+       30
+      ],
+      "hot": [
+       4
+      ],
+      "pointers": {
+       "next": 4
+      },
+      "state": "W[0,60) = 4, W[60,120) = 1\nmax = 65, watermark = 55",
+      "note": "58 arrives after 65 but before the watermark passed 60: still counted. This is what the 10 s bound buys."
+     },
+     {
+      "cells": [
+       12,
+       47,
+       8,
+       65,
+       58,
+       71,
+       30
+      ],
+      "hot": [
+       5
+      ],
+      "pointers": {
+       "next": 5
+      },
+      "state": "EMIT W[0,60) = 4\nW[60,120) = 2, watermark = 61",
+      "note": "71 pushes the watermark to 61 >= 60: window [0, 60) fires with 4 clicks and its state (counts, dedup ids) is dropped."
+     },
+     {
+      "cells": [
+       12,
+       47,
+       8,
+       65,
+       58,
+       71,
+       30
+      ],
+      "hot": [
+       6
+      ],
+      "pointers": {
+       "next": 6
+      },
+      "state": "late: 1 (event time 30)\nwatermark = 61",
+      "note": "30 belongs to a window that already fired. Drop it to a side output, or emit an update if downstream accepts corrections. The batch path will count it either way."
+     }
+    ]
+   },
+   "check": {
+    "q": "You raise the out-of-orderness bound from 10 s to 5 minutes. Which statements are true?",
+    "options": [
+     "Fewer clicks are late",
+     "Each window's result is published about 5 minutes after the window ends instead of 10 seconds",
+     "The job needs more state, because more windows are open at once",
+     "Windows will be exactly complete, with no late clicks at all"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "A looser bound waits longer, so stragglers within 5 minutes make it in, results are delayed by about the bound, and about 5 windows plus their dedup sets stay open per key. No finite bound guarantees completeness: a phone offline for an hour still arrives late, which is why late handling and batch reconciliation remain necessary."
+   }
+  },
+  {
+   "title": "Exactly-once: dedup plus consistent state and output",
+   "body": "<p>\"Exactly-once\" here means each click affects the final counts exactly once, despite retries and crashes. Three separate problems:</p><ol><li><b>Duplicate clicks at the source</b>: the SDK retries, the user double-taps. Give each click a unique id (generated by the ad server at impression time, signed to resist forgery) and dedupe on it within a window. This is business-level dedup; no infrastructure does it for you.</li><li><b>Duplicates from the pipeline</b>: a producer retries a send, or a consumer crashes after updating counts but before committing its offset and re-reads. Kafka's <b>idempotent producer</b> attaches a producer id and per-partition sequence numbers so the broker drops repeated sends. Stream processors take <b>consistent checkpoints</b>: Flink injects barriers into the streams, and each operator snapshots its state when barriers from all inputs have arrived (an asynchronous variant of the Chandy-Lamport snapshot). On failure, all operators roll back to the last checkpoint and sources rewind to the offsets stored in it, so state reflects each input exactly once.</li><li><b>Duplicates in the output</b>: after a rollback the job re-emits results. Either the sink is <b>transactional</b> (Flink's two-phase-commit sink writes into a Kafka transaction that commits only when the checkpoint completes; readers use <code>isolation.level=read_committed</code>), or writes are <b>idempotent upserts</b> keyed by (ad_id, window), so writing the same result twice is harmless.</li></ol>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n participant JM as Flink job manager\n participant SRC as Kafka source\n participant AGG as Window aggregator\n participant SNK as Kafka sink (transactional)\n JM->>SRC: inject barrier n\n SRC->>SRC: snapshot offsets\n SRC->>AGG: records..., barrier n\n AGG->>AGG: snapshot window counts + dedup ids\n AGG->>SNK: results..., barrier n\n SNK->>SNK: flush, pre-commit Kafka txn n\n SNK-->>JM: ack checkpoint n\n JM->>SNK: checkpoint n complete\n SNK->>SNK: commit txn n (now visible to read_committed consumers)"
+   },
+   "check": {
+    "q": "A Flink job crashes after its sink has pre-committed transaction n but before checkpoint n completed. Which statements are true?",
+    "options": [
+     "On restart the job restores state from checkpoint n-1 and rewinds the Kafka source to the offsets in it",
+     "Transaction n's records are not visible to read_committed consumers until it commits, so no duplicates reach them",
+     "Kafka's idempotent producer alone would have prevented duplicates in this scenario",
+     "Consumers with read_uncommitted may see results that are later re-emitted",
+     "Dedup by click id is unnecessary once the pipeline is exactly-once"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Recovery restores the last completed checkpoint and replays from its offsets; transaction n is aborted (or, if the checkpoint had in fact completed, committed on recovery), and read_committed consumers never see aborted data. read_uncommitted readers can see the aborted records and then the replayed ones. The idempotent producer only dedupes retries of the same send within a producer session; it does not cover replay after a state rollback. Pipeline exactly-once says nothing about a user or SDK sending the same click twice, which is a business-level duplicate."
+   }
+  },
+  {
+   "title": "Hot keys and scaling the aggregation",
+   "body": "<p>Partition the click topic by <code>ad_id</code> so all clicks for an ad reach one aggregator task: counts per (ad, window) are then local, with no cross-node merge. Scale by adding partitions and tasks.</p><p>The catch is skew: a Super Bowl ad can get 100x the clicks of a normal ad, and one task becomes the bottleneck. Remedies:</p><ul><li><b>Key salting, two-stage aggregation</b>: for hot ads, use key <code>ad_id#r</code> with r in 0..N-1 (random or hash of click id). Stage one counts per salted key and window; stage two re-keys by ad_id and sums N partial counts. Dedup must then be per salted key, so pick r = hash(click_id) mod N: duplicates of a click land on the same sub-key.</li><li><b>Local pre-aggregation</b> (a combiner, like MapReduce's): each task sums in memory for a short interval before sending, cutting shuffle volume.</li><li>Detect hot keys dynamically (a count-min sketch on the ingestion path) rather than hard-coding them.</li></ul><p>Window state size: (open windows) x (active ads) x (count + dedup ids). Dedup sets dominate: 3.5M clicks per minute x 16-byte ids is about 56 MB per open minute, multiplied by the windows kept open by lateness. Use a state backend that spills to disk (Flink's RocksDB backend) or a Bloom filter for dedup at the cost of rare false \"duplicate\" verdicts.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n K[\"clicks topic, key = ad_id\"] --> S{\"hot ad?\"}\n S -- \"no\" --> A1[\"aggregate by (ad_id, minute)\"]\n S -- \"yes\" --> SALT[\"key = ad_id#(hash(click_id) mod 8)\"]\n SALT --> P1[\"partial count #0\"]\n SALT --> P2[\"partial count #1..#7\"]\n P1 --> M[\"re-key by ad_id, sum partials\"]\n P2 --> M\n A1 --> OUT[\"(ad_id, minute, count)\"]\n M --> OUT"
+   },
+   "check": {
+    "q": "A hot ad is salted into 8 sub-keys with r = random(0..7) per click event. Which problem does that introduce?",
+    "options": [
+     "Counts become approximate",
+     "A retried click can land on a different sub-key, so per-sub-key dedup misses the duplicate",
+     "The second stage needs a distributed transaction",
+     "The window boundaries differ between sub-keys"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "Only the second is right. Dedup works only if both copies of a click meet the same state; random salt sends them to different sub-keys. Deriving the salt from hash(click_id) fixes it. Partial sums are exact, the second stage is a normal keyed aggregation, and all sub-keys share the same event-time windows."
+   }
+  },
+  {
+   "title": "Lambda vs kappa, and reconciliation",
+   "body": "<p>Stream results are fast but can be off: late clicks were dropped, a bug was deployed for an hour, a fraud model later flags bot clicks. Billing needs a number that is final and explainable.</p><ul><li><b>Lambda architecture</b> (Nathan Marz): a batch layer recomputes everything from immutable raw data (e.g., hourly or daily Spark jobs over the object store), a speed layer gives fresh approximate results, and the serving layer prefers batch results when they exist. Cost: two codebases computing the same thing, which drift apart.</li><li><b>Kappa architecture</b> (Jay Kreps, 2014): one streaming codebase; to recompute, replay the retained log (Kafka with long retention or tiered storage) through a new version of the job into a new output table, then switch readers. Cost: replaying weeks of data through a stream job is slower and needs long log retention.</li></ul><p>Ad systems commonly use a hybrid: streaming for dashboards and pacing, plus a daily batch over raw clicks that applies final fraud filtering and late data, which is what invoices use. <b>Reconciliation</b> compares the two per (ad, window): small differences are expected (late clicks), large ones raise alerts, and the batch value overwrites the stream value in the billing store.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart TB\n C[\"click events\"] --> K[(\"Kafka\")]\n K --> ST[\"stream job: windows, dedup\"]\n ST --> RT[(\"real-time aggregates\")]\n K --> RAW[(\"raw clicks in object store, by hour\")]\n RAW --> B[\"daily batch: dedup, fraud filter, late data\"]\n B --> FIN[(\"final aggregates for billing\")]\n RT --> R[\"reconciler per (ad, window)\"]\n FIN --> R\n R --> AL[\"alerts on large diffs\"]\n FIN --> INV[\"invoices\"]\n RT --> DASH[\"dashboards, budget pacing\"]"
+   },
+   "check": {
+    "q": "Which statements about lambda and kappa are true?",
+    "options": [
+     "Kappa avoids maintaining two implementations of the aggregation logic",
+     "Kappa needs the input log retained long enough to replay the period you want to recompute",
+     "Lambda's batch layer means you never need the raw events again once the batch has run",
+     "In the hybrid design, invoices should use the stream results because they are fresher"
+    ],
+    "answer": [
+     0,
+     1
+    ],
+    "why": "Kappa's selling point is one codebase; its price is long log retention and replay time. Lambda's batch layer depends on keeping raw data, because recomputation after a bug or a fraud-rule change reads it again. Invoices need final, fraud-filtered, late-inclusive numbers, which is what the batch provides; freshness matters for pacing, not billing."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<p><b>Google Photon</b> (SIGMOD 2013) joins search-query events with ad-click events continuously across data centres, so that each click is joined to its query <b>exactly once</b> even if a whole data centre fails. The core is the <b>IdRegistry</b>: a store of already-joined click ids replicated across regions with Paxos. A joiner may retry a click any number of times (at-least-once), but only the first write of that click id to the IdRegistry wins (at-most-once), giving exactly-once output. Same pattern as our dedup, made geo-replicated and fault tolerant.</p><p><b>Google Mesa</b> (VLDB 2014) is the geo-replicated data warehouse that stores Google's ads metrics. Data arrives in update batches (every few minutes), each batch gets a version number, and queries read a consistent version; aggregation is pushed into storage, with pre-aggregated deltas compacted over time, an LSM-like idea applied to aggregates.</p><p><b>Kafka</b> exactly-once (since 0.11, KIP-98): idempotent producers (producer id plus sequence numbers per partition) and transactions spanning multiple partitions plus consumer offset commits; consumers opt in with <code>read_committed</code>.</p><p><b>Flink</b>: asynchronous barrier snapshots (Carbone et al., 2015) for consistent state, event-time windows with watermarks and allowed lateness, side outputs for late data, a two-phase-commit sink for transactional output, and the RocksDB state backend for state larger than memory.</p>",
+   "check": {
+    "q": "How does Photon's IdRegistry achieve exactly-once joining?",
+    "options": [
+     "Workers retry until success (at-least-once), and a Paxos-replicated registry of click ids lets only the first commit of an id succeed (at-most-once)",
+     "Each data centre counts independently and the results are averaged",
+     "It uses Kafka transactions across data centres",
+     "It relies on synchronised clocks so each click is processed at exactly one moment",
+     "It keeps the registry in a single primary database with asynchronous replicas"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "Only the first is right. At-least-once delivery combined with an at-most-once commit point gives exactly-once. Averaging independent counts is neither exact nor deduplicated. Photon predates Kafka transactions and does not depend on Kafka. Clock synchronisation does not remove duplicates. An asynchronously replicated registry could lose a committed id on failover and allow a second join, which is why it uses Paxos replication."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements",
+   "prompt": "<p>Design the click aggregation system behind an ad platform's dashboards and billing. List requirements and scope.</p>",
+   "hints": [
+    "Two consumers of the numbers with different needs.",
+    "What does 'correct' mean for a click?"
+   ],
+   "reference": "<p><b>Functional</b>: count clicks per ad per minute (and roll-ups per campaign, country); query the last N minutes and historical ranges; top-N ads by clicks per minute; feed budget pacing; produce final daily counts for invoicing; filter invalid (bot, duplicate) clicks.</p><p><b>Non-functional</b>: each valid click counted exactly once in billing; dashboards fresh within about 1-2 minutes; tolerate late events (hours) and duplicates; scale to 1B clicks/day, 50-60k/s peak; no data loss on node failure; auditable from raw events.</p><p><b>Out of scope</b>: the ad auction, the fraud model itself (consume its verdicts), impression counting (same design). Rejected: one number for both dashboards and billing, which forces a choice between fresh and final.</p>",
+   "rubric": [
+    "separates real-time dashboard needs from billing needs",
+    "requires exactly-once counting for billing",
+    "states a freshness target",
+    "handles late and duplicate clicks",
+    "gives scale numbers",
+    "keeps raw events for audit"
+   ]
+  },
+  {
+   "title": "Capacity estimate",
+   "prompt": "<p>Estimate event rate, raw storage, aggregate rows, and stream state. Show the arithmetic.</p>",
+   "hints": [
+    "Clicks/day to per second, then peak.",
+    "State = open windows x active ads x (counter + dedup ids)."
+   ],
+   "reference": "<p>Assume 1B clicks/day, peak 5x, 2M ads, 10% active per minute, click record 200 bytes, click id 16 bytes.</p><ul><li>Rate: 10^9 / 86,400 = about 11,600/s; peak about 58,000/s.</li><li>Raw storage: 10^9 x 200 B = 200 GB/day, about 73 TB/year (less compressed in Parquet; keep 1-2 years for audits).</li><li>Aggregates: 200,000 rows/minute x 1,440 = 288M rows/day x about 50 B = 14 GB/day uncompressed; roll-ups to hourly and daily cut long-term storage.</li><li>Stream state: dedup ids per open minute at peak = 3.5M x 16 B = 56 MB; with 5 minutes of allowed lateness about 6 windows open = about 340 MB, spread across tasks; counters are negligible (200k x 6 x about 50 B = 60 MB).</li><li>Kafka: 58k/s x 200 B = about 12 MB/s at peak; 7-day retention x 200 GB/day = 1.4 TB, x3 replication = 4.2 TB.</li></ul><p>Conclusion: throughput is modest for Kafka and Flink; the hard parts are correctness (exactly-once, late data, dedup) and skew, not raw volume.</p>",
+   "rubric": [
+    "average and peak event rate with arithmetic",
+    "raw storage per day and retention",
+    "aggregate row count",
+    "stream state including dedup ids and lateness",
+    "Kafka throughput or retention",
+    "draws a conclusion"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the click event, the aggregate schema and the query API.</p>",
+   "hints": [
+    "Which fields make dedup and event-time windows possible?",
+    "How are stream and batch results stored side by side?"
+   ],
+   "reference": "<pre>Click event (Kafka key = ad_id):\n  click_id (uuid, from ad server at impression, HMAC-signed), ad_id, campaign_id,\n  event_time (ms), ingest_time, user_hash, country, device, ip_hash</pre><pre>agg_minute(ad_id, window_start, clicks, source = STREAM | BATCH, version, updated_at)\n   PK (ad_id, window_start, source)    -- upsert: idempotent writes\nagg_hour / agg_day                      -- roll-ups\nraw clicks: s3://clicks/dt=2026-12-28/hr=10/*.parquet</pre><pre>GET /ads/{adId}/clicks?from=&amp;to=&amp;granularity=minute   -&gt; [{window, clicks, final: bool}]\nGET /campaigns/{id}/clicks?...\nGET /top-ads?window=1m&amp;n=100&amp;country=US</pre><p>Upserts keyed by (ad, window, source) make replays harmless; <code>final</code> tells the client whether batch has confirmed the number. Rejected: increment-style writes (<code>clicks = clicks + n</code>) to the store, which double count on any replay.</p>",
+   "rubric": [
+    "click id generated upstream for dedup",
+    "carries event time",
+    "Kafka keyed by ad_id",
+    "aggregate keyed by ad and window with upsert semantics",
+    "distinguishes stream and batch values",
+    "query API with granularity"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Draw the end-to-end pipeline from click to dashboard and invoice.</p>",
+   "hints": [
+    "Ingestion, log, stream job, OLAP store, raw archive, batch, reconciler.",
+    "Where are invalid clicks filtered?"
+   ],
+   "reference": "<p>Click redirect servers (log click, 302 to advertiser) -&gt; Kafka <code>clicks</code> topic keyed by ad_id (RF 3, idempotent producer, acks=all) -&gt; <b>Flink job</b>: validate signature, dedup by click_id per window, event-time 1-minute tumbling windows with watermark (bounded out-of-orderness 30 s) and allowed lateness 5 min, salted two-stage aggregation for hot ads, results to a Kafka <code>agg</code> topic via the transactional sink -&gt; loader upserts into an <b>OLAP store</b> (Druid, Pinot or ClickHouse) serving dashboards and the top-N query; pacing service consumes <code>agg</code> directly.</p><p>In parallel: Kafka Connect (or the same job) writes raw clicks to the object store by hour -&gt; <b>daily batch</b> (Spark): dedup, join fraud verdicts, include all late data, write BATCH aggregates -&gt; <b>reconciler</b> compares with STREAM values and alerts -&gt; billing reads BATCH only.</p><p>Rejected: counters in Redis with INCR per click, which is fast but has no event-time windows, no replay and loses counts on failover.</p>",
+   "rubric": [
+    "Kafka between ingestion and processing",
+    "stream job with event-time windows and watermark",
+    "dedup in the stream",
+    "OLAP store for queries",
+    "raw archive plus batch recompute",
+    "reconciler and billing from batch"
+   ]
+  },
+  {
+   "title": "Deep dive: exactly-once from click to aggregate store",
+   "prompt": "<p>Trace one click through every hop and explain what prevents it being lost or double counted at each, including a crash of the stream job.</p>",
+   "hints": [
+    "Producer, broker, stream state, sink, store.",
+    "What happens to the dedup set on restore?"
+   ],
+   "reference": "<ol><li><b>Redirect server to Kafka</b>: idempotent producer with acks=all; a retry after a lost ack is dropped by the broker via (producer id, sequence). If the server crashes before sending, the click is lost from the stream but the server's local log is shipped to the raw archive, so batch counts it.</li><li><b>Kafka to Flink</b>: source offsets are part of the checkpoint, not committed separately; after a crash the source rewinds to the checkpointed offsets.</li><li><b>Flink state</b>: window counts and dedup sets are in the same snapshot as the offsets, so replayed clicks meet the state as it was before they were first processed: counted once. A user-level duplicate (same click_id) is caught by the dedup set.</li><li><b>Flink to agg topic</b>: two-phase-commit sink; results become visible only when the checkpoint completes.</li><li><b>Loader to OLAP store</b>: upsert keyed by (ad, window, source): re-delivery overwrites with the same value.</li></ol><p>Trade-off: transactional output adds latency equal to the checkpoint interval (e.g., 30-60 s). If that is too slow for pacing, emit non-transactionally to pacing (tolerating rare duplicates in a control signal) and transactionally to billing-adjacent outputs.</p>",
+   "rubric": [
+    "idempotent producer with acks=all",
+    "offsets snapshotted with state",
+    "dedup state restored consistently with counts",
+    "transactional or idempotent sink",
+    "upsert into store",
+    "names the latency cost of transactional output"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>List failures and the response: crashes, late data, bad deploys, skew, Kafka issues and fraud discovered later.</p>",
+   "hints": [
+    "Which failures does the stream fix, and which only the batch?",
+    "How do you correct already-published numbers?"
+   ],
+   "reference": "<ul><li><b>Task crash</b>: restore the last checkpoint, replay from offsets; exactly-once state.</li><li><b>Clicks beyond allowed lateness</b>: side output to a late topic; counted by batch; dashboard shows the stream value until batch overwrites.</li><li><b>Bad deploy miscounts for an hour</b>: fix, then (kappa) replay that hour from Kafka into a new output version, or (lambda) let batch recompute; upserts overwrite.</li><li><b>Hot ad overloads a task</b>: salting with hash(click_id); autoscale partitions ahead of known events.</li><li><b>Watermark stalls</b> because one partition is idle: configure idleness detection so idle partitions do not hold back the watermark.</li><li><b>Kafka broker loss</b>: RF 3, min.insync.replicas 2, acks=all, so no acknowledged click lost.</li><li><b>Fraud detected tomorrow</b>: batch applies verdicts; billing uses batch; advertisers see the corrected number with a note.</li><li><b>Stream vs batch diverge beyond threshold</b>: reconciler alerts; investigate before invoicing.</li></ul>",
+   "rubric": [
+    "checkpoint restore and replay",
+    "late data to side output and batch",
+    "recompute after a bad deploy",
+    "hot key mitigation",
+    "idle partition watermark stall",
+    "Kafka durability settings",
+    "fraud corrections via batch"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why must the window be based on event time rather than processing time for billing?",
+   "rubric": [
+    "processing time depends on delays and backlog",
+    "replays would land in the wrong window",
+    "results not reproducible",
+    "event time ties a click to when it happened",
+    "cost: need watermarks and late handling"
+   ],
+   "model": "<p>Processing time reflects your pipeline's health, not the user's behaviour: a 10-minute backlog moves clicks into later minutes, and replaying last week's data after a bug would assign all of it to now. Results would differ every time you run them. Event time makes results deterministic and reproducible from the raw log, which audits and recomputation require. The cost is that you must decide when a window is complete (watermarks) and what to do with stragglers (lateness, side outputs, batch).</p>"
+  },
+  {
+   "q": "What breaks if the stream job commits Kafka offsets on a timer, separately from its state checkpoints?",
+   "rubric": [
+    "offsets and state can disagree after a crash",
+    "offsets ahead of state loses clicks",
+    "state ahead of offsets double counts",
+    "fix: snapshot offsets with state atomically"
+   ],
+   "model": "<p>If offsets are committed after the counts were updated in memory but before state was persisted, a crash restores old state with new offsets: those clicks are never counted. If state was persisted but offsets were not, a restart re-reads and counts them twice. Exactly-once requires offsets and state to be part of the same consistent snapshot, which is why Flink stores source offsets in its checkpoint and only uses Kafka commits for monitoring.</p>"
+  },
+  {
+   "q": "When would you choose pure kappa over a lambda-style hybrid for ad clicks?",
+   "rubric": [
+    "one codebase",
+    "log retention long enough for replay",
+    "no separate fraud or late-data step requiring batch",
+    "replay throughput adequate",
+    "lambda when final numbers need heavy batch logic"
+   ],
+   "model": "<p>Pure kappa fits when the stream job can produce the final answer itself: late data handled with generous allowed lateness or update streams, fraud verdicts available in time to join in the stream, and the log retained long enough (tiered storage) to replay any period you might need to fix, with replay fast enough. You gain one codebase. When final numbers need heavy logic that is easier in batch (fraud models trained daily, joins with billing adjustments), or when regulators expect an independent recomputation, keep the batch path and reconcile.</p>"
+  },
+  {
+   "q": "Your dedup set is too big for memory. What are the options, and what does each cost?",
+   "rubric": [
+    "spill to disk state backend like RocksDB",
+    "Bloom filter with false positives dropping valid clicks",
+    "scope dedup to window plus lateness and expire",
+    "push dedup upstream with deterministic ids",
+    "trade-off between memory, latency and accuracy"
+   ],
+   "model": "<p>First, scope it: duplicates of a click share its event time, so dedup state only needs to live as long as the window plus allowed lateness, then it is freed. Next, move it to a disk-backed state store (RocksDB) with a memory cache: exact, slower. A Bloom filter cuts memory by about 10x but its false positives drop real clicks (under-billing), which may be acceptable for dashboards but must be corrected by the exact batch path. Finally, dedupe upstream where possible: the redirect server can drop repeated click ids it has just seen.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build the core of the stream job: an event-time tumbling-window click counter.</p><ul><li><code>process(click)</code>: assign to window <code>[floor(t/size)*size, +size)</code>; drop and count it as <b>late</b> if that window has already closed; drop and count it as a <b>duplicate</b> if its click id was already seen in that window; otherwise count it.</li><li><code>advanceWatermark(wm)</code>: the watermark only moves forward. Every window with <code>start + size + allowedLateness &lt;= watermark</code> closes: emit its per-ad counts (ordered by window, then ad id), and free its counts and dedup state.</li><li><code>reconcile(stream, batch)</code>: compare two result lists per (window, ad) and report differences as <code>windowStart:adId:streamCount:batchCount</code>, missing counted as 0, sorted.</li></ul><p>Run with JDK 21: <code>java ClickAggregator.java</code>.</p>",
+  "filename": "ClickAggregator.java",
+  "run": "java ClickAggregator.java",
+  "starter": "import java.util.*;\n\npublic class ClickAggregator {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // 1-minute tumbling windows, no allowed lateness\n        Aggregator a = new Aggregator(60_000, 0);\n        failed += check(\"nothing to emit\", a.advanceWatermark(1_000_000).isEmpty());\n\n        Aggregator b = new Aggregator(60_000, 0);\n        b.process(new Click(\"c1\", \"ad1\", 1_000));\n        b.process(new Click(\"c2\", \"ad1\", 2_000));\n        b.process(new Click(\"c3\", \"ad2\", 59_999));\n        b.process(new Click(\"c4\", \"ad1\", 60_000)); // exactly on the boundary: next window\n        failed += check(\"window not closed before watermark reaches its end\", b.advanceWatermark(59_999).isEmpty());\n        failed += check(\"closes at end, sorted by ad\", b.advanceWatermark(60_000).equals(List.of(\n                new Result(0, \"ad1\", 2), new Result(0, \"ad2\", 1))));\n        failed += check(\"boundary event in next window\", b.advanceWatermark(120_000).equals(List.of(new Result(60_000, \"ad1\", 1))));\n\n        // duplicates: same click id counted once\n        Aggregator d = new Aggregator(60_000, 0);\n        d.process(new Click(\"x\", \"ad9\", 10));\n        d.process(new Click(\"x\", \"ad9\", 10));\n        d.process(new Click(\"y\", \"ad9\", 20));\n        d.process(new Click(\"x\", \"ad9\", 10));\n        failed += check(\"dedupe by click id\", d.advanceWatermark(60_000).equals(List.of(new Result(0, \"ad9\", 2))));\n        failed += check(\"duplicates counted\", d.duplicates() == 2);\n\n        // out of order within allowed lateness is accepted; beyond it is dropped\n        Aggregator l = new Aggregator(60_000, 10_000);\n        l.process(new Click(\"e1\", \"ad1\", 50_000));\n        failed += check(\"lateness delays firing\", l.advanceWatermark(65_000).isEmpty());\n        failed += check(\"out-of-order click accepted\", l.process(new Click(\"e2\", \"ad1\", 5_000)));\n        failed += check(\"fires at end + lateness\", l.advanceWatermark(70_000).equals(List.of(new Result(0, \"ad1\", 2))));\n        failed += check(\"too-late click rejected\", !l.process(new Click(\"e3\", \"ad1\", 1_000)));\n        failed += check(\"late click counted\", l.lateDropped() == 1);\n        failed += check(\"watermark never moves back\", l.advanceWatermark(50_000).isEmpty() && !l.process(new Click(\"e4\", \"ad1\", 59_000)));\n        failed += check(\"late counter after regression attempt\", l.lateDropped() == 2);\n\n        // one advance can close several windows, in time order\n        Aggregator m = new Aggregator(10, 0);\n        m.process(new Click(\"p\", \"z\", 25));\n        m.process(new Click(\"q\", \"a\", 3));\n        m.process(new Click(\"r\", \"a\", 14));\n        m.process(new Click(\"s\", \"b\", 14));\n        failed += check(\"multiple windows in order\", m.advanceWatermark(30).equals(List.of(\n                new Result(0, \"a\", 1), new Result(10, \"a\", 1), new Result(10, \"b\", 1), new Result(20, \"z\", 1))));\n        failed += check(\"empty windows emit nothing\", m.advanceWatermark(1_000).isEmpty());\n\n        // reconciliation: stream (fast) vs batch (complete) results\n        List<Result> stream = List.of(new Result(0, \"ad1\", 100), new Result(0, \"ad2\", 50), new Result(60_000, \"ad1\", 7));\n        List<Result> batch  = List.of(new Result(0, \"ad1\", 100), new Result(0, \"ad2\", 52), new Result(60_000, \"ad3\", 4));\n        failed += check(\"reconcile reports mismatches and missing keys\", Aggregator.reconcile(stream, batch).equals(List.of(\n                \"0:ad2:50:52\", \"60000:ad1:7:0\", \"60000:ad3:0:4\")));\n        failed += check(\"reconcile identical\", Aggregator.reconcile(batch, batch).isEmpty());\n        failed += check(\"reconcile empty\", Aggregator.reconcile(List.of(), List.of()).isEmpty());\n\n        // large: 200,000 clicks over 100 windows, 10% retried duplicates, bounded disorder\n        Aggregator big = new Aggregator(1_000, 2_000);\n        Map<String, Long> expect = new HashMap<>();\n        long total = 0, seed = 7;\n        List<Result> out = new ArrayList<>();\n        for (int i = 0; i < 200_000; i++) {\n            seed = seed * 6364136223846793005L + 1442695040888963407L;\n            long jitter = Math.floorMod(seed >>> 20, 1_500L);           // up to 1.5 s out of order\n            long t = Math.max(0, i / 2 - jitter);                        // i/2 ms: 100 windows of 1 s\n            String ad = \"ad\" + Math.floorMod(seed >>> 40, 50L);\n            Click c = new Click(\"k\" + i, ad, t);\n            if (big.process(c)) { expect.merge((t / 1_000 * 1_000) + \":\" + ad, 1L, Long::sum); total++; }\n            if (i % 10 == 0) big.process(c);                             // retry: must not count\n            if (i % 1_000 == 999) out.addAll(big.advanceWatermark(i / 2 - 1_500));\n        }\n        out.addAll(big.advanceWatermark(Long.MAX_VALUE / 2));\n        long sum = 0;\n        boolean match = true;\n        for (Result r : out) {\n            sum += r.count();\n            if (expect.getOrDefault(r.windowStart() + \":\" + r.adId(), -1L) != r.count()) match = false;\n        }\n        failed += check(\"large: no click lost to lateness\", big.lateDropped() == 0 && total == 200_000);\n        failed += check(\"large: 20,000 retries deduplicated\", big.duplicates() == 20_000);\n        failed += check(\"large: every (window, ad) count exact\", match && sum == total && out.size() == expect.size());\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    record Click(String clickId, String adId, long eventTime) {}\n\n    record Result(long windowStart, String adId, long count) {}\n\n    /**\n     * Event-time tumbling-window click counter with dedup, allowed lateness and a watermark.\n     * A window [s, s + size) fires once, when watermark >= s + size + lateness. After that the\n     * window is closed: its clicks are late (dropped and counted), and its dedup state can be freed.\n     * Before any watermark arrives, no window is closed.\n     */\n    static final class Aggregator {\n        Aggregator(long windowSize, long allowedLateness) {\n            // TODO\n        }\n\n        /** True if the click was counted; false if late or a duplicate click id in its window. */\n        boolean process(Click c) {\n            return false; // TODO\n        }\n\n        /** Move event time forward (ignore attempts to move it back) and return the results of every\n         *  window that is now complete, ordered by windowStart then adId. Windows with no clicks emit nothing. */\n        List<Result> advanceWatermark(long wm) {\n            return List.of(new Result(-1, \"TODO\", -1));\n        }\n\n        long lateDropped() { return -1; /* TODO */ }\n\n        long duplicates() { return -1; /* TODO */ }\n\n        /** \"windowStart:adId:streamCount:batchCount\" for every key whose counts differ (missing = 0),\n         *  sorted as strings. */\n        static List<String> reconcile(List<Result> stream, List<Result> batch) {\n            return List.of(\"TODO\");\n        }\n    }\n}\n",
+  "solution": "import java.util.*;\n\npublic class ClickAggregator {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // 1-minute tumbling windows, no allowed lateness\n        Aggregator a = new Aggregator(60_000, 0);\n        failed += check(\"nothing to emit\", a.advanceWatermark(1_000_000).isEmpty());\n\n        Aggregator b = new Aggregator(60_000, 0);\n        b.process(new Click(\"c1\", \"ad1\", 1_000));\n        b.process(new Click(\"c2\", \"ad1\", 2_000));\n        b.process(new Click(\"c3\", \"ad2\", 59_999));\n        b.process(new Click(\"c4\", \"ad1\", 60_000)); // exactly on the boundary: next window\n        failed += check(\"window not closed before watermark reaches its end\", b.advanceWatermark(59_999).isEmpty());\n        failed += check(\"closes at end, sorted by ad\", b.advanceWatermark(60_000).equals(List.of(\n                new Result(0, \"ad1\", 2), new Result(0, \"ad2\", 1))));\n        failed += check(\"boundary event in next window\", b.advanceWatermark(120_000).equals(List.of(new Result(60_000, \"ad1\", 1))));\n\n        // duplicates: same click id counted once\n        Aggregator d = new Aggregator(60_000, 0);\n        d.process(new Click(\"x\", \"ad9\", 10));\n        d.process(new Click(\"x\", \"ad9\", 10));\n        d.process(new Click(\"y\", \"ad9\", 20));\n        d.process(new Click(\"x\", \"ad9\", 10));\n        failed += check(\"dedupe by click id\", d.advanceWatermark(60_000).equals(List.of(new Result(0, \"ad9\", 2))));\n        failed += check(\"duplicates counted\", d.duplicates() == 2);\n\n        // out of order within allowed lateness is accepted; beyond it is dropped\n        Aggregator l = new Aggregator(60_000, 10_000);\n        l.process(new Click(\"e1\", \"ad1\", 50_000));\n        failed += check(\"lateness delays firing\", l.advanceWatermark(65_000).isEmpty());\n        failed += check(\"out-of-order click accepted\", l.process(new Click(\"e2\", \"ad1\", 5_000)));\n        failed += check(\"fires at end + lateness\", l.advanceWatermark(70_000).equals(List.of(new Result(0, \"ad1\", 2))));\n        failed += check(\"too-late click rejected\", !l.process(new Click(\"e3\", \"ad1\", 1_000)));\n        failed += check(\"late click counted\", l.lateDropped() == 1);\n        failed += check(\"watermark never moves back\", l.advanceWatermark(50_000).isEmpty() && !l.process(new Click(\"e4\", \"ad1\", 59_000)));\n        failed += check(\"late counter after regression attempt\", l.lateDropped() == 2);\n\n        // one advance can close several windows, in time order\n        Aggregator m = new Aggregator(10, 0);\n        m.process(new Click(\"p\", \"z\", 25));\n        m.process(new Click(\"q\", \"a\", 3));\n        m.process(new Click(\"r\", \"a\", 14));\n        m.process(new Click(\"s\", \"b\", 14));\n        failed += check(\"multiple windows in order\", m.advanceWatermark(30).equals(List.of(\n                new Result(0, \"a\", 1), new Result(10, \"a\", 1), new Result(10, \"b\", 1), new Result(20, \"z\", 1))));\n        failed += check(\"empty windows emit nothing\", m.advanceWatermark(1_000).isEmpty());\n\n        // reconciliation: stream (fast) vs batch (complete) results\n        List<Result> stream = List.of(new Result(0, \"ad1\", 100), new Result(0, \"ad2\", 50), new Result(60_000, \"ad1\", 7));\n        List<Result> batch  = List.of(new Result(0, \"ad1\", 100), new Result(0, \"ad2\", 52), new Result(60_000, \"ad3\", 4));\n        failed += check(\"reconcile reports mismatches and missing keys\", Aggregator.reconcile(stream, batch).equals(List.of(\n                \"0:ad2:50:52\", \"60000:ad1:7:0\", \"60000:ad3:0:4\")));\n        failed += check(\"reconcile identical\", Aggregator.reconcile(batch, batch).isEmpty());\n        failed += check(\"reconcile empty\", Aggregator.reconcile(List.of(), List.of()).isEmpty());\n\n        // large: 200,000 clicks over 100 windows, 10% retried duplicates, bounded disorder\n        Aggregator big = new Aggregator(1_000, 2_000);\n        Map<String, Long> expect = new HashMap<>();\n        long total = 0, seed = 7;\n        List<Result> out = new ArrayList<>();\n        for (int i = 0; i < 200_000; i++) {\n            seed = seed * 6364136223846793005L + 1442695040888963407L;\n            long jitter = Math.floorMod(seed >>> 20, 1_500L);           // up to 1.5 s out of order\n            long t = Math.max(0, i / 2 - jitter);                        // i/2 ms: 100 windows of 1 s\n            String ad = \"ad\" + Math.floorMod(seed >>> 40, 50L);\n            Click c = new Click(\"k\" + i, ad, t);\n            if (big.process(c)) { expect.merge((t / 1_000 * 1_000) + \":\" + ad, 1L, Long::sum); total++; }\n            if (i % 10 == 0) big.process(c);                             // retry: must not count\n            if (i % 1_000 == 999) out.addAll(big.advanceWatermark(i / 2 - 1_500));\n        }\n        out.addAll(big.advanceWatermark(Long.MAX_VALUE / 2));\n        long sum = 0;\n        boolean match = true;\n        for (Result r : out) {\n            sum += r.count();\n            if (expect.getOrDefault(r.windowStart() + \":\" + r.adId(), -1L) != r.count()) match = false;\n        }\n        failed += check(\"large: no click lost to lateness\", big.lateDropped() == 0 && total == 200_000);\n        failed += check(\"large: 20,000 retries deduplicated\", big.duplicates() == 20_000);\n        failed += check(\"large: every (window, ad) count exact\", match && sum == total && out.size() == expect.size());\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    record Click(String clickId, String adId, long eventTime) {}\n\n    record Result(long windowStart, String adId, long count) {}\n\n    /**\n     * Event-time tumbling-window click counter with dedup, allowed lateness and a watermark.\n     * A window [s, s + size) fires once, when watermark >= s + size + lateness. After that the\n     * window is closed: its clicks are late, and its dedup state is freed.\n     */\n    static final class Aggregator {\n        private final long size, lateness;\n        private long watermark = Long.MIN_VALUE;\n        private final TreeMap<Long, TreeMap<String, Long>> counts = new TreeMap<>();\n        private final Map<Long, Set<String>> seen = new HashMap<>(); // dedup state scoped to the window\n        private long late, dups;\n\n        Aggregator(long windowSize, long allowedLateness) {\n            this.size = windowSize;\n            this.lateness = allowedLateness;\n        }\n\n        private long start(long t) { return Math.floorDiv(t, size) * size; }\n\n        private boolean closed(long windowStart) {\n            return watermark != Long.MIN_VALUE && windowStart + size + lateness <= watermark;\n        }\n\n        /** True if the click was counted. */\n        boolean process(Click c) {\n            long s = start(c.eventTime());\n            if (closed(s)) { late++; return false; }\n            if (!seen.computeIfAbsent(s, k -> new HashSet<>()).add(c.clickId())) { dups++; return false; }\n            counts.computeIfAbsent(s, k -> new TreeMap<>()).merge(c.adId(), 1L, Long::sum);\n            return true;\n        }\n\n        /** Move event time forward (never back) and emit every window that is now complete. */\n        List<Result> advanceWatermark(long wm) {\n            if (wm <= watermark) return List.of();\n            watermark = wm;\n            List<Result> out = new ArrayList<>();\n            while (!counts.isEmpty() && closed(counts.firstKey())) {\n                var e = counts.pollFirstEntry();\n                for (var ad : e.getValue().entrySet()) out.add(new Result(e.getKey(), ad.getKey(), ad.getValue()));\n                seen.remove(e.getKey());\n            }\n            return out;\n        }\n\n        long lateDropped() { return late; }\n\n        long duplicates() { return dups; }\n\n        /** \"windowStart:adId:streamCount:batchCount\" for every key whose counts differ (missing = 0), sorted. */\n        static List<String> reconcile(List<Result> stream, List<Result> batch) {\n            Map<String, long[]> both = new TreeMap<>();\n            for (Result r : stream) both.computeIfAbsent(r.windowStart() + \":\" + r.adId(), k -> new long[2])[0] += r.count();\n            for (Result r : batch) both.computeIfAbsent(r.windowStart() + \":\" + r.adId(), k -> new long[2])[1] += r.count();\n            List<String> out = new ArrayList<>();\n            for (var e : both.entrySet())\n                if (e.getValue()[0] != e.getValue()[1]) out.add(e.getKey() + \":\" + e.getValue()[0] + \":\" + e.getValue()[1]);\n            return out;\n        }\n    }\n}\n",
+  "rubric": [
+   "window start uses floor division and boundary events go to the next window",
+   "watermark is monotonic",
+   "windows fire only when watermark >= end + lateness",
+   "dedup scoped to the window and freed on close",
+   "late clicks counted and dropped",
+   "results ordered by window then ad",
+   "reconcile treats missing as zero",
+   "passes the large case"
+  ]
+ },
+ "test": [
+  {
+   "q": "A click with event time 10:00:59.900 arrives at 10:03. Watermark bound is 30 s and allowed lateness 0. What happens with 1-minute windows?",
+   "options": [
+    "Counted in the 10:03 window",
+    "Counted in the 10:00 window",
+    "Dropped as late (or side-output), because the 10:00 window fired once the watermark passed 10:01:00",
+    "Counted in both windows"
+   ],
+   "answer": 2,
+   "why": "By 10:03 the watermark (max event time - 30 s) is well past 10:01, so the 10:00 window has fired and closed; the click is late. The batch path still counts it."
+  },
+  {
+   "q": "What does a watermark of 10:05:00 assert?",
+   "options": [
+    "The system expects no more events with event time before 10:05:00",
+    "All events with event time before 10:05:00 have been processed, guaranteed",
+    "The wall clock is 10:05:00",
+    "Kafka offsets up to 10:05:00 are committed"
+   ],
+   "answer": 0,
+   "why": "A watermark is a (usually heuristic) expectation of completeness in event time, not a guarantee; late events can still arrive."
+  },
+  {
+   "q": "Which mechanisms together give end-to-end exactly-once from Kafka through Flink to Kafka?",
+   "options": [
+    "Source offsets stored in Flink checkpoints",
+    "Two-phase-commit transactional sink",
+    "Consumers reading with read_committed",
+    "Committing offsets to Kafka every 5 seconds on a timer"
+   ],
+   "answer": [
+    0,
+    1,
+    2
+   ],
+   "why": "Offsets in the checkpoint keep input and state consistent; the transactional sink makes output visible only for completed checkpoints; read_committed readers ignore aborted output. Timer-based commits are separate from state and break the guarantee."
+  },
+  {
+   "q": "Why is click_id dedup needed even with a fully exactly-once pipeline?",
+   "options": [
+    "Kafka loses messages",
+    "Flink checkpoints are approximate",
+    "It improves throughput",
+    "Exactly-once covers pipeline retries, not a user or SDK sending the same click twice"
+   ],
+   "answer": 3,
+   "why": "Two copies of a click from the client are two distinct input records; the pipeline faithfully counts both unless business-level dedup removes one."
+  },
+  {
+   "q": "A hot ad is salted into 16 sub-keys. Which salt keeps dedup correct?",
+   "options": [
+    "random(0..15) per event",
+    "hash(click_id) mod 16",
+    "the id of the redirect server that logged the click",
+    "the Kafka partition number"
+   ],
+   "answer": 1,
+   "why": "Copies of the same click have the same click id, so they land on the same sub-key and meet the same dedup state. A random salt splits duplicates. A retried click can reach a different redirect server, and the Kafka partition is already ad_id-based (one partition for the whole hot ad), so neither of those spreads load while keeping duplicates together."
+  },
+  {
+   "q": "The main cost of the kappa architecture is...",
+   "options": [
+    "two codebases",
+    "no support for event time",
+    "long log retention and slow replay to recompute history",
+    "it cannot deduplicate"
+   ],
+   "answer": 2,
+   "why": "Recomputing means replaying the retained log through the stream job; lambda's cost is the duplicate batch codebase."
+  },
+  {
+   "q": "1B clicks/day, 200 bytes each, Kafka retention 7 days, replication factor 3. Roughly how much broker disk?",
+   "options": [
+    "about 140 GB",
+    "about 1.4 TB",
+    "about 4.2 TB",
+    "about 42 TB"
+   ],
+   "answer": 2,
+   "why": "200 GB/day x 7 = 1.4 TB, x 3 replicas = 4.2 TB (before compression)."
+  },
+  {
+   "q": "Why should the store be written with upserts keyed by (ad, window) rather than increments?",
+   "options": [
+    "A replayed or re-delivered result overwrites with the same value instead of adding again",
+    "Upserts are faster",
+    "Increments are not supported by OLAP stores",
+    "To save disk"
+   ],
+   "answer": 0,
+   "why": "Idempotent writes make at-least-once delivery safe; increments double count on any retry."
+  },
+  {
+   "q": "In Google's Photon, what provides the at-most-once half of exactly-once?",
+   "options": [
+    "Kafka transactions",
+    "Synchronised atomic clocks",
+    "Daily batch reconciliation",
+    "A Paxos-replicated IdRegistry where only the first commit of a click id succeeds"
+   ],
+   "answer": 3,
+   "why": "Workers retry freely (at-least-once); the IdRegistry rejects a second commit of the same id (at-most-once); together, exactly-once, even across data-centre failures."
+  },
+  {
+   "q": "One Kafka partition receives no clicks for 10 minutes and the job's watermark stops advancing. Why, and what fixes it?",
+   "options": [
+    "The watermark is the minimum over input partitions; mark idle partitions so they are excluded",
+    "Kafka is down; restart brokers",
+    "The window size is too small; use 1 hour",
+    "Dedup state is full; clear it"
+   ],
+   "answer": 0,
+   "why": "An operator's watermark is the minimum of its inputs' watermarks, so a silent partition holds it back; idleness detection excludes it until data resumes."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Event time vs processing time?",
+   "a": "<p>Event time = when the click happened (on the device or ad server); processing time = when the pipeline sees it. Billing uses event time.</p>"
+  },
+  {
+   "q": "What is a watermark?",
+   "a": "<p>The pipeline's assertion that no more events earlier than W are expected; windows ending before W (plus lateness) fire.</p>"
+  },
+  {
+   "q": "Three layers of duplicates and their fixes?",
+   "a": "<p>Client duplicates: dedup by click_id. Pipeline replays: checkpointed state plus offsets. Output re-emission: transactional sink or idempotent upserts.</p>"
+  },
+  {
+   "q": "Kafka idempotent producer mechanism?",
+   "a": "<p>Producer id plus per-partition sequence numbers; the broker drops a repeated sequence.</p>"
+  },
+  {
+   "q": "Lambda vs kappa in one line each?",
+   "a": "<p>Lambda: batch recompute plus speed layer, two codebases. Kappa: one streaming codebase, recompute by replaying the log.</p>"
+  },
+  {
+   "q": "How do you handle a hot ad key?",
+   "a": "<p>Salt into sub-keys by hash(click_id) mod N, aggregate partials, then re-key and sum.</p>"
+  },
+  {
+   "q": "Photon's IdRegistry pattern?",
+   "a": "<p>At-least-once retries plus an at-most-once commit of each id in a Paxos-replicated store gives exactly-once.</p>"
+  },
+  {
+   "q": "Why does billing read batch results?",
+   "a": "<p>Batch includes all late data and final fraud verdicts and is recomputable from raw events; stream numbers are fast but provisional.</p>"
+  }
+ ]
+}

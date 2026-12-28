@@ -1,0 +1,547 @@
+{
+ "id": "sd-scaling-vertical-vs-horizontal-v1",
+ "title": "Scaling up vs scaling out",
+ "kind": "system-design",
+ "level": "basic",
+ "category": "01-foundations",
+ "minutes": 45,
+ "learner": "cloud engineer strong in distributed storage (MapR, HDFS-style systems) and OS internals, codes Java; preparing for L5/SD3 and wants the quantitative laws (Amdahl, USL) and real-system choices behind 'just add machines'",
+ "why": "<p>When load outgrows a machine you have two moves: buy a <b>bigger machine</b> (vertical, scale up) or <b>more machines</b> (horizontal, scale out). Interviewers expect you to scale out by reflex, but the reflex is wrong more often than people admit: scale-out costs coordination, partial failures and consistency headaches, and it does not scale linearly. You need to know <b>when</b> each wins, <b>what has to change</b> in the software to scale out (state!), and <b>why adding nodes can make things slower</b>.</p>",
+ "analogy": "<p>A kitchen. Scaling up is a bigger stove with more burners for one expert chef: easy to coordinate, but there is a largest stove you can buy and if the chef is ill the kitchen closes. Scaling out is hiring more cooks with more stoves: no ceiling and nobody is irreplaceable, but they now share one fridge and one head chef calling orders, and past some number of cooks they spend more time talking than cooking.</p><p>Where it breaks: cooks can see each other; nodes cannot. A node that stops answering might be dead, slow, or partitioned, and the rest must decide without knowing which. That uncertainty, not just coordination overhead, is the real cost of scaling out.</p>",
+ "steps": [
+  {
+   "title": "Two ways to grow",
+   "body": "<p><b>Vertical</b>: more cores, RAM, faster disks and NICs in one machine. Software is unchanged; transactions, joins and locks stay local and cheap. Limits: there is a largest box (a few hundred cores, a few to tens of TB of RAM on high-end servers), price grows faster than capacity near the top, resizing usually means a restart or failover, and it is one failure domain.</p><p><b>Horizontal</b>: add nodes behind a load balancer or partition data across them. Capacity grows by adding commodity machines, failures affect a fraction of capacity, and you can grow in small steps. Costs: network hops, partial failures, distributed consistency, rebalancing, and much harder operations and debugging.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  subgraph up[\"scale up\"]\n    C1[\"clients\"] --> BIG[\"one large server: 128 cores, 2 TB RAM\"]\n  end\n  subgraph out[\"scale out\"]\n    C2[\"clients\"] --> LB[\"load balancer\"]\n    LB --> N1[\"node 1\"]\n    LB --> N2[\"node 2\"]\n    LB --> N3[\"node ...N\"]\n  end"
+   },
+   "check": {
+    "q": "A startup's single Postgres server is at 70% CPU with 400 GB of data and 2,000 writes/s, growing 30% a year. Which statements are reasonable?",
+    "options": [
+     "Moving to a larger instance buys years of headroom with no application change",
+     "Sharding now adds cross-shard query and transaction complexity that the load does not yet require",
+     "A standby replica is still needed, for availability rather than capacity",
+     "Vertical scaling is never acceptable in a system design interview",
+     "Scaling out is required because 400 GB cannot fit in one machine's RAM"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "At 30% a year, a box with 2 to 4× the CPU lasts roughly 2.5 to 5 years, with zero code change, and sharding early pays complexity for nothing yet. Availability is a separate reason for a replica. Interviewers accept vertical scaling when you justify it with numbers. Data does not have to fit in RAM, and servers with well over 400 GB of RAM exist anyway."
+   }
+  },
+  {
+   "title": "Scaling out needs statelessness",
+   "body": "<p>A load balancer can send any request to any node only if no node holds something the next request needs. So scaling out an app tier starts with <b>moving state out</b>:</p><ul><li><b>Sessions</b>: put them in a shared store (Redis, a database) or in a signed token the client carries (e.g. a JWT). <b>Sticky sessions</b> (LB pins a user to a node) are a stopgap: load becomes uneven, and a node's death loses its users' state.</li><li><b>Uploads and files</b>: to object storage, not local disk.</li><li><b>Caches</b>: local caches are fine if they are only caches; anything authoritative goes to a shared tier.</li><li><b>Scheduled jobs and singletons</b>: need leader election or a job queue, or every node runs them.</li></ul><p>Once the app tier is stateless, scaling it out is easy. The hard part moves to the <b>stateful</b> tiers: databases, caches, queues.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  U[\"user\"] --> LB[\"load balancer: any node\"]\n  LB --> A1[\"app 1 (stateless)\"]\n  LB --> A2[\"app 2 (stateless)\"]\n  A1 --> S[\"session store / signed token\"]\n  A2 --> S\n  A1 --> DB[(\"database: the stateful part\")]\n  A2 --> DB\n  A1 --> OBJ[\"object storage for files\"]"
+   },
+   "check": {
+    "q": "An app keeps login sessions in an in-memory map on each server. You put 4 servers behind a round-robin load balancer. What happens?",
+    "options": [
+     "Users appear logged out on about 3 of every 4 requests",
+     "Nothing changes, because the load balancer copies sessions between servers",
+     "Sticky sessions would hide the problem until a server restarts or is removed",
+     "Moving sessions to a shared store or a signed token fixes it without sticky sessions",
+     "The problem only appears when servers run out of memory"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "Round robin sends each request to a different server, and only one of them has the session, so roughly 3 of 4 requests miss it. Load balancers route; they do not replicate application state. Stickiness hides it until a server leaves, taking its sessions. Externalising the session (store or token) makes every server equivalent. Memory pressure is unrelated."
+   }
+  },
+  {
+   "title": "Why N machines are not N times faster",
+   "body": "<p><b>Amdahl's law</b>: if a fraction <i>s</i> of the work is serial, speedup on N workers is <code>1 / (s + (1 − s)/N)</code>, capped at 1/s. With 5% serial work you never exceed 20×.</p><p><b>Universal Scalability Law</b> (Neil Gunther) adds a second cost: <code>X(N) = λN / (1 + α(N − 1) + βN(N − 1))</code>. α is <b>contention</b> (queueing for a shared lock, a single leader, a hot row). β is <b>coherency</b> (nodes exchanging state with each other: cache invalidation, distributed locks, gossip, cross-shard transactions), which grows with N². With β &gt; 0 throughput peaks at <code>N* = √((1 − α)/β)</code> and then falls. Step through α = 0.03, β = 0.0005:</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "N=1: 1.0K",
+       "?",
+       "?",
+       "?",
+       "?",
+       "?",
+       "?"
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "N": 0
+      },
+      "state": "X(N) = 1000 N / (1 + 0.03 (N-1) + 0.0005 N (N-1))\n1 node: 1.0 K/s",
+      "note": "Baseline: one node does 1,000 requests/s."
+     },
+     {
+      "cells": [
+       "N=1: 1.0K",
+       "N=8: 6.5K",
+       "?",
+       "?",
+       "?",
+       "?",
+       "?"
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "N": 1
+      },
+      "state": "X(N) = 1000 N / (1 + 0.03 (N-1) + 0.0005 N (N-1))\n8 nodes: 6.5 K/s (81% efficient)",
+      "note": "Contention (alpha = 3%) already costs about a fifth of linear."
+     },
+     {
+      "cells": [
+       "N=1: 1.0K",
+       "N=8: 6.5K",
+       "N=16: 10.2K",
+       "?",
+       "?",
+       "?",
+       "?"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "N": 2
+      },
+      "state": "X(N) = 1000 N / (1 + 0.03 (N-1) + 0.0005 N (N-1))\n16 nodes: 10.2 K/s (64%)",
+      "note": "Doubling nodes gave only +57% throughput."
+     },
+     {
+      "cells": [
+       "N=1: 1.0K",
+       "N=8: 6.5K",
+       "N=16: 10.2K",
+       "N=32: 13.2K",
+       "?",
+       "?",
+       "?"
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "N": 3
+      },
+      "state": "X(N) = 1000 N / (1 + 0.03 (N-1) + 0.0005 N (N-1))\n32 nodes: 13.2 K/s (41%)",
+      "note": "Coherency cost (beta) grows with N squared: every node talks to every other."
+     },
+     {
+      "cells": [
+       "N=1: 1.0K",
+       "N=8: 6.5K",
+       "N=16: 10.2K",
+       "N=32: 13.2K",
+       "N=44: 13.6K",
+       "?",
+       "?"
+      ],
+      "hot": [
+       4
+      ],
+      "pointers": {
+       "N": 4
+      },
+      "state": "X(N) = 1000 N / (1 + 0.03 (N-1) + 0.0005 N (N-1))\n44 nodes: 13.6 K/s  <- peak",
+      "note": "N* = sqrt((1 - alpha) / beta) = sqrt(0.97 / 0.0005) ≈ 44."
+     },
+     {
+      "cells": [
+       "N=1: 1.0K",
+       "N=8: 6.5K",
+       "N=16: 10.2K",
+       "N=32: 13.2K",
+       "N=44: 13.6K",
+       "N=64: 13.0K",
+       "?"
+      ],
+      "hot": [
+       5
+      ],
+      "pointers": {
+       "N": 5
+      },
+      "state": "X(N) = 1000 N / (1 + 0.03 (N-1) + 0.0005 N (N-1))\n64 nodes: 13.0 K/s",
+      "note": "Retrograde: adding nodes now LOWERS throughput."
+     },
+     {
+      "cells": [
+       "N=1: 1.0K",
+       "N=8: 6.5K",
+       "N=16: 10.2K",
+       "N=32: 13.2K",
+       "N=44: 13.6K",
+       "N=64: 13.0K",
+       "N=128: 9.9K"
+      ],
+      "hot": [
+       6
+      ],
+      "pointers": {
+       "N": 6
+      },
+      "state": "X(N) = 1000 N / (1 + 0.03 (N-1) + 0.0005 N (N-1))\n128 nodes: 9.9 K/s",
+      "note": "Three times the hardware of the peak for less throughput than 16 nodes. Fix the design, not the node count."
+     }
+    ]
+   },
+   "check": {
+    "q": "You measure a system and fit α = 0.03 and β = 0.0005, peak at about 44 nodes. You need 20 K/s and one node does 1 K/s. Which actions can actually help?",
+    "options": [
+     "Removing a cross-node coordination step, which lowers β and pushes the peak to more nodes",
+     "Adding nodes beyond 44",
+     "Partitioning into independent cells that do not coordinate, each running well below its own peak",
+     "Making each node faster (raise λ), for example with better code or bigger nodes",
+     "Nothing, because the USL proves 20 K/s is unreachable on any design"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "The fitted curve peaks near 13.6 K/s, so this design cannot reach 20 K/s by adding nodes; past 44 it gets worse. Lower β moves N* = √((1 − α)/β) up and raises the peak. Independent cells each have their own small N, so their coordination costs do not compound. Raising λ scales the whole curve up. The USL describes this design's parameters, not every possible design."
+   }
+  },
+  {
+   "title": "Scaling the stateful tier",
+   "body": "<p>Data tiers scale out with three tools, in rising order of complexity:</p><ol><li><b>Caching</b>: absorb repeated reads. Cheap; costs staleness and invalidation.</li><li><b>Read replicas</b>: copy data to more nodes for reads. Writes still go to one primary; replicas lag, so read-your-writes needs routing or waiting.</li><li><b>Partitioning (sharding)</b>: split data so each node owns a subset and takes its writes. The only way to scale writes and storage past one node. Costs: choosing a key, cross-shard queries and transactions, hot shards, rebalancing (see consistent hashing).</li></ol><p>A common path: scale the database vertically as far as is comfortable, add a cache and read replicas, and shard when write throughput, storage or the blast radius of one node forces it.</p>",
+   "check": {
+    "q": "A relational database is at its write limit (writes are 60% of load) on the largest instance available. Which option addresses the bottleneck?",
+    "options": [
+     "Add five read replicas",
+     "Add a read-through cache in front of it",
+     "Partition the data by a key so writes spread over several primaries",
+     "Raise the connection pool size"
+    ],
+    "answer": [
+     2
+    ],
+    "why": "Read replicas and caches remove read load, but every write still lands on the single primary, which is the bottleneck. More connections only add contention to a saturated primary. Partitioning gives each primary a subset of the writes, which is the only option here that scales write throughput."
+   }
+  },
+  {
+   "title": "Cost and failure shape",
+   "body": "<p><b>Cost.</b> Cloud prices are close to linear within an instance family, but the very largest machines, special hardware (huge memory, licensing per socket or core for commercial databases) and the engineering cost of distribution all bend the curve. Horizontal fleets also pay for load balancers, extra network, and extra copies.</p><p><b>Failure.</b> Vertical: one big failure domain. Losing it loses 100% of capacity until failover, and failover of a huge-memory machine may need a long cache warm-up. Horizontal: failures are frequent but small. With 1,000 nodes, something is always broken, so failure handling must be automatic: health checks, retries elsewhere, re-replication.</p><p><b>Elasticity.</b> Stateless horizontal tiers can autoscale in minutes. Vertical resizing generally means a restart or a failover to a bigger replica.</p>",
+   "check": {
+    "q": "Compare one server of 64 units of capacity with 8 servers of 8 units each, both serving 40 units of load. Which statements are true?",
+    "options": [
+     "Losing the big server drops capacity to 0 until failover completes",
+     "Losing one small server leaves 56 units, still above the 40-unit load",
+     "The 8-server fleet will see fewer machine failures in total, because each machine is smaller",
+     "The single server cannot be made highly available",
+     "With 8 servers, no single failure can cause an outage of any kind"
+    ],
+    "answer": [
+     0,
+     1
+    ],
+    "why": "One box is one failure domain: capacity goes to zero until a standby takes over. 7 × 8 = 56 units remain after one small loss, above the load. More machines means more frequent failures in total, not fewer, though each one is smaller. A single server can be made highly available with a standby and failover, so 'cannot' is wrong. A bad deploy, config push or shared dependency can still take down all 8."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<ul><li><b>HDFS NameNode</b>: the namespace lives in one JVM's heap, which is vertical scaling of metadata (the data path is horizontal on DataNodes). When it hits the heap limit, HDFS adds <b>federation</b> (several independent NameNodes, each owning part of the namespace), which is horizontal partitioning bolted on.</li><li><b>MapR-FS</b> (public design): no central NameNode. Metadata is distributed in containers across the cluster and a CLDB service tracks container locations, so metadata scales out with the cluster.</li><li><b>Amazon Aurora</b>: separates compute and storage. The writer scales up (one primary instance); reads scale out with up to 15 replicas sharing the same distributed storage volume, which is replicated six ways across three availability zones.</li><li><b>Redis</b>: command execution is essentially single-threaded per instance, so one instance scales up only to about one core's work. <b>Redis Cluster</b> scales out by splitting the key space into 16,384 hash slots spread across primaries.</li><li><b>Kafka</b>: scales out through partitions; a partition is the unit of parallelism and ordering, and a single partition lives on one leader broker, so one partition is limited by one machine.</li><li><b>Spanner, CockroachDB</b>: split data into ranges that split and move automatically as they grow or get hot, making scale-out a background activity.</li></ul>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart TB\n  subgraph hdfs[\"HDFS\"]\n    NN[\"NameNode: metadata scale-UP\"] --- DN[\"DataNodes: data scale-OUT\"]\n    NN -.->|\"heap limit\"| FED[\"federation: several NameNodes\"]\n  end\n  subgraph aurora[\"Aurora\"]\n    W[\"one writer (scale up)\"] --> VOL[\"shared storage, 6 copies, 3 AZs\"]\n    R[\"up to 15 readers (scale out)\"] --> VOL\n  end\n  subgraph redis[\"Redis Cluster\"]\n    SL[\"16,384 hash slots\"] --> P1[\"primary A\"]\n    SL --> P2[\"primary B\"]\n  end"
+   },
+   "check": {
+    "q": "In which of these systems is a single key, partition or namespace still limited by one machine's capacity?",
+    "options": [
+     "A single Kafka partition",
+     "A single Redis Cluster hash slot's hottest key",
+     "The HDFS namespace of a single non-federated NameNode",
+     "Aurora's write path",
+     "None; scale-out removes every single-machine limit"
+    ],
+    "answer": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "why": "A Kafka partition has one leader broker; a Redis key lives on the one primary owning its slot; a non-federated HDFS namespace lives in one NameNode heap; Aurora has one writer instance. Scale-out spreads many keys or partitions, but each unit of ownership still sits on one machine, which is why hot keys and single-writer limits remain design concerns."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "1. Requirements",
+   "prompt": "<p>Scenario: a B2B SaaS app runs on one 32-core app server and one Postgres server. It serves 5 K requests/s at peak and must grow 20× in 18 months after a big customer signs. What do you ask before deciding how to scale?</p>",
+   "hints": [
+    "Which resource is actually the bottleneck today?",
+    "Read/write split, data size and growth, tenancy, availability target, budget, team size."
+   ],
+   "reference": "<p>Ask: current bottleneck per tier (app CPU, DB CPU, DB IOPS, locks); read:write ratio (assume 10:1); data size and growth (assume 1 TB, growing to 8 TB); tenant distribution (does the new customer dominate?); availability target (99.95%); latency target (p99 300 ms); team size and ops maturity; budget. These decide whether you can stay vertical for the database while scaling the app tier out.</p>",
+   "rubric": [
+    "asks which tier is the bottleneck",
+    "asks read/write ratio and data growth",
+    "asks about tenant skew",
+    "asks availability and ops capacity"
+   ]
+  },
+  {
+   "title": "2. Capacity estimate",
+   "prompt": "<p>Today: app server at 60% CPU for 5 K/s; DB at 50% CPU with 4.5 K reads/s and 500 writes/s. Estimate the target load and what each tier needs.</p>",
+   "hints": [
+    "20 × 5 K = 100 K/s.",
+    "Per app server capacity at 70% target: 5,000 / 0.6 × 0.7."
+   ],
+   "reference": "<p>Target 100 K/s: 90 K reads/s and 10 K writes/s at the DB if nothing is cached. App tier: one server does about 5,000 / 0.6 ≈ 8.3 K/s flat out, ≈ 5.8 K/s at 70%, so about 18 servers + 2 spare ≈ 20 (scale out; vertical cannot give 20×). DB: 20× its current load is far beyond one box: a 4× bigger box covers about 4× at best. Reads must be absorbed by a cache (say 90% hit ratio → 9 K reads/s reach the DB) and replicas; 10 K writes/s on one primary is possible for simple writes but leaves no headroom, so plan sharding by tenant.</p>",
+   "rubric": [
+    "computes 100 K/s target and split",
+    "derives per-server capacity at target utilisation",
+    "concludes app tier scales out",
+    "quantifies DB reads after cache and flags writes"
+   ]
+  },
+  {
+   "title": "3. App tier: make it stateless",
+   "prompt": "<p>List what must change in the app so any node can serve any request, and what you reject.</p>",
+   "hints": [
+    "Sessions, files, scheduled jobs, local caches."
+   ],
+   "reference": "<p>Sessions into Redis or signed tokens (reject sticky sessions as the main mechanism: uneven load and lost sessions on node death). Uploads to object storage via pre-signed URLs. Cron jobs into a job queue with a single consumer group, or leader election. Local caches kept small with short TTLs, or replaced by a shared cache. Then put the fleet behind an L7 load balancer with health checks and autoscaling on CPU or in-flight requests.</p>",
+   "rubric": [
+    "externalises sessions",
+    "moves files to object storage",
+    "handles singleton jobs",
+    "rejects sticky sessions with a reason"
+   ]
+  },
+  {
+   "title": "4. High-level design for the data tier",
+   "prompt": "<p>Decide the database path for the next 18 months: what stays vertical, what scales out, and in what order.</p>",
+   "hints": [
+    "Cheapest first: cache, replicas, bigger box; then partitioning.",
+    "Tenant is a natural partition key in B2B."
+   ],
+   "reference": "<p>Phase 1: scale the primary up one or two sizes and add a standby in another zone; add a cache for hot reads (tenant config, product catalogue) and 2 to 3 read replicas for reporting and list pages, with read-your-writes routed to the primary. Phase 2: shard by <code>tenant_id</code>, since almost all queries are within a tenant, using a directory (tenant → shard) so the big customer can get a dedicated shard and tenants can be moved. Rejected: sharding by row id (breaks tenant-local joins and transactions) and a distributed SQL migration right now (large migration risk under a deadline, though a valid long-term option).</p>",
+   "rubric": [
+    "uses cache and replicas before sharding",
+    "picks tenant_id as shard key with a reason",
+    "uses a directory or mapping to move/isolate big tenants",
+    "names a rejected alternative and why"
+   ]
+  },
+  {
+   "title": "5. Deep dive: measure where scaling stops",
+   "prompt": "<p>How would you find out, before production, how far the app tier and one shard scale, and what would you do with the result?</p>",
+   "hints": [
+    "Load test at several N and fit a curve.",
+    "Which shared resource gives α, which interaction gives β?"
+   ],
+   "reference": "<p>Load test at N = 1, 2, 4, 8, 16 nodes, record throughput at the latency SLO, fit the USL to get α (contention: a shared DB connection pool, a global lock, one hot row like a counter) and β (coherency: cache invalidation fan-out, distributed locks, chatty membership). Compute N* = √((1 − α)/β). If N* is below the target, remove the cause: replace hot counters with sharded counters, avoid global locks, batch invalidation, or split into independent cells. Re-test after each fix.</p>",
+   "rubric": [
+    "load tests at multiple N",
+    "fits α and β and computes the peak",
+    "maps α and β to concrete causes",
+    "fixes design rather than adding nodes past the peak"
+   ]
+  },
+  {
+   "title": "6. Failure handling",
+   "prompt": "<p>How do failures differ between the vertical database and the horizontal app tier, and how do you handle each?</p>",
+   "hints": [
+    "What does the user see when one app node dies? When the DB primary dies?"
+   ],
+   "reference": "<p>App tier: failures are routine. Health checks remove dead nodes within seconds, in-flight requests are retried on another node if idempotent, N+2 capacity absorbs a loss, and spreading over zones limits blast radius. Database primary: failure is rare but total. A synchronous or semi-synchronous standby with automatic failover (tens of seconds) and fencing of the old primary to prevent split brain; the app must retry and reconnect. After sharding, one shard failure affects only its tenants, which is a smaller blast radius. Resizing the primary is a planned failover to a bigger standby, not an in-place change.</p>",
+   "rubric": [
+    "health checks and retries for stateless nodes",
+    "standby with automatic failover and fencing for the DB",
+    "notes sharding shrinks blast radius",
+    "resizing done by failover"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why is 'just add more servers' not always an answer for a stateful system?",
+   "rubric": [
+    "state must be partitioned or replicated",
+    "coordination costs (USL β) grow with N",
+    "hot keys or single leaders stay single-machine",
+    "rebalancing and consistency costs"
+   ],
+   "model": "<p>Extra servers only help if work can be split among them. For stateful systems that means partitioning (with a key, rebalancing and cross-partition costs) or replication (with consistency and write amplification). Coordination grows roughly with N², so past a point throughput falls. And any single hot key, partition leader or global lock is still on one machine regardless of N.</p>"
+  },
+  {
+   "q": "When would you deliberately choose scaling up in an interview answer?",
+   "rubric": [
+    "load fits a box with headroom for years",
+    "needs strong consistency, joins, transactions",
+    "small team or early product",
+    "commercial licensing or latency reasons"
+   ],
+   "model": "<p>When the numbers show a single machine (plus a standby) has years of headroom, when the workload relies on multi-row transactions and joins that sharding would break, when the team is small and operating a distributed system would cost more than hardware, or when latency of local calls matters. Say the numbers and the exit plan: \"at 4× today we shard by tenant\".</p>"
+  },
+  {
+   "q": "What breaks if you autoscale a stateless tier aggressively in front of a database that does not scale?",
+   "rubric": [
+    "more app nodes open more DB connections",
+    "DB saturates and latency rises",
+    "higher latency triggers more scale-out (feedback loop)",
+    "needs connection pooling and limits"
+   ],
+   "model": "<p>Each new app node opens its own connection pool, so the database sees more connections and concurrent queries exactly when it is already busy. Its latency rises, app CPU and latency metrics rise too, the autoscaler adds more nodes, and the loop makes it worse. Bound it with a connection pooler (e.g. PgBouncer), per-node pool limits, autoscaling caps, and load shedding at the app tier.</p>"
+  }
+ ],
+ "test": [
+  {
+   "q": "With 10% of the work serial, what is the maximum speedup from any number of workers (Amdahl)?",
+   "options": [
+    "10×",
+    "90×",
+    "Unlimited",
+    "9×"
+   ],
+   "answer": 0,
+   "why": "Speedup is capped at 1/s = 1/0.1 = 10×."
+  },
+  {
+   "q": "In the USL, what does the β term represent?",
+   "options": [
+    "Single-node throughput",
+    "Contention for a shared resource",
+    "Coherency cost of nodes exchanging state, growing with N²",
+    "Network bandwidth"
+   ],
+   "answer": 2,
+   "why": "β multiplies N(N − 1), the number of node pairs: crosstalk such as invalidations and distributed locks. Contention is α."
+  },
+  {
+   "q": "USL with α = 0 and β = 0.0001. Approximately at what node count does throughput peak?",
+   "options": [
+    "10",
+    "100",
+    "1,000",
+    "It never peaks"
+   ],
+   "answer": 1,
+   "why": "N* = √((1 − 0)/0.0001) = √10,000 = 100."
+  },
+  {
+   "q": "Which change most directly lets an app tier scale out behind a round-robin load balancer?",
+   "options": [
+    "Bigger app servers",
+    "Sticky sessions",
+    "Moving session state to a shared store or signed token",
+    "More CPU cores per server"
+   ],
+   "answer": 2,
+   "why": "Statelessness lets any node serve any request. Stickiness is a workaround with uneven load and lost sessions on failure."
+  },
+  {
+   "q": "A database is write-bound on the largest instance. Which helps?",
+   "options": [
+    "More read replicas",
+    "Sharding writes across several primaries",
+    "A larger result cache",
+    "A CDN"
+   ],
+   "answer": 1,
+   "why": "Only partitioning spreads writes; the others reduce reads."
+  },
+  {
+   "q": "In Aurora, which part scales out and which scales up?",
+   "options": [
+    "Reads scale out with replicas; the single writer scales up",
+    "Writes scale out across up to 15 writers",
+    "Storage scales up on one disk",
+    "Both reads and writes scale only up"
+   ],
+   "answer": 0,
+   "why": "Aurora has one writer instance and up to 15 read replicas over a shared, distributed storage volume."
+  },
+  {
+   "q": "Why did HDFS need federation?",
+   "options": [
+    "DataNodes could not store enough blocks",
+    "Clients could not reach DataNodes",
+    "Replication factor was too high",
+    "The single NameNode heap limits how many files and blocks the namespace can hold"
+   ],
+   "answer": 3,
+   "why": "All namespace metadata lives in one NameNode heap; federation splits the namespace across several NameNodes."
+  },
+  {
+   "q": "A fleet of 8 nodes with 8 units each serves 40 units. One node fails. Remaining capacity?",
+   "options": [
+    "40",
+    "56",
+    "64",
+    "48"
+   ],
+   "answer": 1,
+   "why": "7 × 8 = 56, still above the 40-unit load."
+  },
+  {
+   "q": "Measured throughput goes from 13.6 K/s at 44 nodes to 13.0 K/s at 64 nodes. The best next step is to:",
+   "options": [
+    "Add 64 more nodes",
+    "Buy faster disks only",
+    "Find and remove the coordination or contention cause, or split into independent cells",
+    "Lower the load balancer timeout"
+   ],
+   "answer": 2,
+   "why": "That is the retrograde region of the USL: more nodes reduce throughput. Reduce β or α, or cut N per coordination group."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Vertical vs horizontal in one line each?",
+   "a": "<p>Up: bigger box, simple, capped, one failure domain. Out: more boxes, uncapped and resilient, but coordination and partial failures.</p>"
+  },
+  {
+   "q": "Amdahl's law?",
+   "a": "<p>Speedup = 1 / (s + (1 − s)/N), capped at 1/s.</p>"
+  },
+  {
+   "q": "USL and its peak?",
+   "a": "<p>X(N) = λN / (1 + α(N − 1) + βN(N − 1)); peak at N* = √((1 − α)/β). α contention, β coherency.</p>"
+  },
+  {
+   "q": "What must an app tier lose before it scales out?",
+   "a": "<p>Local state: sessions, files, singleton jobs, authoritative local caches.</p>"
+  },
+  {
+   "q": "Order of tools for a data tier?",
+   "a": "<p>Scale up + standby, cache, read replicas, then shard (only sharding scales writes).</p>"
+  },
+  {
+   "q": "Which real systems keep a single-machine limit per unit?",
+   "a": "<p>Kafka partition leader, Redis key's owning primary, HDFS NameNode heap, Aurora writer.</p>"
+  },
+  {
+   "q": "Why can autoscaling the app tier hurt the database?",
+   "a": "<p>More nodes, more connections and queries; DB latency rises; autoscaler adds more nodes. Cap pools and use a pooler.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build a small capacity planner in <code>Scaling</code>: <b>Amdahl</b> speedup, <b>USL</b> throughput, the integer <b>peak node count</b>, the <b>smallest N</b> reaching a target (or -1 when the curve never gets there), and a <b>plan</b> that compares a highly-available vertical option (cheapest box that fits, bought twice) with a horizontal one (N nodes plus a spare). Needs Java 17+ (records).</p>",
+  "filename": "ScalingPlanner.java",
+  "run": "java ScalingPlanner.java",
+  "rubric": [
+   "usl returns 0 for n = 0 and λ for n = 1",
+   "peakNodes compares floor and ceil of √((1 − α)/β) and returns -1 when β = 0",
+   "minNodes returns -1 when target exceeds the peak or maxNodes",
+   "plan doubles the vertical cost for a standby and adds one spare node horizontally",
+   "plan prefers vertical on ties and handles an empty catalog"
+  ],
+  "starter": "import java.util.*;\nimport java.util.function.Supplier;\n\npublic class ScalingPlanner {\n\n    public static void main(String[] args) {\n        // Amdahl: a fixed serial fraction caps speedup at 1/s.\n        check(\"amdahl n=1 is 1x\", () -> f(Scaling.amdahl(0.05, 1)), \"1.000\");\n        check(\"amdahl no serial part is linear\", () -> f(Scaling.amdahl(0.0, 16)), \"16.000\");\n        check(\"amdahl 5% serial, 16 cores\", () -> f(Scaling.amdahl(0.05, 16)), \"9.143\");\n        check(\"amdahl 5% serial, 1000 cores is still under 20x\", () -> f(Scaling.amdahl(0.05, 1_000)), \"19.627\");\n\n        // USL: X(N) = lambda*N / (1 + alpha(N-1) + beta*N(N-1)).\n        check(\"usl n=1 equals single-node throughput\", () -> f(Scaling.usl(1, 1_000, 0.03, 0.0005)), \"1000.000\");\n        check(\"usl linear when alpha=beta=0\", () -> f(Scaling.usl(10, 1_000, 0, 0)), \"10000.000\");\n        check(\"usl n=8\", () -> f(Scaling.usl(8, 1_000, 0.03, 0.0005)), \"6462.036\");\n        check(\"usl n=0 is 0\", () -> f(Scaling.usl(0, 1_000, 0.03, 0.0005)), \"0.000\");\n        check(\"usl peak node count\", () -> Scaling.peakNodes(0.03, 0.0005), 44);\n        check(\"usl no coherency cost means no peak\", () -> Scaling.peakNodes(0.03, 0.0), -1);\n        check(\"usl peak with tiny beta\", () -> Scaling.peakNodes(0.0, 0.0001), 100);\n        check(\"usl is retrograde past the peak\",\n              () -> Scaling.usl(88, 1_000, 0.03, 0.0005) < Scaling.usl(44, 1_000, 0.03, 0.0005), true);\n\n        // Smallest N reaching a target, or -1 when the curve never gets there.\n        check(\"min nodes for 10k\", () -> Scaling.minNodes(10_000, 1_000, 0.03, 0.0005, 1_000), 16);\n        check(\"min nodes for exactly one node's worth\", () -> Scaling.minNodes(1_000, 1_000, 0.03, 0.0005, 1_000), 1);\n        check(\"min nodes for zero target\", () -> Scaling.minNodes(0, 1_000, 0.03, 0.0005, 1_000), 0);\n        check(\"target above the USL peak is impossible\", () -> Scaling.minNodes(20_000, 1_000, 0.03, 0.0005, 1_000), -1);\n        check(\"respects maxNodes\", () -> Scaling.minNodes(10_000, 1_000, 0.03, 0.0005, 10), -1);\n\n        // Up vs out, both highly available: vertical = primary + standby; horizontal = N + 1 spare.\n        List<Scaling.Box> catalog = List.of(\n            new Scaling.Box(\"m-large\", 4_000, 1.0),\n            new Scaling.Box(\"m-xlarge\", 8_000, 2.2),\n            new Scaling.Box(\"m-metal\", 16_000, 5.0));\n        check(\"small target: one big box + standby is cheaper\",\n              () -> Scaling.plan(3_000, catalog, 1_000, 0.03, 0.0005, 0.5), \"vertical m-large 2.00\");\n        check(\"tie prefers vertical (simpler to run)\",\n              () -> Scaling.plan(4_000, List.of(new Scaling.Box(\"x\", 4_000, 1.0)), 1_000, 0.0, 0.0, 0.4), \"vertical x 2.00\");\n        check(\"mid target: out is cheaper\",\n              () -> Scaling.plan(10_000, catalog, 1_000, 0.03, 0.0005, 0.3), \"horizontal 17 5.10\");\n        check(\"beyond the biggest box: only out works\",\n              () -> Scaling.plan(17_000, catalog, 2_000, 0.03, 0.0005, 0.3), \"horizontal 13 3.90\");\n        check(\"neither can reach it\",\n              () -> Scaling.plan(50_000, catalog, 1_000, 0.03, 0.0005, 0.3), \"impossible\");\n        check(\"empty catalog falls back to out\",\n              () -> Scaling.plan(3_000, List.of(), 1_000, 0.03, 0.0005, 0.3), \"horizontal 5 1.50\");\n        if (failed > 0) { System.out.println(failed + \" test(s) failed\"); System.exit(1); }\n        System.out.println(\"all tests passed\");\n    }\n\n    static String f(double v) { return String.format(Locale.ROOT, \"%.3f\", v); }\n\n    static int failed = 0;\n\n    static void check(String name, Supplier<Object> actual, Object expected) {\n        Object got;\n        try { got = actual.get(); }\n        catch (RuntimeException e) { got = \"threw \" + e.getClass().getSimpleName(); }\n        if (Objects.equals(got, expected)) System.out.println(\"PASS \" + name);\n        else { failed++; System.out.println(\"FAIL \" + name + \": expected \" + expected + \", got \" + got); }\n    }\n}\n\nclass Scaling {\n    record Box(String name, double capacity, double cost) {}\n\n    /** Amdahl's law: speedup on n workers when a fraction `serial` cannot be parallelised. */\n    static double amdahl(double serial, int n) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** Universal Scalability Law throughput for n nodes. n = 0 gives 0. */\n    static double usl(int n, double lambda, double alpha, double beta) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** Integer node count with the highest USL throughput: compare floor and ceil of sqrt((1-alpha)/beta).\n     *  Return -1 when beta == 0 (the curve never turns down). */\n    static int peakNodes(double alpha, double beta) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** Smallest n in [0, maxNodes] with usl(n) >= target, or -1 if none. */\n    static int minNodes(double target, double lambda, double alpha, double beta, int maxNodes) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** Cheapest highly-available plan for `target` throughput.\n     *  vertical: cheapest catalog box with capacity >= target, bought twice (primary + standby).\n     *  horizontal: minNodes(...) nodes (searching up to 10,000) plus one spare, each costing nodeCost.\n     *  Return \"vertical NAME COST\", \"horizontal N COST\" (COST with 2 decimals, Locale.ROOT),\n     *  or \"impossible\". On equal cost prefer vertical. */\n    static String plan(double target, List<Box> catalog, double nodeLambda, double alpha, double beta, double nodeCost) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.Supplier;\n\npublic class ScalingPlanner {\n\n    public static void main(String[] args) {\n        // Amdahl: a fixed serial fraction caps speedup at 1/s.\n        check(\"amdahl n=1 is 1x\", () -> f(Scaling.amdahl(0.05, 1)), \"1.000\");\n        check(\"amdahl no serial part is linear\", () -> f(Scaling.amdahl(0.0, 16)), \"16.000\");\n        check(\"amdahl 5% serial, 16 cores\", () -> f(Scaling.amdahl(0.05, 16)), \"9.143\");\n        check(\"amdahl 5% serial, 1000 cores is still under 20x\", () -> f(Scaling.amdahl(0.05, 1_000)), \"19.627\");\n\n        // USL: X(N) = lambda*N / (1 + alpha(N-1) + beta*N(N-1)).\n        check(\"usl n=1 equals single-node throughput\", () -> f(Scaling.usl(1, 1_000, 0.03, 0.0005)), \"1000.000\");\n        check(\"usl linear when alpha=beta=0\", () -> f(Scaling.usl(10, 1_000, 0, 0)), \"10000.000\");\n        check(\"usl n=8\", () -> f(Scaling.usl(8, 1_000, 0.03, 0.0005)), \"6462.036\");\n        check(\"usl n=0 is 0\", () -> f(Scaling.usl(0, 1_000, 0.03, 0.0005)), \"0.000\");\n        check(\"usl peak node count\", () -> Scaling.peakNodes(0.03, 0.0005), 44);\n        check(\"usl no coherency cost means no peak\", () -> Scaling.peakNodes(0.03, 0.0), -1);\n        check(\"usl peak with tiny beta\", () -> Scaling.peakNodes(0.0, 0.0001), 100);\n        check(\"usl is retrograde past the peak\",\n              () -> Scaling.usl(88, 1_000, 0.03, 0.0005) < Scaling.usl(44, 1_000, 0.03, 0.0005), true);\n\n        // Smallest N reaching a target, or -1 when the curve never gets there.\n        check(\"min nodes for 10k\", () -> Scaling.minNodes(10_000, 1_000, 0.03, 0.0005, 1_000), 16);\n        check(\"min nodes for exactly one node's worth\", () -> Scaling.minNodes(1_000, 1_000, 0.03, 0.0005, 1_000), 1);\n        check(\"min nodes for zero target\", () -> Scaling.minNodes(0, 1_000, 0.03, 0.0005, 1_000), 0);\n        check(\"target above the USL peak is impossible\", () -> Scaling.minNodes(20_000, 1_000, 0.03, 0.0005, 1_000), -1);\n        check(\"respects maxNodes\", () -> Scaling.minNodes(10_000, 1_000, 0.03, 0.0005, 10), -1);\n\n        // Up vs out, both highly available: vertical = primary + standby; horizontal = N + 1 spare.\n        List<Scaling.Box> catalog = List.of(\n            new Scaling.Box(\"m-large\", 4_000, 1.0),\n            new Scaling.Box(\"m-xlarge\", 8_000, 2.2),\n            new Scaling.Box(\"m-metal\", 16_000, 5.0));\n        check(\"small target: one big box + standby is cheaper\",\n              () -> Scaling.plan(3_000, catalog, 1_000, 0.03, 0.0005, 0.5), \"vertical m-large 2.00\");\n        check(\"tie prefers vertical (simpler to run)\",\n              () -> Scaling.plan(4_000, List.of(new Scaling.Box(\"x\", 4_000, 1.0)), 1_000, 0.0, 0.0, 0.4), \"vertical x 2.00\");\n        check(\"mid target: out is cheaper\",\n              () -> Scaling.plan(10_000, catalog, 1_000, 0.03, 0.0005, 0.3), \"horizontal 17 5.10\");\n        check(\"beyond the biggest box: only out works\",\n              () -> Scaling.plan(17_000, catalog, 2_000, 0.03, 0.0005, 0.3), \"horizontal 13 3.90\");\n        check(\"neither can reach it\",\n              () -> Scaling.plan(50_000, catalog, 1_000, 0.03, 0.0005, 0.3), \"impossible\");\n        check(\"empty catalog falls back to out\",\n              () -> Scaling.plan(3_000, List.of(), 1_000, 0.03, 0.0005, 0.3), \"horizontal 5 1.50\");\n        if (failed > 0) { System.out.println(failed + \" test(s) failed\"); System.exit(1); }\n        System.out.println(\"all tests passed\");\n    }\n\n    static String f(double v) { return String.format(Locale.ROOT, \"%.3f\", v); }\n\n    static int failed = 0;\n\n    static void check(String name, Supplier<Object> actual, Object expected) {\n        Object got;\n        try { got = actual.get(); }\n        catch (RuntimeException e) { got = \"threw \" + e.getClass().getSimpleName(); }\n        if (Objects.equals(got, expected)) System.out.println(\"PASS \" + name);\n        else { failed++; System.out.println(\"FAIL \" + name + \": expected \" + expected + \", got \" + got); }\n    }\n}\n\nclass Scaling {\n    record Box(String name, double capacity, double cost) {}\n\n    /** Amdahl's law: speedup on n workers when a fraction `serial` cannot be parallelised. */\n    static double amdahl(double serial, int n) {\n        return 1.0 / (serial + (1 - serial) / n);\n    }\n\n    /** Universal Scalability Law throughput for n nodes. n = 0 gives 0. */\n    static double usl(int n, double lambda, double alpha, double beta) {\n        if (n <= 0) return 0;\n        return lambda * n / (1 + alpha * (n - 1) + beta * (double) n * (n - 1));\n    }\n\n    /** Integer node count with the highest USL throughput: compare floor and ceil of sqrt((1-alpha)/beta).\n     *  Return -1 when beta == 0 (the curve never turns down). */\n    static int peakNodes(double alpha, double beta) {\n        if (beta <= 0) return -1;\n        double nStar = Math.sqrt((1 - alpha) / beta);\n        int lo = Math.max(1, (int) Math.floor(nStar)), hi = Math.max(1, (int) Math.ceil(nStar));\n        return usl(lo, 1, alpha, beta) >= usl(hi, 1, alpha, beta) ? lo : hi;\n    }\n\n    /** Smallest n in [0, maxNodes] with usl(n) >= target, or -1 if none. */\n    static int minNodes(double target, double lambda, double alpha, double beta, int maxNodes) {\n        if (target <= 0) return 0;\n        for (int n = 1; n <= maxNodes; n++) {\n            if (usl(n, lambda, alpha, beta) >= target - 1e-9) return n;\n        }\n        return -1;\n    }\n\n    /** Cheapest highly-available plan for `target` throughput.\n     *  vertical: cheapest catalog box with capacity >= target, bought twice (primary + standby).\n     *  horizontal: minNodes(...) nodes (searching up to 10,000) plus one spare, each costing nodeCost.\n     *  Return \"vertical NAME COST\", \"horizontal N COST\" (COST with 2 decimals, Locale.ROOT),\n     *  or \"impossible\". On equal cost prefer vertical. */\n    static String plan(double target, List<Box> catalog, double nodeLambda, double alpha, double beta, double nodeCost) {\n        Box best = null;\n        for (Box b : catalog) {\n            if (b.capacity() >= target && (best == null || b.cost() < best.cost())) best = b;\n        }\n        double vCost = best == null ? Double.POSITIVE_INFINITY : 2 * best.cost();\n        int n = minNodes(target, nodeLambda, alpha, beta, 10_000);\n        double hCost = n < 0 ? Double.POSITIVE_INFINITY : (n + 1) * nodeCost;\n        if (best == null && n < 0) return \"impossible\";\n        if (vCost <= hCost + 1e-9) return String.format(Locale.ROOT, \"vertical %s %.2f\", best.name(), vCost);\n        return String.format(Locale.ROOT, \"horizontal %d %.2f\", n + 1, hCost);\n    }\n}\n"
+ }
+}

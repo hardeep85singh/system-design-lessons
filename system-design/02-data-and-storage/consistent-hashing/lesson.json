@@ -1,0 +1,496 @@
+{
+ "id": "sd-consistent-hashing-v1",
+ "title": "Consistent hashing: sharding that survives change",
+ "kind": "system-design",
+ "minutes": 50,
+ "learner": "cloud engineer (MapR team), strong in distributed systems and storage, new to consistent hashing, preparing for L4/L5 design rounds, codes Java",
+ "why": "<p>You have a cache or key-value store spread over N servers. Every client needs to answer one question with no central lookup: <b>which server holds key k?</b></p><p>The obvious answer, <code>hash(k) % N</code>, works perfectly until N changes. Add one server and almost every key suddenly maps somewhere else. For a cache that means a near-total miss storm hitting your database at once. For a store it means moving almost all your data across the network. Consistent hashing makes a change in N move only about <b>1/N</b> of the keys.</p>",
+ "analogy": "<p>Picture a circular running track with water stations placed around it. Every runner (a key) starts at their own spot and drinks at the <b>first station they reach going clockwise</b>. Open a new station, and only the runners between it and the station before it change where they drink; everyone else is unaffected. Close a station and its runners just jog on to the next one.</p><p>Where it breaks down: stations dropped at random spots leave some stretches of track much longer than others, so some stations get mobbed. Fixing that is what virtual nodes are for (step 4). Also, a real store keeps copies at several stations, not one.</p>",
+ "steps": [
+  {
+   "title": "The naive scheme: hash mod N",
+   "body": "<p>Route key k to server <code>hash(k) % N</code>. Lookup is O(1), stateless and the spread is even. The problem is what <code>% N</code> means: the owner depends on N itself.</p><p>A key stays put when N goes from 4 to 5 only if <code>h % 4 == h % 5</code>. Over a block of 20 consecutive hash values (lcm of 4 and 5), that happens only for h = 0, 1, 2, 3.</p><pre>h      : 0 1 2 3 4 5 6 7 8 ...\nh % 4  : 0 1 2 3 0 1 2 3 0 ...\nh % 5  : 0 1 2 3 4 0 1 2 3 ...\n          same    ^ differ from here</pre>",
+   "check": {
+    "q": "A cache cluster grows from 4 to 5 servers using hash(k) % N. Which statements are true?",
+    "options": [
+     "About 80% of keys now map to a different server",
+     "Only the new server's 1/5 share of keys moves",
+     "A key keeps its server only when h % 4 == h % 5",
+     "In a cache-aside setup, the moved keys become misses that hit the database at about the same time",
+     "Switching to a better hash such as Murmur3 would cut the number of keys that move"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "Only 4 of every 20 hash values give the same result under %4 and %5, so about 80% move (N/(N+1) in general), and each moved key is a cache miss. The 1/5 figure is the ideal, which consistent hashing reaches. Hash quality doesn't help: the movement comes from % N itself, not from the hash."
+   }
+  },
+  {
+   "title": "The ring: hash servers and keys into the same space",
+   "body": "<p>Take a hash with a fixed output range, say 0 to 2<sup>64</sup>-1, and bend that range into a circle. Hash each <b>server</b> (its name or IP) to a point on the circle. Hash each <b>key</b> to a point too. A key belongs to the first server at or after it, going clockwise; past the top it wraps to the smallest point.</p><p>The key insight: a key's owner depends only on its neighbours on the ring, not on how many servers exist. N no longer appears in the formula.</p><p>The trace uses a tiny 0 to 99 ring: servers A=10, B=35, C=60, D=85.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       10,
+       35,
+       60,
+       85
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "ring positions: A=10  B=35  C=60  D=85",
+      "note": "Four servers hashed onto a 0..99 ring, kept in sorted order."
+     },
+     {
+      "cells": [
+       10,
+       35,
+       60,
+       85
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "k42": 2
+      },
+      "state": "hash(k42) = 42\nfirst point >= 42 is 60",
+      "note": "k42 goes to C. That is a 'ceiling' search in a sorted structure."
+     },
+     {
+      "cells": [
+       10,
+       35,
+       60,
+       85
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "k60": 2
+      },
+      "state": "hash(k60) = 60\nfirst point >= 60 is 60",
+      "note": "An exact hit belongs to that server: ownership arcs are (previous, self]."
+     },
+     {
+      "cells": [
+       10,
+       35,
+       60,
+       85
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "k90": 0
+      },
+      "state": "hash(k90) = 90\nno point >= 90  -> wrap",
+      "note": "Nothing clockwise before the top, so wrap to the smallest point: A owns (85, 99] and [0, 10]."
+     }
+    ]
+   },
+   "check": {
+    "q": "Ring 0..99 with A=10, B=35, C=60, D=85. Which key hashes does C own?",
+    "options": [
+     "35",
+     "36",
+     "59",
+     "60",
+     "61"
+    ],
+    "answer": [
+     1,
+     2,
+     3
+    ],
+    "why": "C owns the arc (35, 60]: just past B, up to and including its own point. 35 is B's exact point, so B owns it. 61 is past C, so it goes on to D. 'Nearest server' thinking gets 35 and 61 wrong."
+   }
+  },
+  {
+   "title": "Why change is now cheap",
+   "body": "<p>Add server E at position 50. It lands inside C's arc (35, 60]. Keys in (35, 50] now meet E first; keys in (50, 60] still go to C. <b>Every other server's keys are untouched.</b></p><p>Remove a server, and its arc merges into its clockwise successor. Again only one arc of keys moves.</p><p>With N servers evenly spread, one change moves about <b>K/N keys</b> (K = total keys), the minimum possible, since the new server must receive its fair share from somewhere.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n subgraph Before\n A1[\"A @10\"] --> B1[\"B @35\"] --> C1[\"C @60 owns 36..60\"] --> D1[\"D @85\"] --> A1\n end\n subgraph After\n A2[\"A @10\"] --> B2[\"B @35\"] --> E2[\"E @50 owns 36..50\"] --> C2[\"C @60 owns 51..60\"] --> D2[\"D @85\"] --> A2\n end\n Before -. \"add E: only 36..50 moves, C to E\" .-> After"
+   },
+   "check": {
+    "q": "On the plain ring (A=10, B=35, C=60, D=85, one point each), server B crashes. Which statements are true?",
+    "options": [
+     "B's keys are spread evenly over A, C and D",
+     "Every key is rehashed, because N went from 4 to 3",
+     "All of B's keys go to C",
+     "Keys owned by A and D don't move",
+     "If the arcs were similar in size, C's load roughly doubles"
+    ],
+    "answer": [
+     2,
+     3,
+     4
+    ],
+    "why": "B's arc (10, 35] merges into its clockwise successor, C, so C takes all of it and its load roughly doubles. No other arc changes, and N never appears in the ring's rule. That single-neighbour hot spot is why the next step introduces virtual nodes."
+   }
+  },
+  {
+   "title": "Uneven arcs and virtual nodes",
+   "body": "<p>With one random point per server the arcs are wildly unequal. With N servers, the largest arc is typically around <b>log N</b> times the average; with 10 servers one may own 2 to 3x its fair share. And as you just saw, a failure dumps everything on one neighbour.</p><p><b>Virtual nodes (vnodes)</b>: give each physical server V points, by hashing <code>\"nodeA#0\"</code>, <code>\"nodeA#1\"</code>, ... Each server now owns many small arcs scattered round the ring. Load becomes a sum of many small random pieces, so it evens out (the spread shrinks roughly like 1/sqrt(V)). When a server dies, its small arcs fall to many different successors, so the load spreads across the cluster instead of hitting one neighbour.</p><p>Bonus: <b>weighting</b>. A server with twice the RAM gets twice as many vnodes.</p><p>Real numbers: Cassandra calls these tokens. Its <code>num_tokens</code> default dropped from 256 to 16 in 4.0, because more tokens per node means each node shares data with more peers, which hurts availability and makes repair and streaming heavier. So V is a trade-off, not 'more is better'.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n subgraph Ring_with_vnodes\n a0[\"A#0\"] --> b0[\"B#0\"] --> c0[\"C#0\"] --> a1[\"A#1\"] --> c1[\"C#1\"] --> b1[\"B#1\"] --> a2[\"A#2\"] --> b2[\"B#2\"] --> c2[\"C#2\"] --> a0\n end\n X[\"A dies\"] -.-> N1[\"A#0 arc to B#0\"]\n X -.-> N2[\"A#1 arc to C#1\"]\n X -.-> N3[\"A#2 arc to B#2\"]"
+   },
+   "check": {
+    "q": "Each physical server now gets V virtual nodes on the ring. Which statements are true?",
+    "options": [
+     "Load per server evens out as V grows",
+     "When a server dies, its keys spread across many servers instead of one",
+     "Replicating to the next 3 points clockwise always puts the copies on 3 different machines",
+     "A server with twice the RAM can be given twice as many vnodes",
+     "A higher V is always better, so production systems use thousands"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Many small arcs per server average out (the spread shrinks roughly like 1/sqrt(V)), a dead server's arcs fall to many different successors, and the vnode count gives you weighting. Consecutive points can belong to the same machine, so replica walks must skip repeats. V has costs too: Cassandra lowered its default from 256 to 16 because each node ends up sharing replicas with more peers."
+   }
+  },
+  {
+   "title": "Under the hood: lookup, hashing and membership",
+   "body": "<p><b>Data structure.</b> Store the ring as a sorted map from position to server: Java <code>TreeMap&lt;Long, String&gt;</code> with <code>ceilingEntry(h)</code>, or a sorted array with binary search (more cache-friendly, a natural fit in Go or C++). Lookup is O(log(N·V)). 100 servers × 200 vnodes = 20,000 entries, about 15 comparisons: nothing next to a network hop.</p><p><b>Hash choice.</b> You need even spread, not cryptographic strength: Murmur3 (Cassandra's default partitioner), xxHash, or MD5 in older systems. Do not use Java's <code>Integer.hashCode()</code>, which returns the value itself, so sequential IDs land in one tight clump.</p><p><b>Membership is the real hard part.</b> The ring only works if every client has the <i>same</i> view of it. If client 1 knows about server E and client 2 doesn't, they route the same key to different servers and you get stale reads. Options: a coordination service (ZooKeeper or etcd) holding the member list, gossip (Dynamo, Cassandra), or a routing proxy so clients don't hold the ring at all.</p>",
+   "check": {
+    "q": "During a rollout, half your app servers have a ring that includes the new node and half don't (cache-aside). Which outcomes are likely?",
+    "options": [
+     "Lookups slow down to O(n)",
+     "The same key can end up cached on two different servers",
+     "Some reads return stale values after another client updates the key",
+     "The new node gets no traffic until every client upgrades",
+     "A versioned member list (ZooKeeper or etcd) or a routing proxy prevents this"
+    ],
+    "answer": [
+     1,
+     2,
+     4
+    ],
+    "why": "The ring maths stays fast. The trouble is disagreement: clients on the old ring write to or invalidate the old owner, while clients on the new ring read the new owner, so you get duplicate copies and stale reads. The new node does get traffic, from the half that know about it. Agreeing on membership through one versioned source, or hiding the ring behind a proxy, prevents the split."
+   }
+  },
+  {
+   "title": "Limits, alternatives and when not to hash",
+   "body": "<ul><li><b>Hot keys.</b> Consistent hashing balances <i>keys</i>, not <i>traffic</i>. One celebrity key still hits one server. Fix with replication of hot keys, a local cache tier, or key splitting.</li><li><b>Bounded loads</b> (Mirrokni, Thorup, Zadimoghaddam, Google): give each server a cap of about (1+ε) × average load and let a key that finds its server full continue clockwise. Google used it in Cloud Pub/Sub; Vimeo built it into HAProxy.</li><li><b>Rendezvous (HRW) hashing</b>: score every server with hash(key, server) and pick the highest. No ring and no vnodes, but O(N) per lookup.</li><li><b>Jump consistent hash</b> (Google, 2014): tiny memory, near-perfect balance, but servers are numbered 0..N-1 and you can only add or remove at the end, so it suits shards rather than arbitrary machines.</li><li><b>No hashing at all: a directory.</b> HDFS's NameNode and MapR's CLDB keep a map from blocks or containers to their locations. That costs a metadata service but lets the system place data by rack, capacity and load, and move it on purpose. Hashing wins when there are huge numbers of small keys and you want no lookup service in the path.</li></ul><p>(The MapR point reflects public documentation that the CLDB tracks container locations; internal placement policy details aren't covered here.)</p>",
+   "check": {
+    "q": "Which of these workloads is a better fit for a directory or metadata service (HDFS NameNode or MapR CLDB style) than for consistent hashing?",
+    "options": [
+     "Billions of small session keys in a cache fleet, with no lookup service in the request path",
+     "A CDN edge choosing which cache server holds a URL",
+     "A few thousand 256 MB chunks whose placement must follow rack layout and disk fill level",
+     "Sticky routing of user sessions to app servers behind a load balancer",
+     "Membership changes every few seconds and every client must route without a network call"
+    ],
+    "answer": [
+     2
+    ],
+    "why": "A small number of large objects with policy-driven placement is the directory's sweet spot: the map is cheap to keep and lets the system place and move data on purpose. Every other case has huge numbers of small keys or needs routing with no lookup service in the path, which is where hashing wins. Only one option is right here, so don't assume every question has several."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "1. Requirements",
+   "prompt": "<p>Interview prompt: <b>\"Design the sharding layer for a distributed in-memory cache, like a Memcached fleet.\"</b> Before drawing anything, list the functional and non-functional requirements you would confirm with the interviewer.</p>",
+   "hints": [
+    "Functional: what operations? Is it a cache (losing data is OK) or a store?",
+    "Non-functional: scale, latency, what happens when a node joins or dies, hot keys.",
+    "Ask whether servers are identical hardware, and whether clients may hold routing logic."
+   ],
+   "reference": "<p><b>Functional:</b> get(k), set(k, v, ttl), delete(k). Cache semantics: a miss falls back to the DB, so losing a node loses only warmth, not data.</p><p><b>Non-functional:</b> p99 under ~1 ms within a DC; add or remove nodes with no downtime and minimal miss storms (the reason we're here); survive node failure; roughly even memory and QPS per node; possibly mixed hardware sizes.</p><p><b>Out of scope (say so):</b> strong consistency, cross-region replication.</p>",
+   "rubric": [
+    "distinguishes cache from durable store",
+    "names elastic scaling with minimal remapping as a requirement",
+    "mentions failure handling",
+    "mentions load balance or hot keys",
+    "states something out of scope"
+   ]
+  },
+  {
+   "title": "2. Capacity estimate",
+   "prompt": "<p>Assume 1 billion keys, average value 1 KB, 1 million reads/s at peak, and servers with 64 GB RAM. How many cache servers do you need? Show the arithmetic and say which resource decides it.</p>",
+   "hints": [
+    "Data size = keys × size. Don't forget per-item overhead.",
+    "Leave headroom: you can't fill 64 GB with data; maybe 50 GB usable.",
+    "Check QPS too: if one node does ~100k gets/s, how many nodes does throughput need? Take the larger of memory and throughput."
+   ],
+   "reference": "<p><b>Memory:</b> 10<sup>9</sup> × 1 KB = 1 TB raw; with ~20% key and metadata overhead ≈ 1.2 TB. At ~50 GB usable per node: 1200 / 50 = <b>24 nodes</b>.</p><p><b>Throughput:</b> 10<sup>6</sup> reads/s ÷ ~100k/node = 10 nodes.</p><p>Memory decides: ~24 nodes, round to <b>~30</b> for failure headroom (losing one node must not overflow its neighbours). With 2 replicas for hot data, double that.</p><p>Why it matters for hashing: one node is ~1/30 of the keyspace, so adding a node with consistent hashing moves ~3% of keys; with % N it would move ~97%.</p>",
+   "rubric": [
+    "computes ~1 TB raw data",
+    "includes overhead or headroom",
+    "checks throughput as well as memory",
+    "identifies memory as the binding constraint",
+    "connects node count to the fraction of keys moved on change"
+   ]
+  },
+  {
+   "title": "3. API and data model of the ring",
+   "prompt": "<p>Define the interface of the routing component and the data structure behind it. What does it store, and what does each operation cost?</p>",
+   "hints": [
+    "Operations: add a node, remove a node, find the owner, find R replicas.",
+    "Which Java structure gives 'smallest key ≥ h' in log time?",
+    "Where do vnodes appear in the data model?"
+   ],
+   "reference": "<pre>addNode(String node)          // places V points: hash(node#0..V-1)\nremoveNode(String node)\nString getNode(String key)     // ceiling(hash(key)), wrap to first\nList&lt;String&gt; getNodes(key, r)  // walk clockwise, r distinct nodes</pre><p>Storage: <code>TreeMap&lt;Long, String&gt;</code> position → physical node, plus a set of members. getNode is O(log(N·V)); add/remove is O(V log(N·V)). The <b>rejected alternative</b>: a sorted array is faster to search but O(N·V) to update; fine if membership rarely changes (and it often is the better choice then).</p>",
+   "rubric": [
+    "includes getNode and replica lookup",
+    "uses a sorted map or sorted array with ceiling/binary search",
+    "explains wrap-around",
+    "gives O(log(N·V)) lookup",
+    "names an alternative structure and its trade-off"
+   ]
+  },
+  {
+   "title": "4. High-level design: where does the ring live?",
+   "prompt": "<p>Who runs the ring code, and how does everyone agree on membership? Sketch the components and pick one option, naming what you rejected.</p>",
+   "hints": [
+    "Option A: a library inside every client. Option B: a routing proxy tier.",
+    "Either way, someone must be the source of truth for the member list.",
+    "Think about the trade-off between an extra network hop and config fan-out to thousands of clients."
+   ],
+   "reference": "<p><b>Choice:</b> client-side library (like spymemcached/ketama-style clients) reading a <b>versioned member list from ZooKeeper/etcd</b> and watching for changes. One network hop per request: lowest latency.</p><p><b>Rejected:</b> a proxy tier (twemproxy/mcrouter style). Simpler clients and one place to change routing, but an extra hop and a tier to scale and keep available. Choose it when you have many languages or thousands of clients you can't upgrade together.</p><p><b>Rejected:</b> gossip among cache nodes. Suits peer-to-peer stores like Dynamo/Cassandra, but over-engineered for a cache whose servers don't talk to each other.</p>",
+   "rubric": [
+    "places the ring in clients or a proxy and justifies it",
+    "names a source of truth for membership",
+    "mentions versioning or watches to keep views consistent",
+    "names at least one rejected alternative with a reason"
+   ]
+  },
+  {
+   "title": "5. Deep dive: adding a node without a miss storm",
+   "prompt": "<p>You add node 31 to a 30-node cluster. Walk through exactly what happens to keys and load, and how you'd make the change gentle.</p>",
+   "hints": [
+    "Which keys move, and from which servers (with vnodes)?",
+    "In a cache, moved keys are simply misses on the new node. How big is that burst relative to total traffic?",
+    "Could you warm the node first, or introduce its vnodes gradually?"
+   ],
+   "reference": "<p>With V vnodes, node 31's points each steal a small arc from many different existing nodes, so ~1/31 ≈ 3% of keys move, taken a little from everyone. In a cache those become misses on node 31: ~3% extra DB reads, briefly.</p><p>Make it gentler: (1) <b>add vnodes in batches</b> (weight 0 → full), (2) <b>warm up</b>: on a miss at the new owner, read through from the old owner before the DB, (3) for a durable store, <b>stream the arcs first</b> and switch ownership only after the copy (Cassandra's bootstrap does this).</p><p>Contrast: with % N, ~97% of keys move and the DB gets nearly the full read load at once.</p>",
+   "rubric": [
+    "states ~1/(N+1) of keys move",
+    "explains vnodes spread the donated arcs across many nodes",
+    "proposes gradual vnode introduction or warm-up",
+    "distinguishes cache (misses) from store (data streaming)"
+   ]
+  },
+  {
+   "title": "6. Failure handling and hot spots",
+   "prompt": "<p>A node dies at peak. Then one key starts getting 200k reads/s. Handle both.</p>",
+   "hints": [
+    "Who detects the death, and how does the ring change? Should it change instantly?",
+    "What does a flapping node do to a ring that reacts immediately?",
+    "Consistent hashing can't split one key. What can?"
+   ],
+   "reference": "<p><b>Node death:</b> health checks or the coordination service remove it from the member list; its vnode arcs fall to many successors (no single neighbour doubles). Expect a ~1/30 miss burst. Add <b>hysteresis</b>: require several failed checks before removing, and delay re-adding, so a flapping node doesn't churn the ring. With replicas (next R distinct nodes), reads fail over without missing at all.</p><p><b>Hot key:</b> the ring sends it to one node regardless of balance. Fixes: a small in-process cache on app servers with short TTL; replicate the hot key to R nodes and read from a random one; or split it into k#1..k#n and fan in. Bounded-load hashing helps with hot <i>servers</i>, not a single hot key.</p>",
+   "rubric": [
+    "describes detection and removal from membership",
+    "notes vnodes spread the failed node's load",
+    "mentions avoiding churn from flapping nodes",
+    "recognizes consistent hashing does not fix a single hot key",
+    "gives at least one concrete hot-key mitigation"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why does hash % N move almost every key when N changes, while the ring moves about 1/N? Explain it in terms of what each owner depends on.",
+   "rubric": [
+    "mod-N owner is a function of N itself, so changing N changes almost every result",
+    "ring owner depends only on the nearest point clockwise",
+    "a new point only claims the arc between itself and its predecessor"
+   ],
+   "model": "<p>With modulo, every key's owner is computed from N, so changing N rewrites the function for all keys at once; only keys where h%N happens to equal h%(N+1) survive. On the ring, the owner is a local property: the next point clockwise. Adding a point changes that answer only for keys between the new point and its predecessor, one arc of roughly K/N keys.</p>"
+  },
+  {
+   "q": "What breaks if you use a ring with one point per server in production?",
+   "rubric": [
+    "uneven arc sizes cause load imbalance (up to ~log N x average)",
+    "a failure doubles load on a single neighbour",
+    "no way to weight bigger machines"
+   ],
+   "model": "<p>Three things. Random points give very unequal arcs, so some servers carry a multiple of average load. When a server dies its whole arc falls on one successor, which may tip it over and cascade. And you can't give a bigger machine more load. Vnodes fix all three by giving each server many small arcs.</p>"
+  },
+  {
+   "q": "If vnodes improve balance, why did Cassandra lower its default from 256 to 16?",
+   "rubric": [
+    "more tokens mean each node shares replicas with more peers",
+    "losing any two nodes then more likely makes some range unavailable at quorum",
+    "repair and streaming involve more peers / overhead",
+    "balance can be improved by smarter token allocation instead"
+   ],
+   "model": "<p>With many tokens, a node's ranges are replicated with almost every other node. Then any two simultaneous failures likely take some range below quorum, so availability drops; repair and streaming also touch many peers. With fewer tokens plus a token-allocation algorithm that picks balanced positions (rather than random), you keep decent balance without that cost.</p>"
+  },
+  {
+   "q": "When would you not use consistent hashing?",
+   "rubric": [
+    "few large objects where a directory is cheap",
+    "placement must follow policy (rack, capacity, locality)",
+    "range queries over ordered keys need range partitioning",
+    "fixed shard count where jump hash or a static map suffices"
+   ],
+   "model": "<p>When objects are few and large (HDFS blocks, MapR containers), a metadata directory is cheap and lets you place by rack and fill level. When you need range scans, hashing destroys key order, so use range partitioning (Bigtable/HBase regions). When the shard count is fixed or only grows at the end, jump hash or a static table is simpler and better balanced.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build the routing core: a consistent hash ring with virtual nodes and replica lookup in Java. The hash function and tests are provided. Implement <code>addNode</code>, <code>removeNode</code>, <code>getNode</code> and <code>getNodes</code>.</p><p>The first tests use a tiny 0 to 99 ring matching the lesson's diagrams (A=10, B=35, E=50, C=60, D=85), so you can debug against the traces. Later tests use the real hash and measure balance (max/avg load) and how many keys move when a node joins or leaves.</p><p>Run with <code>java ConsistentHashLab.java</code> (Java 11+).</p>",
+  "filename": "ConsistentHashLab.java",
+  "run": "java ConsistentHashLab.java",
+  "starter": "import java.nio.charset.StandardCharsets;\nimport java.util.*;\nimport java.util.function.BooleanSupplier;\nimport java.util.function.ToLongFunction;\n\npublic class ConsistentHashLab {\n    static int failures = 0;\n\n    static void test(String name, BooleanSupplier t) {\n        boolean ok;\n        try { ok = t.getAsBoolean(); }\n        catch (RuntimeException e) { ok = false; name += \" (threw \" + e + \")\"; }\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        if (!ok) failures++;\n    }\n\n    // Test hasher for a tiny 0..99 ring that matches the lesson diagrams.\n    // Vnode labels \"A#0\"..\"E#0\" sit at fixed spots; key \"k42\" hashes to 42.\n    static long tiny(String s) {\n        switch (s) {\n            case \"A#0\": return 10;\n            case \"B#0\": return 35;\n            case \"E#0\": return 50;\n            case \"C#0\": return 60;\n            case \"D#0\": return 85;\n        }\n        if (s.startsWith(\"k\")) return Long.parseLong(s.substring(1));\n        throw new IllegalArgumentException(\"unknown label \" + s);\n    }\n\n    static ConsistentHashRing tinyRing(String... nodes) {\n        ConsistentHashRing r = new ConsistentHashRing(1, ConsistentHashLab::tiny);\n        for (String n : nodes) r.addNode(n);\n        return r;\n    }\n\n    static Map<String, String> owners(ConsistentHashRing r, int keys) {\n        Map<String, String> m = new HashMap<>();\n        for (int i = 0; i < keys; i++) m.put(\"user:\" + i, r.getNode(\"user:\" + i));\n        return m;\n    }\n\n    public static void main(String[] args) {\n        test(\"empty ring returns null and no replicas\", () -> {\n            ConsistentHashRing r = new ConsistentHashRing(10);\n            return r.getNode(\"x\") == null && r.getNodes(\"x\", 3).isEmpty();\n        });\n        test(\"single node owns every key\", () -> {\n            ConsistentHashRing r = new ConsistentHashRing(50);\n            r.addNode(\"solo\");\n            for (int i = 0; i < 1000; i++) if (!\"solo\".equals(r.getNode(\"k\" + i))) return false;\n            return true;\n        });\n        test(\"clockwise lookup: k42 -> C, exact hit k60 -> C\", () -> {\n            ConsistentHashRing r = tinyRing(\"A\", \"B\", \"C\", \"D\");\n            return \"C\".equals(r.getNode(\"k42\")) && \"C\".equals(r.getNode(\"k60\"));\n        });\n        test(\"wrap-around: k90 and k5 -> A\", () -> {\n            ConsistentHashRing r = tinyRing(\"A\", \"B\", \"C\", \"D\");\n            return \"A\".equals(r.getNode(\"k90\")) && \"A\".equals(r.getNode(\"k5\"));\n        });\n        test(\"adding E at 50 steals only (35,50] from C\", () -> {\n            ConsistentHashRing r = tinyRing(\"A\", \"B\", \"C\", \"D\", \"E\");\n            return \"E\".equals(r.getNode(\"k42\")) && \"C\".equals(r.getNode(\"k55\"))\n                && \"B\".equals(r.getNode(\"k20\"));\n        });\n        test(\"removing B hands (10,35] to C\", () -> {\n            ConsistentHashRing r = tinyRing(\"A\", \"B\", \"C\", \"D\");\n            r.removeNode(\"B\");\n            return \"C\".equals(r.getNode(\"k20\")) && \"A\".equals(r.getNode(\"k95\"));\n        });\n        test(\"duplicate add is a no-op\", () -> {\n            ConsistentHashRing r = tinyRing(\"A\", \"B\", \"C\", \"D\");\n            r.addNode(\"C\");\n            return r.nodeCount() == 4;\n        });\n        test(\"replicas: next distinct nodes clockwise, with wrap\", () -> {\n            ConsistentHashRing r = tinyRing(\"A\", \"B\", \"C\", \"D\");\n            return r.getNodes(\"k42\", 2).equals(List.of(\"C\", \"D\"))\n                && r.getNodes(\"k90\", 3).equals(List.of(\"A\", \"B\", \"C\"))\n                && r.getNodes(\"k1\", 10).size() == 4;\n        });\n        test(\"replicas never repeat a physical node (vnodes)\", () -> {\n            ConsistentHashRing r = new ConsistentHashRing(100);\n            for (int i = 0; i < 5; i++) r.addNode(\"node-\" + i);\n            for (int i = 0; i < 2000; i++) {\n                List<String> rep = r.getNodes(\"user:\" + i, 3);\n                if (rep.size() != 3 || new HashSet<>(rep).size() != 3) return false;\n                if (!rep.get(0).equals(r.getNode(\"user:\" + i))) return false;\n            }\n            return true;\n        });\n        test(\"balance: 10 nodes x 160 vnodes, max/avg < 1.3\", () -> {\n            ConsistentHashRing r = new ConsistentHashRing(160);\n            for (int i = 0; i < 10; i++) r.addNode(\"node-\" + i);\n            Map<String, Integer> load = new HashMap<>();\n            for (String n : owners(r, 100_000).values()) load.merge(n, 1, Integer::sum);\n            int max = Collections.max(load.values());\n            return load.size() == 10 && max / 10_000.0 < 1.3;\n        });\n        test(\"add node: only keys moving TO the new node change (~1/11)\", () -> {\n            ConsistentHashRing r = new ConsistentHashRing(160);\n            for (int i = 0; i < 10; i++) r.addNode(\"node-\" + i);\n            Map<String, String> before = owners(r, 100_000);\n            r.addNode(\"node-10\");\n            Map<String, String> after = owners(r, 100_000);\n            int moved = 0;\n            for (String k : before.keySet()) {\n                if (!before.get(k).equals(after.get(k))) {\n                    if (!\"node-10\".equals(after.get(k))) return false;\n                    moved++;\n                }\n            }\n            double f = moved / 100_000.0;\n            return f > 0.05 && f < 0.14;\n        });\n        test(\"remove node: keys on other nodes stay put\", () -> {\n            ConsistentHashRing r = new ConsistentHashRing(160);\n            for (int i = 0; i < 10; i++) r.addNode(\"node-\" + i);\n            Map<String, String> before = owners(r, 50_000);\n            r.removeNode(\"node-3\");\n            Map<String, String> after = owners(r, 50_000);\n            for (String k : before.keySet()) {\n                String b = before.get(k);\n                if (!b.equals(\"node-3\") && !b.equals(after.get(k))) return false;\n                if (\"node-3\".equals(after.get(k))) return false;\n            }\n            return r.nodeCount() == 9;\n        });\n        System.out.println(failures == 0 ? \"ALL PASSED\" : failures + \" FAILED\");\n        System.exit(failures == 0 ? 0 : 1);\n    }\n}\n\nclass ConsistentHashRing {\n    private final TreeMap<Long, String> ring = new TreeMap<>(); // position -> physical node\n    private final Set<String> nodes = new HashSet<>();\n    private final int vnodes;\n    private final ToLongFunction<String> hasher;\n\n    ConsistentHashRing(int vnodes, ToLongFunction<String> hasher) {\n        this.vnodes = vnodes;\n        this.hasher = hasher;\n    }\n\n    ConsistentHashRing(int vnodes) { this(vnodes, ConsistentHashRing::defaultHash); }\n\n    // FNV-1a 64-bit, then the MurmurHash3 finalizer so nearby inputs spread out.\n    static long defaultHash(String s) {\n        long h = 0xcbf29ce484222325L;\n        for (byte b : s.getBytes(StandardCharsets.UTF_8)) { h ^= (b & 0xff); h *= 0x100000001b3L; }\n        h ^= h >>> 33; h *= 0xff51afd7ed558ccdL;\n        h ^= h >>> 33; h *= 0xc4ceb9fe1a85ec53L;\n        h ^= h >>> 33;\n        return h;\n    }\n\n    int nodeCount() { return nodes.size(); }\n\n    // Vnode i of node \"n\" is placed at hasher(\"n#i\").\n\n    void addNode(String node) {\n        // TODO: ignore duplicates; place `vnodes` points for this node on the ring.\n    }\n\n    void removeNode(String node) {\n        // TODO: remove this node's points. Careful: only remove a point if it still maps to this node.\n    }\n\n    String getNode(String key) {\n        // TODO: first point clockwise from hash(key), wrapping to the start. null if empty.\n        return null;\n    }\n\n    List<String> getNodes(String key, int r) {\n        // TODO: walk clockwise collecting up to r DISTINCT physical nodes.\n        return new ArrayList<>();\n    }\n}\n",
+  "solution": "import java.nio.charset.StandardCharsets;\nimport java.util.*;\nimport java.util.function.BooleanSupplier;\nimport java.util.function.ToLongFunction;\n\npublic class ConsistentHashLab {\n    static int failures = 0;\n\n    static void test(String name, BooleanSupplier t) {\n        boolean ok;\n        try { ok = t.getAsBoolean(); }\n        catch (RuntimeException e) { ok = false; name += \" (threw \" + e + \")\"; }\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        if (!ok) failures++;\n    }\n\n    // Test hasher for a tiny 0..99 ring that matches the lesson diagrams.\n    // Vnode labels \"A#0\"..\"E#0\" sit at fixed spots; key \"k42\" hashes to 42.\n    static long tiny(String s) {\n        switch (s) {\n            case \"A#0\": return 10;\n            case \"B#0\": return 35;\n            case \"E#0\": return 50;\n            case \"C#0\": return 60;\n            case \"D#0\": return 85;\n        }\n        if (s.startsWith(\"k\")) return Long.parseLong(s.substring(1));\n        throw new IllegalArgumentException(\"unknown label \" + s);\n    }\n\n    static ConsistentHashRing tinyRing(String... nodes) {\n        ConsistentHashRing r = new ConsistentHashRing(1, ConsistentHashLab::tiny);\n        for (String n : nodes) r.addNode(n);\n        return r;\n    }\n\n    static Map<String, String> owners(ConsistentHashRing r, int keys) {\n        Map<String, String> m = new HashMap<>();\n        for (int i = 0; i < keys; i++) m.put(\"user:\" + i, r.getNode(\"user:\" + i));\n        return m;\n    }\n\n    public static void main(String[] args) {\n        test(\"empty ring returns null and no replicas\", () -> {\n            ConsistentHashRing r = new ConsistentHashRing(10);\n            return r.getNode(\"x\") == null && r.getNodes(\"x\", 3).isEmpty();\n        });\n        test(\"single node owns every key\", () -> {\n            ConsistentHashRing r = new ConsistentHashRing(50);\n            r.addNode(\"solo\");\n            for (int i = 0; i < 1000; i++) if (!\"solo\".equals(r.getNode(\"k\" + i))) return false;\n            return true;\n        });\n        test(\"clockwise lookup: k42 -> C, exact hit k60 -> C\", () -> {\n            ConsistentHashRing r = tinyRing(\"A\", \"B\", \"C\", \"D\");\n            return \"C\".equals(r.getNode(\"k42\")) && \"C\".equals(r.getNode(\"k60\"));\n        });\n        test(\"wrap-around: k90 and k5 -> A\", () -> {\n            ConsistentHashRing r = tinyRing(\"A\", \"B\", \"C\", \"D\");\n            return \"A\".equals(r.getNode(\"k90\")) && \"A\".equals(r.getNode(\"k5\"));\n        });\n        test(\"adding E at 50 steals only (35,50] from C\", () -> {\n            ConsistentHashRing r = tinyRing(\"A\", \"B\", \"C\", \"D\", \"E\");\n            return \"E\".equals(r.getNode(\"k42\")) && \"C\".equals(r.getNode(\"k55\"))\n                && \"B\".equals(r.getNode(\"k20\"));\n        });\n        test(\"removing B hands (10,35] to C\", () -> {\n            ConsistentHashRing r = tinyRing(\"A\", \"B\", \"C\", \"D\");\n            r.removeNode(\"B\");\n            return \"C\".equals(r.getNode(\"k20\")) && \"A\".equals(r.getNode(\"k95\"));\n        });\n        test(\"duplicate add is a no-op\", () -> {\n            ConsistentHashRing r = tinyRing(\"A\", \"B\", \"C\", \"D\");\n            r.addNode(\"C\");\n            return r.nodeCount() == 4;\n        });\n        test(\"replicas: next distinct nodes clockwise, with wrap\", () -> {\n            ConsistentHashRing r = tinyRing(\"A\", \"B\", \"C\", \"D\");\n            return r.getNodes(\"k42\", 2).equals(List.of(\"C\", \"D\"))\n                && r.getNodes(\"k90\", 3).equals(List.of(\"A\", \"B\", \"C\"))\n                && r.getNodes(\"k1\", 10).size() == 4;\n        });\n        test(\"replicas never repeat a physical node (vnodes)\", () -> {\n            ConsistentHashRing r = new ConsistentHashRing(100);\n            for (int i = 0; i < 5; i++) r.addNode(\"node-\" + i);\n            for (int i = 0; i < 2000; i++) {\n                List<String> rep = r.getNodes(\"user:\" + i, 3);\n                if (rep.size() != 3 || new HashSet<>(rep).size() != 3) return false;\n                if (!rep.get(0).equals(r.getNode(\"user:\" + i))) return false;\n            }\n            return true;\n        });\n        test(\"balance: 10 nodes x 160 vnodes, max/avg < 1.3\", () -> {\n            ConsistentHashRing r = new ConsistentHashRing(160);\n            for (int i = 0; i < 10; i++) r.addNode(\"node-\" + i);\n            Map<String, Integer> load = new HashMap<>();\n            for (String n : owners(r, 100_000).values()) load.merge(n, 1, Integer::sum);\n            int max = Collections.max(load.values());\n            return load.size() == 10 && max / 10_000.0 < 1.3;\n        });\n        test(\"add node: only keys moving TO the new node change (~1/11)\", () -> {\n            ConsistentHashRing r = new ConsistentHashRing(160);\n            for (int i = 0; i < 10; i++) r.addNode(\"node-\" + i);\n            Map<String, String> before = owners(r, 100_000);\n            r.addNode(\"node-10\");\n            Map<String, String> after = owners(r, 100_000);\n            int moved = 0;\n            for (String k : before.keySet()) {\n                if (!before.get(k).equals(after.get(k))) {\n                    if (!\"node-10\".equals(after.get(k))) return false;\n                    moved++;\n                }\n            }\n            double f = moved / 100_000.0;\n            return f > 0.05 && f < 0.14;\n        });\n        test(\"remove node: keys on other nodes stay put\", () -> {\n            ConsistentHashRing r = new ConsistentHashRing(160);\n            for (int i = 0; i < 10; i++) r.addNode(\"node-\" + i);\n            Map<String, String> before = owners(r, 50_000);\n            r.removeNode(\"node-3\");\n            Map<String, String> after = owners(r, 50_000);\n            for (String k : before.keySet()) {\n                String b = before.get(k);\n                if (!b.equals(\"node-3\") && !b.equals(after.get(k))) return false;\n                if (\"node-3\".equals(after.get(k))) return false;\n            }\n            return r.nodeCount() == 9;\n        });\n        System.out.println(failures == 0 ? \"ALL PASSED\" : failures + \" FAILED\");\n        System.exit(failures == 0 ? 0 : 1);\n    }\n}\n\nclass ConsistentHashRing {\n    private final TreeMap<Long, String> ring = new TreeMap<>(); // position -> physical node\n    private final Set<String> nodes = new HashSet<>();\n    private final int vnodes;\n    private final ToLongFunction<String> hasher;\n\n    ConsistentHashRing(int vnodes, ToLongFunction<String> hasher) {\n        this.vnodes = vnodes;\n        this.hasher = hasher;\n    }\n\n    ConsistentHashRing(int vnodes) { this(vnodes, ConsistentHashRing::defaultHash); }\n\n    // FNV-1a 64-bit, then the MurmurHash3 finalizer so nearby inputs spread out.\n    static long defaultHash(String s) {\n        long h = 0xcbf29ce484222325L;\n        for (byte b : s.getBytes(StandardCharsets.UTF_8)) { h ^= (b & 0xff); h *= 0x100000001b3L; }\n        h ^= h >>> 33; h *= 0xff51afd7ed558ccdL;\n        h ^= h >>> 33; h *= 0xc4ceb9fe1a85ec53L;\n        h ^= h >>> 33;\n        return h;\n    }\n\n    int nodeCount() { return nodes.size(); }\n\n    // Vnode i of node \"n\" is placed at hasher(\"n#i\").\n\n    void addNode(String node) {\n        if (!nodes.add(node)) return;\n        for (int i = 0; i < vnodes; i++) ring.put(hasher.applyAsLong(node + \"#\" + i), node);\n    }\n\n    void removeNode(String node) {\n        if (!nodes.remove(node)) return;\n        for (int i = 0; i < vnodes; i++) {\n            long p = hasher.applyAsLong(node + \"#\" + i);\n            if (node.equals(ring.get(p))) ring.remove(p); // a colliding point may belong to someone else\n        }\n    }\n\n    String getNode(String key) {\n        if (ring.isEmpty()) return null;\n        Map.Entry<Long, String> e = ring.ceilingEntry(hasher.applyAsLong(key));\n        return (e != null ? e : ring.firstEntry()).getValue();\n    }\n\n    List<String> getNodes(String key, int r) {\n        LinkedHashSet<String> out = new LinkedHashSet<>();\n        if (ring.isEmpty() || r <= 0) return new ArrayList<>(out);\n        int want = Math.min(r, nodes.size());\n        long h = hasher.applyAsLong(key);\n        for (String n : ring.tailMap(h, true).values()) { out.add(n); if (out.size() == want) return new ArrayList<>(out); }\n        for (String n : ring.headMap(h, false).values()) { out.add(n); if (out.size() == want) break; }\n        return new ArrayList<>(out);\n    }\n}\n",
+  "rubric": [
+   "uses a sorted map with ceilingEntry or equivalent binary search",
+   "wraps to the first entry when no ceiling exists",
+   "addNode ignores duplicates",
+   "removeNode only deletes points still owned by that node",
+   "getNodes returns distinct physical nodes in clockwise order and caps at node count",
+   "handles empty ring without exceptions"
+  ]
+ },
+ "test": [
+  {
+   "q": "With hash % N, a cluster goes from 9 to 10 servers. About what fraction of keys move?",
+   "options": [
+    "10%",
+    "50%",
+    "90%",
+    "1%"
+   ],
+   "answer": 2,
+   "why": "About N/(N+1) = 9/10 move. The 10% figure is the ideal that consistent hashing achieves."
+  },
+  {
+   "q": "Ring 0..99 with A=10, B=35, C=60, D=85. Who owns hash 85? Who owns hash 86?",
+   "options": [
+    "D and D",
+    "D and A",
+    "C and D",
+    "A and A"
+   ],
+   "answer": 1,
+   "why": "An exact hit belongs to that point (D). 86 has nothing at or after it, so it wraps to A."
+  },
+  {
+   "q": "In Java, which call finds a key's owner on a TreeMap<Long, String> ring?",
+   "options": [
+    "floorEntry(h), else lastEntry()",
+    "get(h)",
+    "ceilingEntry(h), else firstEntry()",
+    "higherEntry(h), else lastEntry()"
+   ],
+   "answer": 2,
+   "why": "Clockwise means the smallest position ≥ h (ceiling), wrapping to the smallest overall. floor would be counter-clockwise; get only works on exact hits."
+  },
+  {
+   "q": "What is the main benefit of virtual nodes when a server fails?",
+   "options": [
+    "Lookups become O(1)",
+    "Its load is spread across many servers instead of one neighbour",
+    "No keys need to move",
+    "Clients no longer need the member list"
+   ],
+   "answer": 1,
+   "why": "Each of the failed server's many small arcs falls to a different successor, so no single server doubles its load."
+  },
+  {
+   "q": "A twitter-style celebrity key gets 50% of all reads. Does adding more vnodes fix it?",
+   "options": [
+    "Yes, vnodes balance traffic",
+    "Yes, if V exceeds 1000",
+    "No; one key always maps to one owner, so you need hot-key replication or local caching",
+    "No; you must switch to hash % N"
+   ],
+   "answer": 2,
+   "why": "Consistent hashing balances keys, not requests. A single key lives on one owner (or its R replicas)."
+  },
+  {
+   "q": "Lookup cost on a ring of 50 servers × 200 vnodes stored in a sorted array?",
+   "options": [
+    "O(1)",
+    "About 14 comparisons: O(log 10,000)",
+    "10,000 comparisons",
+    "O(50)"
+   ],
+   "answer": 1,
+   "why": "Binary search over 10,000 sorted points takes about log2(10,000) ≈ 14 steps."
+  },
+  {
+   "q": "Why do Dynamo-style systems skip some points when building the replica (preference) list?",
+   "options": [
+    "To skip points of physical nodes already chosen, so R copies land on R machines",
+    "To reduce latency",
+    "Because some points are reserved for metadata",
+    "To avoid wrap-around"
+   ],
+   "answer": 0,
+   "why": "With vnodes, consecutive points may belong to the same machine; counting them would give fewer real copies."
+  },
+  {
+   "q": "Rendezvous (highest random weight) hashing compared to a ring:",
+   "options": [
+    "Needs vnodes to balance",
+    "Moves more keys on change",
+    "Only supports adding at the end",
+    "Needs no ring or vnodes but costs O(N) per lookup"
+   ],
+   "answer": 3,
+   "why": "HRW scores every server per key and picks the max. Minimal movement like a ring, no extra state, linear lookup cost."
+  },
+  {
+   "q": "You need efficient range scans over user IDs (e.g., IDs 1000 to 2000). Consistent hashing is:",
+   "options": [
+    "Ideal, because it is consistent",
+    "A poor fit, because hashing scatters adjacent keys; use range partitioning",
+    "Fine if you use 256 vnodes",
+    "Required for range scans"
+   ],
+   "answer": 1,
+   "why": "Hashing destroys order, so a range query hits every node. HBase/Bigtable use range-partitioned regions for this."
+  }
+ ],
+ "recall": [
+  {
+   "q": "How many keys move with hash % N when N grows by one?",
+   "a": "<p>About N/(N+1), i.e. almost all.</p>"
+  },
+  {
+   "q": "Ownership rule on the ring?",
+   "a": "<p>First server point at or after hash(key) clockwise; wrap to the smallest point past the top. Arcs are (previous, self].</p>"
+  },
+  {
+   "q": "How many keys move on a ring when a node is added?",
+   "a": "<p>About K/N: just the arc the new node claims.</p>"
+  },
+  {
+   "q": "Three problems vnodes solve?",
+   "a": "<p>Uneven arcs (imbalance), failure dumping load on one neighbour, and no weighting for bigger machines.</p>"
+  },
+  {
+   "q": "Why not huge vnode counts?",
+   "a": "<p>Each node shares replicas with more peers, so multi-node failures hurt availability more, and repair/streaming get heavier. Cassandra went from 256 to 16 in 4.0.</p>"
+  },
+  {
+   "q": "What consistent hashing does NOT fix?",
+   "a": "<p>A single hot key. It balances keys, not traffic.</p>"
+  },
+  {
+   "q": "Java one-liner for ring lookup?",
+   "a": "<p><code>e = ring.ceilingEntry(h); return (e != null ? e : ring.firstEntry()).getValue();</code></p>"
+  },
+  {
+   "q": "When to prefer a directory (NameNode/CLDB style) over hashing?",
+   "a": "<p>Few large objects, policy-driven placement (rack, capacity), deliberate rebalancing.</p>"
+  }
+ ],
+ "level": "medium",
+ "category": "02-data-and-storage"
+}

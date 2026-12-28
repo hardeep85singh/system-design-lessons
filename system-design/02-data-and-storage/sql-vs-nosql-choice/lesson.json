@@ -1,0 +1,466 @@
+{
+ "id": "sd-sql-vs-nosql-choice-v1",
+ "title": "SQL vs NoSQL: choosing a data store from access patterns",
+ "kind": "system-design",
+ "level": "basic",
+ "category": "02-data-and-storage",
+ "minutes": 45,
+ "learner": "Cloud engineer (MapR team, strong in distributed systems, OS and file systems, codes Java) preparing for L5/SD3 and building deep knowledge; angle: pick a store from access patterns, consistency needs and scale, and know how Postgres, DynamoDB, Cassandra, Bigtable, MongoDB and Spanner make those trade-offs.",
+ "why": "<p>Every design interview reaches \"which database?\". The weak answer is a brand name or \"NoSQL scales\". The strong answer starts from what the data looks like and how it is read and written: which queries, how many per second, which invariants must hold, and how big it grows.</p><p>Without that reasoning you pick a store that fights your access pattern: a relational primary that cannot absorb 50K writes/s of GPS pings, or a key-value store asked for ad-hoc reports and multi-row invariants it was never built to answer.</p>",
+ "analogy": "<p>A relational database is a library with a card catalogue: books are shelved once, catalogues (indexes) let you find them by author, title or subject, and you can ask new questions without moving books. A wide-column or key-value store is a warehouse arranged for one picking route: every item sits exactly where the most common order will collect it, so picking is fast, and you place a second copy elsewhere if another route needs it.</p><p>Where it breaks: a warehouse can add a second copy cheaply, but a database must keep both copies in agreement on every write, and modern stores blur the line (Postgres stores JSON, MongoDB has transactions, Spanner scales SQL).</p>",
+ "steps": [
+  {
+   "title": "What a relational database actually gives you",
+   "body": "<p>The relational model stores each fact once (normalization) in tables linked by keys. You declare <b>what</b> you want in SQL and the planner chooses indexes and join order. On top: ACID transactions, constraints (foreign keys, unique, check), secondary indexes on any column, and ad-hoc queries you did not plan for.</p><p>The costs show up at scale. A single primary takes all writes, so write throughput is bounded by one machine (you scale reads with replicas). Joins across shards are expensive because rows that join may live on different machines. And the schema is enforced on write, so changes need migrations.</p><p>Rule of thumb: a well-tuned Postgres or MySQL primary on good hardware handles thousands to tens of thousands of simple writes per second and terabytes of data. Many products never outgrow that.</p>",
+   "check": {
+    "q": "Orders reference customers by customer_id in a normalized schema. Which statements are true?",
+    "options": [
+     "Renaming a customer is a single row update",
+     "Showing an order with the customer's name needs a join or a second lookup",
+     "Normalization prevents the database from using indexes",
+     "One transaction can decrement stock and insert the order atomically on a single node",
+     "A normalized schema removes all write contention"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "The name is stored once, so one update renames it everywhere, but reading it with an order means a join. Indexes work on any column regardless of normalization. Single-node ACID transactions cover stock and order together. Normalization does not remove contention: hot rows like a popular product's stock counter still serialize writers."
+   }
+  },
+  {
+   "title": "The NoSQL families and what each optimizes",
+   "body": "<ul><li><b>Key-value</b> (DynamoDB, Redis, Riak): get and put by key. Scales by hashing keys over partitions. No query on values unless you add indexes.</li><li><b>Wide-column</b> (Cassandra, HBase, Bigtable, ScyllaDB): a partition key chooses the node; inside the partition rows are sorted by a clustering key, so \"rows for X between t1 and t2\" is one sequential read. Built on LSM trees, so writes are cheap appends.</li><li><b>Document</b> (MongoDB, Couchbase, Firestore): JSON-like documents with nested fields and indexes on fields. Good when an entity is read and written as one aggregate (an order with its line items).</li><li><b>Graph</b> (Neo4j, Neptune): nodes and edges with traversal queries. Good for many-hop relationship queries.</li></ul><p>What they share: you model for your queries, not for the data. The partition key is the most important decision, because a request that names it touches one shard and a request that does not touches all of them.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart TD\n Q[\"What do reads and writes look like?\"] --> A{\"Multi-row invariants, ad-hoc queries, joins?\"}\n A -- yes --> B{\"Fits one primary? writes up to ~10K/s, TBs\"}\n B -- yes --> PG[\"Relational: Postgres, MySQL\"]\n B -- no --> NS[\"Distributed SQL: Spanner, CockroachDB, or shard the RDBMS\"]\n A -- no --> C{\"Shape of access\"}\n C -- \"get/put by key\" --> KV[\"Key-value: DynamoDB, Redis\"]\n C -- \"time series or range per entity, heavy writes\" --> WC[\"Wide-column: Cassandra, Bigtable\"]\n C -- \"whole aggregate with nested fields\" --> DOC[\"Document: MongoDB\"]\n C -- \"many-hop relationships\" --> GR[\"Graph: Neo4j\"]"
+   },
+   "check": {
+    "q": "Product wants an ad-hoc feature: \"friends of friends of friends who live in Berlin and like jazz\", traversing up to 4 hops. Which family fits most naturally?",
+    "options": [
+     "Key-value store",
+     "Wide-column store",
+     "Graph database",
+     "Document store",
+     "In-memory cache"
+    ],
+    "answer": [
+     2
+    ],
+    "why": "Multi-hop traversal is what graph databases are built for: following edges is a pointer chase, not a join or a scan. Key-value and caches only answer exact keys. Wide-column could store adjacency lists but each hop is a round of reads you orchestrate yourself. A document store has the same problem: relationships across documents are lookups by id, hop after hop."
+   }
+  },
+  {
+   "title": "Query-first modeling: partition key and clustering key",
+   "body": "<p>In Cassandra or Bigtable-style stores you start from the list of queries. For \"orders of a customer in a date range, newest first\" you create <code>orders_by_customer</code> with partition key <code>customer_id</code> and clustering key <code>order_date DESC</code>. The query names the partition, the node seeks to the start of the range inside sorted data, and reads forward until the end or the limit.</p><p>For a second query, \"orders in status SHIPPED\", you do not add an index to the first table. You create a second table <code>orders_by_status</code> and write every order to both. The join and index work moves from read time to write time. That is denormalization, and keeping copies in sync becomes your job.</p><p>Two classic mistakes: a partition key with few values (status has only a handful, so all SHIPPED orders land on one partition and one set of replicas: a hot partition), and unbounded partitions (a customer with 10 million rows). Fixes: add a bucket to the key, like <code>(status, day)</code>.</p><p>The trace walks a range query inside one partition.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "01-03",
+       "01-20",
+       "02-02",
+       "02-14",
+       "03-01"
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "partition customer=alice (sorted by order_date)\nquery: date in [02-01, 03-01)",
+      "note": "The partition key picks one node and one partition. Rows inside are already sorted by the clustering key."
+     },
+     {
+      "cells": [
+       "01-03",
+       "01-20",
+       "02-02",
+       "02-14",
+       "03-01"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "seek": 2
+      },
+      "state": "seek to first key >= 02-01",
+      "note": "A seek in sorted data (a binary search on the SSTable index), not a scan from the start."
+     },
+     {
+      "cells": [
+       "01-03",
+       "01-20",
+       "02-02",
+       "02-14",
+       "03-01"
+      ],
+      "hot": [
+       2,
+       3
+      ],
+      "pointers": {
+       "read": 3
+      },
+      "state": "result = [02-02, 02-14]",
+      "note": "Read forward sequentially, collecting rows."
+     },
+     {
+      "cells": [
+       "01-03",
+       "01-20",
+       "02-02",
+       "02-14",
+       "03-01"
+      ],
+      "hot": [
+       2,
+       3
+      ],
+      "pointers": {
+       "stop": 4
+      },
+      "state": "03-01 is not < 03-01: stop\nresult = [02-02, 02-14]",
+      "note": "Stop at the end bound. Cost is proportional to the rows returned, not to the table size."
+     }
+    ]
+   },
+   "check": {
+    "q": "orders_by_customer has partition key customer_id and clustering key order_date. Which queries does it serve efficiently?",
+    "options": [
+     "All orders of customer 42 placed in March",
+     "The 10 most recent orders of customer 42",
+     "All orders over $500 across all customers",
+     "Every order placed on 2024-03-01 by anyone"
+    ],
+    "answer": [
+     0,
+     1
+    ],
+    "why": "Both efficient queries name the partition and read a contiguous slice of clustering keys (most recent means reading from the end, or declaring DESC order). Amount is not part of the key, so the third query scans everything. The fourth fixes the clustering key but not the partition key, so it has to visit every partition."
+   }
+  },
+  {
+   "title": "The real trade-offs, and why the line has blurred",
+   "body": "<p>Compare stores on these axes, not on the SQL/NoSQL label:</p><ul><li><b>Transactions and invariants</b>: does a write that touches several rows or items commit atomically?</li><li><b>Consistency of reads</b>: can a read see a stale value, and can you ask for a strong read?</li><li><b>Query flexibility</b>: ad-hoc queries and joins, or only queries the keys were designed for?</li><li><b>Schema</b>: enforced on write (migrations) or interpreted on read (code handles old shapes)?</li><li><b>Scale-out of writes</b>: one primary, or partitioned with no single writer?</li><li><b>Operations</b>: managed service, compaction tuning, repair, backups.</li></ul><p>Today the boxes overlap. PostgreSQL stores JSONB documents with GIN indexes. MongoDB has multi-document ACID transactions (4.0 for replica sets, 4.2 for sharded clusters). DynamoDB has transactional writes across items. Spanner and CockroachDB give SQL and ACID across shards by paying for consensus on every write (Spanner adds TrueTime for external consistency). So say \"a partitioned store keyed by X with per-key strong reads\", not \"NoSQL\".</p>",
+   "check": {
+    "q": "Which statements are true today?",
+    "options": [
+     "PostgreSQL can store schemaless JSON and index fields inside it",
+     "MongoDB supports multi-document ACID transactions",
+     "DynamoDB offers transactional writes across multiple items",
+     "Spanner and CockroachDB provide SQL with ACID transactions across shards",
+     "Choosing a NoSQL store means giving up all consistency guarantees"
+    ],
+    "answer": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "why": "JSONB with GIN indexes, MongoDB transactions since 4.0/4.2, DynamoDB TransactWriteItems, and distributed SQL with consensus are all shipped features. The last is false: most NoSQL stores offer strong reads per key or per partition (DynamoDB strongly consistent reads, Cassandra QUORUM, MongoDB majority read concern)."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<p><b>Bigtable</b> (2006 paper): a sparse, sorted map from (row key, column, timestamp) to bytes. Rows are sorted lexicographically and split into tablets, so row-key design decides locality; the paper's Webtable reversed hostnames (com.cnn.www) to keep a site's pages together. HBase copies this design on HDFS.</p><p><b>Cassandra</b>: Dynamo-style partitioning and replication with a Bigtable-style data model and LSM storage. CQL looks like SQL but has no joins; queries must name the partition key, and filtering elsewhere needs ALLOW FILTERING or an index.</p><p><b>DynamoDB</b> (2022 USENIX ATC paper, diagram below): tables are split into partitions, each replicated three ways across availability zones; each replication group elects a leader with Multi-Paxos, and the leader serves writes and strongly consistent reads. A write is acknowledged once two of the three replicas have persisted its log record. It is not the leaderless quorum design of the 2007 Dynamo paper. Items are capped at 400 KB, which pushes you towards small items and single-table designs keyed by access pattern.</p><p><b>MongoDB</b>: BSON documents up to 16 MB, replica sets with a primary, sharding by a shard key into chunks.</p><p><b>Discord</b> moved messages from MongoDB to Cassandra (2017) keyed by (channel, time bucket), and later to ScyllaDB (2023). <b>Facebook</b> keeps the social graph in sharded MySQL behind the TAO cache rather than a graph database. <b>Uber</b> built Schemaless, an append-only store, on top of MySQL. Big companies often build their NoSQL layer on top of a relational engine.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n C[\"client: PutItem(pk=cust#42)\"] --> RR[\"request router\"]\n RR -- \"which partition holds hash(pk)?\" --> MD[(\"partition metadata\")]\n RR --> L[\"leader replica, AZ-a\"]\n L -- \"replicate log record\" --> F1[\"replica, AZ-b\"]\n L -- \"replicate log record\" --> F2[\"replica, AZ-c\"]\n F1 -- ack --> L\n L -- \"ack after quorum (2 of 3)\" --> RR"
+   },
+   "check": {
+    "q": "Which statements match the public record?",
+    "options": [
+     "Discord moved message storage from MongoDB to Cassandra, and later to ScyllaDB",
+     "DynamoDB replicates each partition with a leaderless Dynamo-style quorum and exposes vector clocks to clients",
+     "Bigtable keeps rows sorted by row key, so a well-designed key prefix makes range scans cheap",
+     "Facebook stores its social graph in a native graph database instead of MySQL",
+     "Cassandra's CQL can join two tables at query time"
+    ],
+    "answer": [
+     0,
+     2
+    ],
+    "why": "Discord's engineering blog describes both migrations, and Bigtable's sorted row keys are central to the paper. DynamoDB's own paper describes leader-based Multi-Paxos replication groups, not the 2007 Dynamo design. Facebook's graph lives in MySQL behind TAO. CQL has no joins; you denormalize."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements and access patterns",
+   "prompt": "<p>A food-delivery company asks you to choose storage for: customer accounts, restaurant menus, orders and payments, courier GPS tracking, and login sessions. List the access patterns and the guarantees each needs.</p>",
+   "hints": [
+    "For each kind of data ask: who writes it, how often, who reads it, by what key, and what must never go wrong.",
+    "Money and stock need invariants; GPS pings do not.",
+    "How long must each kind of data live?"
+   ],
+   "reference": "<p><b>Orders and payments</b>: create order, update status, charge; reads by order id and by customer; invariant: an order is never charged twice and payment and order status agree; keep for years; ad-hoc finance reporting.</p><p><b>Menus</b>: read heavy (every app open), edited rarely by restaurants; read by restaurant id; staleness of seconds is fine.</p><p><b>Courier GPS</b>: write heavy append; read \"latest position of courier X\" and \"track of order Y in the last hour\"; loss of a few points is acceptable; expire after 30 days.</p><p><b>Sessions</b>: get/put by token, TTL, sub-millisecond reads, loss means re-login.</p><p><b>Accounts</b>: read by id or email (unique), low write rate, strong consistency on sign-up.</p>",
+   "rubric": [
+    "lists access patterns by key for each data kind",
+    "identifies invariants for orders and payments",
+    "notes read-heavy menus tolerate staleness",
+    "identifies GPS as write-heavy, append-only, TTL",
+    "notes sessions need TTL and low latency",
+    "states retention for each"
+   ]
+  },
+  {
+   "title": "Capacity estimate",
+   "prompt": "<p>Assume 2 million orders a day and 200,000 couriers online at peak, each sending a 100-byte GPS point every 4 seconds kept for 30 days with replication factor 3. Estimate order write rate, GPS write rate and GPS storage. Show the arithmetic.</p>",
+   "hints": [
+    "A day has 86,400 seconds; round to 100K for mental math, then correct.",
+    "Peak is often 5 to 10 times the average for meal-time traffic.",
+    "Storage = rate x size x seconds x days x replicas."
+   ],
+   "reference": "<p>Orders: 2M / 86,400 s = about 23/s average; at a 10x dinner peak about 230/s, each order a handful of row writes, so around 1-2K row writes/s. A single relational primary handles that comfortably.</p><p>GPS: 200,000 / 4 s = 50,000 writes/s. Bytes: 50K x 100 B = 5 MB/s = 432 GB/day. 30 days: about 13 TB. With RF 3: about 39 TB, before compression. That is write-heavy, append-only, time-ordered, with TTL: an LSM-based wide-column store fits; a single relational primary would need sharding and constant purging.</p><p>Sessions: 10M active users x 1 KB = 10 GB; fits in a small Redis cluster.</p>",
+   "rubric": [
+    "computes order rate with peak factor",
+    "concludes orders fit one relational primary",
+    "computes GPS rate 50K/s",
+    "computes GPS storage per day and for 30 days with RF 3",
+    "links write-heavy append plus TTL to an LSM wide-column store",
+    "sizes sessions"
+   ]
+  },
+  {
+   "title": "Choose stores and data models",
+   "prompt": "<p>Pick a store for each data kind and write the key design (tables or items with partition and clustering keys). Name the alternative you reject for each.</p>",
+   "hints": [
+    "Not every data kind needs the same store.",
+    "For GPS, what is the partition key, and how do you stop a partition from growing for ever?",
+    "For orders, which constraints matter?"
+   ],
+   "reference": "<p><b>Orders, payments, accounts</b>: PostgreSQL (or MySQL). Tables <code>orders(id PK, customer_id, restaurant_id, status, total, created_at)</code>, <code>payments(id PK, order_id UNIQUE, amount, state)</code>, index on <code>(customer_id, created_at)</code>; unique <code>email</code>. Rejected: DynamoDB, which would work for key lookups but loses ad-hoc reporting and cross-entity constraints.</p><p><b>GPS</b>: Cassandra (or Bigtable, or DynamoDB with TTL). <code>positions_by_courier((courier_id, day), ts DESC) -&gt; lat, lon</code> with a 30-day TTL; the day bucket bounds partition size. <code>latest_position(courier_id)</code> as a separate small table or cache. Rejected: a single Postgres table (50K inserts/s plus constant deletes of expired rows).</p><p><b>Menus</b>: stay in Postgres as source of truth, cached in Redis or a CDN by restaurant id. Rejected: a separate document store, which adds a system without a need.</p><p><b>Sessions</b>: Redis with TTL. Rejected: the relational DB, which would turn every request into a database read.</p>",
+   "rubric": [
+    "relational store for orders and payments with a uniqueness constraint",
+    "GPS partition key includes a time bucket",
+    "clustering by timestamp descending for latest reads",
+    "uses TTL for expiry",
+    "caches menus instead of adding a store",
+    "names a rejected alternative per choice"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Draw how services and stores connect. An order moves to DELIVERED when the courier's app reports arrival. Which service writes where?</p>",
+   "hints": [
+    "Each store has one owning service.",
+    "Who needs GPS data besides the tracking service?",
+    "Where does the analytics team read from?"
+   ],
+   "reference": "<p>Order service owns Postgres (orders, payments). Tracking service owns Cassandra (GPS) and Redis (latest positions). Menu service owns menus in Postgres plus cache. Courier app posts GPS to tracking; on arrival the tracking service emits an event; the order service consumes it and updates order status in a transaction. Change data capture (Debezium on the Postgres WAL, or Cassandra CDC) streams into a warehouse for analytics, so reporting never loads the primaries.</p><p>Rejected: services reading each other's databases directly, which couples schemas and hides load.</p>",
+   "rubric": [
+    "one owning service per store",
+    "event from tracking triggers order status change",
+    "order update is transactional in the relational store",
+    "analytics via CDC or a warehouse, not on the primary",
+    "rejects shared database access across services"
+   ]
+  },
+  {
+   "title": "Deep dive: the GPS table under load",
+   "prompt": "<p>Walk through the GPS table: what happens to a partition over a day, how reads of \"order track for the last hour\" work, and what goes wrong if you pick <code>courier_id</code> alone, or <code>day</code> alone, as the partition key.</p>",
+   "hints": [
+    "One courier at one point per 4 s: how many rows per day?",
+    "A partition key with few distinct values concentrates load.",
+    "Old data is deleted by TTL. What does a delete look like in an LSM store?"
+   ],
+   "reference": "<p>One courier: 86,400 / 4 = 21,600 rows/day, about 2 MB: a healthy partition. Track query: partition (courier, today), range on ts for the last hour: one seek, about 900 rows read sequentially.</p><p><code>courier_id</code> alone: partitions grow for ever (until TTL), reads of recent data still work but compaction and repair handle huge partitions badly. <code>day</code> alone: all 50K writes/s go to one partition and its three replicas, a hot spot that defeats the cluster.</p><p>TTL in an LSM store writes tombstones or expires cells at compaction; use a time-window compaction strategy (Cassandra TWCS) so whole SSTables from old days are dropped at once instead of rewritten.</p>",
+   "rubric": [
+    "computes rows and bytes per partition per day",
+    "explains the range read as seek plus sequential scan",
+    "explains unbounded partition risk",
+    "explains hot partition from a low-cardinality key",
+    "mentions tombstones or time-window compaction for TTL data"
+   ]
+  },
+  {
+   "title": "Failure handling and consistency across stores",
+   "prompt": "<p>The order service must update the order to DELIVERED and publish an event for the payment payout. What happens if the process crashes between the database commit and the publish? What happens when the Postgres primary dies, or a Cassandra node dies?</p>",
+   "hints": [
+    "Two systems, no shared transaction: the dual-write problem.",
+    "Write the event into the same database transaction.",
+    "What consistency level do GPS writes need?"
+   ],
+   "reference": "<p>Dual write: commit then publish can lose the event; publish then commit can announce something that never happened. Use the <b>transactional outbox</b>: in the same Postgres transaction insert the status change and an outbox row; a relay (or CDC on the WAL) publishes outbox rows and marks them sent. Consumers dedupe by event id because delivery is at-least-once.</p><p>Postgres primary failure: a synchronous or semi-synchronous replica is promoted (Patroni or a managed service); writes pause for seconds; with asynchronous replication the last commits can be lost, so payments use synchronous commit to at least one replica.</p><p>Cassandra node failure: with RF 3 and writes at ONE or LOCAL_QUORUM, GPS ingestion continues; hinted handoff and repair catch the node up. A lost point is acceptable, so ONE is fine for GPS writes; reads of the latest position can use ONE too.</p>",
+   "rubric": [
+    "names the dual-write problem",
+    "uses transactional outbox or CDC",
+    "consumers dedupe for at-least-once",
+    "relational failover with sync replica for payments",
+    "chooses consistency level for GPS by tolerance for loss",
+    "mentions hinted handoff or repair"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why is \"NoSQL scales, SQL doesn't\" a weak interview answer?",
+   "rubric": [
+    "scaling comes from partitioning by key, not from dropping SQL",
+    "relational DBs scale reads with replicas and can be sharded",
+    "distributed SQL exists (Spanner, CockroachDB)",
+    "the real question is access pattern and invariants"
+   ],
+   "model": "<p>Horizontal write scale comes from partitioning data by a key so each request touches one shard. Relational databases can be sharded too (Vitess, Citus, application sharding at Facebook and Instagram), and distributed SQL systems partition automatically while keeping transactions. Many NoSQL stores scale more easily because they refuse cross-partition operations by design. The useful answer states the access pattern, the invariants and the size, then shows which store meets them.</p>"
+  },
+  {
+   "q": "What breaks when you denormalize into a second table, and how do you keep the copies correct?",
+   "rubric": [
+    "every logical write becomes several physical writes",
+    "partial failure leaves copies disagreeing",
+    "use batches, idempotent retries, or derive copies from a log/CDC",
+    "periodic reconciliation catches drift"
+   ],
+   "model": "<p>Each update now writes to every copy. If the second write fails, the tables disagree: an order shows SHIPPED by customer and NEW by status. Remedies: Cassandra logged batches (atomic across tables, at a cost), idempotent retries until all copies succeed, or deriving the copies from one source via a log or CDC stream so they converge. A reconciliation job compares and repairs drift.</p>"
+  },
+  {
+   "q": "When would you NOT use a document store even though your objects look like JSON?",
+   "rubric": [
+    "data has many-to-many relationships queried from several sides",
+    "updates to shared data would touch many embedded copies",
+    "invariants span documents",
+    "documents could grow without bound"
+   ],
+   "model": "<p>When the same sub-entity is shared and updated (an author embedded in thousands of posts), when you query relationships from many directions, when invariants span several documents, or when an embedded array grows without bound (16 MB limit in MongoDB, and every update rewrites a large document). JSON shape alone is not the deciding factor; access patterns are. Postgres JSONB covers JSON with relational guarantees.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build a toy wide-column table and a query-first order store in one Java file (JDK 17+; run with <code>java WideColumnLab.java</code>).</p><ul><li><code>WideColumnTable</code>: partition key to a sorted map of clustering key to value; <code>put</code> (upsert), <code>get</code>, <code>range(pk, from, to, limit)</code> with [from, to) bounds, <code>delete</code> (drops empty partitions), and <code>scanWhereValueEquals</code>, which must visit every partition and reports how many it touched: the cost of querying without the key.</li><li><code>OrderStore</code>: two denormalized tables, <code>orders_by_customer</code> and <code>orders_by_status</code>, kept in sync on every write; a status change must move the row between status partitions.</li></ul><p>Fill each method that throws. Tests cover empty tables, upserts, bound handling, deletes, re-placing an order and a 100,000-row table.</p>",
+  "rubric": [
+   "range respects [from, to) and limit, and stays inside one partition",
+   "put on an existing key overwrites rather than duplicates",
+   "delete removes empty partitions",
+   "scan reports every partition touched",
+   "updateStatus removes the old status row and adds the new one",
+   "unknown order update changes nothing"
+  ],
+  "starter": "import java.util.*;\nimport java.util.function.BooleanSupplier;\n\npublic class WideColumnLab {\n    public static void main(String[] args) {\n        int failed = 0;\n        failed += run(\"empty table: get is null, range is empty, 0 partitions\", () -> {\n            WideColumnTable t = new WideColumnTable();\n            return t.get(\"p\", \"c\") == null && t.range(\"p\", \"\", \"~\", 10).isEmpty() && t.partitionCount() == 0;\n        });\n        failed += run(\"put then get\", () -> {\n            WideColumnTable t = new WideColumnTable();\n            t.put(\"user1\", \"2024-01-01\", \"a\");\n            return \"a\".equals(t.get(\"user1\", \"2024-01-01\")) && t.get(\"user2\", \"2024-01-01\") == null;\n        });\n        failed += run(\"put on the same key is an upsert, not a duplicate\", () -> {\n            WideColumnTable t = new WideColumnTable();\n            t.put(\"p\", \"c\", \"v1\"); t.put(\"p\", \"c\", \"v2\");\n            return \"v2\".equals(t.get(\"p\", \"c\")) && t.range(\"p\", \"\", \"~\", 10).size() == 1;\n        });\n        failed += run(\"range is sorted by clustering key whatever the insert order\", () -> {\n            WideColumnTable t = new WideColumnTable();\n            t.put(\"p\", \"03\", \"c\"); t.put(\"p\", \"01\", \"a\"); t.put(\"p\", \"02\", \"b\");\n            return t.range(\"p\", \"\", \"~\", 10).equals(List.of(\"a\", \"b\", \"c\"));\n        });\n        failed += run(\"range bounds are [from, to) and limit caps the result\", () -> {\n            WideColumnTable t = new WideColumnTable();\n            for (int i = 0; i < 10; i++) t.put(\"p\", String.format(\"%02d\", i), \"v\" + i);\n            return t.range(\"p\", \"03\", \"06\", 10).equals(List.of(\"v3\", \"v4\", \"v5\"))\n                && t.range(\"p\", \"03\", \"99\", 2).equals(List.of(\"v3\", \"v4\"))\n                && t.range(\"p\", \"05\", \"05\", 10).isEmpty();\n        });\n        failed += run(\"range never crosses into another partition\", () -> {\n            WideColumnTable t = new WideColumnTable();\n            t.put(\"a\", \"1\", \"a1\"); t.put(\"b\", \"1\", \"b1\"); t.put(\"b\", \"2\", \"b2\");\n            return t.range(\"a\", \"\", \"~\", 10).equals(List.of(\"a1\"));\n        });\n        failed += run(\"delete removes the row; empty partition disappears\", () -> {\n            WideColumnTable t = new WideColumnTable();\n            t.put(\"p\", \"1\", \"x\"); t.put(\"q\", \"1\", \"y\");\n            boolean first = t.delete(\"p\", \"1\");\n            boolean again = t.delete(\"p\", \"1\");\n            return first && !again && t.get(\"p\", \"1\") == null && t.partitionCount() == 1;\n        });\n        failed += run(\"query by value without the key scans every partition\", () -> {\n            WideColumnTable t = new WideColumnTable();\n            t.put(\"u1\", \"a\", \"red\"); t.put(\"u2\", \"b\", \"blue\"); t.put(\"u3\", \"c\", \"red\"); t.put(\"u3\", \"d\", \"green\");\n            List<String> hits = t.scanWhereValueEquals(\"red\");\n            return hits.equals(List.of(\"u1/a\", \"u3/c\")) && t.lastScanPartitionsTouched() == 3;\n        });\n        failed += run(\"OrderStore: by customer, sorted by order id\", () -> {\n            OrderStore s = new OrderStore();\n            s.placeOrder(\"alice\", \"o3\", \"NEW\"); s.placeOrder(\"alice\", \"o1\", \"NEW\"); s.placeOrder(\"bob\", \"o2\", \"NEW\");\n            return s.byCustomer(\"alice\").equals(List.of(\"o1\", \"o3\")) && s.byCustomer(\"carol\").isEmpty();\n        });\n        failed += run(\"OrderStore: status change moves the row between status partitions\", () -> {\n            OrderStore s = new OrderStore();\n            s.placeOrder(\"alice\", \"o1\", \"NEW\"); s.placeOrder(\"bob\", \"o2\", \"NEW\");\n            boolean ok = s.updateStatus(\"o1\", \"SHIPPED\");\n            return ok && s.byStatus(\"NEW\").equals(List.of(\"o2\")) && s.byStatus(\"SHIPPED\").equals(List.of(\"o1\"))\n                && s.byCustomer(\"alice\").equals(List.of(\"o1\"));\n        });\n        failed += run(\"OrderStore: updating an unknown order returns false and changes nothing\", () -> {\n            OrderStore s = new OrderStore();\n            s.placeOrder(\"alice\", \"o1\", \"NEW\");\n            return !s.updateStatus(\"nope\", \"SHIPPED\") && s.byStatus(\"SHIPPED\").isEmpty();\n        });\n        failed += run(\"OrderStore: placing the same order twice does not duplicate it\", () -> {\n            OrderStore s = new OrderStore();\n            s.placeOrder(\"alice\", \"o1\", \"NEW\"); s.placeOrder(\"alice\", \"o1\", \"NEW\");\n            return s.byCustomer(\"alice\").equals(List.of(\"o1\")) && s.byStatus(\"NEW\").equals(List.of(\"o1\"));\n        });\n        failed += run(\"OrderStore: same status twice is a no-op\", () -> {\n            OrderStore s = new OrderStore();\n            s.placeOrder(\"alice\", \"o1\", \"NEW\");\n            return s.updateStatus(\"o1\", \"NEW\") && s.byStatus(\"NEW\").equals(List.of(\"o1\"));\n        });\n        failed += run(\"large: 100,000 rows in 1,000 partitions\", () -> {\n            WideColumnTable t = new WideColumnTable();\n            for (int i = 0; i < 100_000; i++) t.put(\"p\" + (i % 1000), String.format(\"%06d\", i), (i == 77_777) ? \"needle\" : \"v\");\n            List<String> r = t.range(\"p7\", \"\", \"~\", 1000);\n            List<String> hits = t.scanWhereValueEquals(\"needle\");\n            return r.size() == 100 && t.partitionCount() == 1000 && hits.equals(List.of(\"p777/077777\"))\n                && t.lastScanPartitionsTouched() == 1000;\n        });\n        System.out.println(failed == 0 ? \"ALL PASSED\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int run(String name, BooleanSupplier t) {\n        try {\n            boolean ok = t.getAsBoolean();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n}\n\n// A toy wide-column table (Cassandra / Bigtable shape): partition key picks the partition,\n// rows inside a partition are kept sorted by clustering key.\nclass WideColumnTable {\n    private final Map<String, TreeMap<String, String>> partitions = new HashMap<>();\n    private int lastScan = 0;\n\n    void put(String pk, String ck, String value) {\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    String get(String pk, String ck) {\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    // Values with fromCk <= ck < toCk in ascending ck order, at most limit of them.\n    List<String> range(String pk, String fromCk, String toCk, int limit) {\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    // Return true if a row was removed. Drop the partition when it becomes empty.\n    boolean delete(String pk, String ck) {\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    int partitionCount() {\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    // No key given: visit every partition. Return \"pk/ck\" of matching rows, sorted.\n    // Record how many partitions were visited for lastScanPartitionsTouched().\n    List<String> scanWhereValueEquals(String value) {\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    int lastScanPartitionsTouched() { return lastScan; }\n\n    // Given: the clustering keys of one partition, ascending.\n    List<String> clusteringKeys(String pk) {\n        TreeMap<String, String> p = partitions.get(pk);\n        return p == null ? new ArrayList<>() : new ArrayList<>(p.keySet());\n    }\n}\n\n// Query-first design: one table per query, kept in sync on every write.\n//   orders_by_customer: pk = customer, ck = orderId, value = status\n//   orders_by_status:   pk = status,   ck = orderId, value = customer\n// plus a lookup orderId -> customer so updates know where the row lives.\nclass OrderStore {\n    private final WideColumnTable byCustomer = new WideColumnTable();\n    private final WideColumnTable byStatus = new WideColumnTable();\n    private final Map<String, String> customerOf = new HashMap<>();\n\n    // Write both copies. Placing an existing orderId again replaces it (no duplicates).\n    void placeOrder(String customer, String orderId, String status) {\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    // Move the order to newStatus in both tables. False if the order is unknown.\n    boolean updateStatus(String orderId, String newStatus) {\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    List<String> byCustomer(String customer) {\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    List<String> byStatus(String status) {\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    // Helper: the clustering keys (order ids) of one partition, in order.\n    private static List<String> keys(WideColumnTable t, String pk) {\n        return t.clusteringKeys(pk);\n    }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.BooleanSupplier;\n\npublic class WideColumnLab {\n    public static void main(String[] args) {\n        int failed = 0;\n        failed += run(\"empty table: get is null, range is empty, 0 partitions\", () -> {\n            WideColumnTable t = new WideColumnTable();\n            return t.get(\"p\", \"c\") == null && t.range(\"p\", \"\", \"~\", 10).isEmpty() && t.partitionCount() == 0;\n        });\n        failed += run(\"put then get\", () -> {\n            WideColumnTable t = new WideColumnTable();\n            t.put(\"user1\", \"2024-01-01\", \"a\");\n            return \"a\".equals(t.get(\"user1\", \"2024-01-01\")) && t.get(\"user2\", \"2024-01-01\") == null;\n        });\n        failed += run(\"put on the same key is an upsert, not a duplicate\", () -> {\n            WideColumnTable t = new WideColumnTable();\n            t.put(\"p\", \"c\", \"v1\"); t.put(\"p\", \"c\", \"v2\");\n            return \"v2\".equals(t.get(\"p\", \"c\")) && t.range(\"p\", \"\", \"~\", 10).size() == 1;\n        });\n        failed += run(\"range is sorted by clustering key whatever the insert order\", () -> {\n            WideColumnTable t = new WideColumnTable();\n            t.put(\"p\", \"03\", \"c\"); t.put(\"p\", \"01\", \"a\"); t.put(\"p\", \"02\", \"b\");\n            return t.range(\"p\", \"\", \"~\", 10).equals(List.of(\"a\", \"b\", \"c\"));\n        });\n        failed += run(\"range bounds are [from, to) and limit caps the result\", () -> {\n            WideColumnTable t = new WideColumnTable();\n            for (int i = 0; i < 10; i++) t.put(\"p\", String.format(\"%02d\", i), \"v\" + i);\n            return t.range(\"p\", \"03\", \"06\", 10).equals(List.of(\"v3\", \"v4\", \"v5\"))\n                && t.range(\"p\", \"03\", \"99\", 2).equals(List.of(\"v3\", \"v4\"))\n                && t.range(\"p\", \"05\", \"05\", 10).isEmpty();\n        });\n        failed += run(\"range never crosses into another partition\", () -> {\n            WideColumnTable t = new WideColumnTable();\n            t.put(\"a\", \"1\", \"a1\"); t.put(\"b\", \"1\", \"b1\"); t.put(\"b\", \"2\", \"b2\");\n            return t.range(\"a\", \"\", \"~\", 10).equals(List.of(\"a1\"));\n        });\n        failed += run(\"delete removes the row; empty partition disappears\", () -> {\n            WideColumnTable t = new WideColumnTable();\n            t.put(\"p\", \"1\", \"x\"); t.put(\"q\", \"1\", \"y\");\n            boolean first = t.delete(\"p\", \"1\");\n            boolean again = t.delete(\"p\", \"1\");\n            return first && !again && t.get(\"p\", \"1\") == null && t.partitionCount() == 1;\n        });\n        failed += run(\"query by value without the key scans every partition\", () -> {\n            WideColumnTable t = new WideColumnTable();\n            t.put(\"u1\", \"a\", \"red\"); t.put(\"u2\", \"b\", \"blue\"); t.put(\"u3\", \"c\", \"red\"); t.put(\"u3\", \"d\", \"green\");\n            List<String> hits = t.scanWhereValueEquals(\"red\");\n            return hits.equals(List.of(\"u1/a\", \"u3/c\")) && t.lastScanPartitionsTouched() == 3;\n        });\n        failed += run(\"OrderStore: by customer, sorted by order id\", () -> {\n            OrderStore s = new OrderStore();\n            s.placeOrder(\"alice\", \"o3\", \"NEW\"); s.placeOrder(\"alice\", \"o1\", \"NEW\"); s.placeOrder(\"bob\", \"o2\", \"NEW\");\n            return s.byCustomer(\"alice\").equals(List.of(\"o1\", \"o3\")) && s.byCustomer(\"carol\").isEmpty();\n        });\n        failed += run(\"OrderStore: status change moves the row between status partitions\", () -> {\n            OrderStore s = new OrderStore();\n            s.placeOrder(\"alice\", \"o1\", \"NEW\"); s.placeOrder(\"bob\", \"o2\", \"NEW\");\n            boolean ok = s.updateStatus(\"o1\", \"SHIPPED\");\n            return ok && s.byStatus(\"NEW\").equals(List.of(\"o2\")) && s.byStatus(\"SHIPPED\").equals(List.of(\"o1\"))\n                && s.byCustomer(\"alice\").equals(List.of(\"o1\"));\n        });\n        failed += run(\"OrderStore: updating an unknown order returns false and changes nothing\", () -> {\n            OrderStore s = new OrderStore();\n            s.placeOrder(\"alice\", \"o1\", \"NEW\");\n            return !s.updateStatus(\"nope\", \"SHIPPED\") && s.byStatus(\"SHIPPED\").isEmpty();\n        });\n        failed += run(\"OrderStore: placing the same order twice does not duplicate it\", () -> {\n            OrderStore s = new OrderStore();\n            s.placeOrder(\"alice\", \"o1\", \"NEW\"); s.placeOrder(\"alice\", \"o1\", \"NEW\");\n            return s.byCustomer(\"alice\").equals(List.of(\"o1\")) && s.byStatus(\"NEW\").equals(List.of(\"o1\"));\n        });\n        failed += run(\"OrderStore: same status twice is a no-op\", () -> {\n            OrderStore s = new OrderStore();\n            s.placeOrder(\"alice\", \"o1\", \"NEW\");\n            return s.updateStatus(\"o1\", \"NEW\") && s.byStatus(\"NEW\").equals(List.of(\"o1\"));\n        });\n        failed += run(\"large: 100,000 rows in 1,000 partitions\", () -> {\n            WideColumnTable t = new WideColumnTable();\n            for (int i = 0; i < 100_000; i++) t.put(\"p\" + (i % 1000), String.format(\"%06d\", i), (i == 77_777) ? \"needle\" : \"v\");\n            List<String> r = t.range(\"p7\", \"\", \"~\", 1000);\n            List<String> hits = t.scanWhereValueEquals(\"needle\");\n            return r.size() == 100 && t.partitionCount() == 1000 && hits.equals(List.of(\"p777/077777\"))\n                && t.lastScanPartitionsTouched() == 1000;\n        });\n        System.out.println(failed == 0 ? \"ALL PASSED\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int run(String name, BooleanSupplier t) {\n        try {\n            boolean ok = t.getAsBoolean();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n}\n\n// A toy wide-column table (Cassandra / Bigtable shape): partition key picks the partition,\n// rows inside a partition are kept sorted by clustering key.\nclass WideColumnTable {\n    private final Map<String, TreeMap<String, String>> partitions = new HashMap<>();\n    private int lastScan = 0;\n\n    void put(String pk, String ck, String value) {\n        partitions.computeIfAbsent(pk, k -> new TreeMap<>()).put(ck, value);\n    }\n\n    String get(String pk, String ck) {\n        TreeMap<String, String> p = partitions.get(pk);\n        return p == null ? null : p.get(ck);\n    }\n\n    // Values with fromCk <= ck < toCk in ascending ck order, at most limit of them.\n    List<String> range(String pk, String fromCk, String toCk, int limit) {\n        List<String> out = new ArrayList<>();\n        TreeMap<String, String> p = partitions.get(pk);\n        if (p == null || fromCk.compareTo(toCk) >= 0) return out;\n        for (String v : p.subMap(fromCk, true, toCk, false).values()) {\n            if (out.size() >= limit) break;\n            out.add(v);\n        }\n        return out;\n    }\n\n    // Return true if a row was removed. Drop the partition when it becomes empty.\n    boolean delete(String pk, String ck) {\n        TreeMap<String, String> p = partitions.get(pk);\n        if (p == null || p.remove(ck) == null) return false;\n        if (p.isEmpty()) partitions.remove(pk);\n        return true;\n    }\n\n    int partitionCount() {\n        return partitions.size();\n    }\n\n    // No key given: visit every partition. Return \"pk/ck\" of matching rows, sorted.\n    // Record how many partitions were visited for lastScanPartitionsTouched().\n    List<String> scanWhereValueEquals(String value) {\n        List<String> out = new ArrayList<>();\n        lastScan = 0;\n        for (Map.Entry<String, TreeMap<String, String>> p : partitions.entrySet()) {\n            lastScan++;\n            for (Map.Entry<String, String> row : p.getValue().entrySet())\n                if (row.getValue().equals(value)) out.add(p.getKey() + \"/\" + row.getKey());\n        }\n        Collections.sort(out);\n        return out;\n    }\n\n    int lastScanPartitionsTouched() { return lastScan; }\n\n    // Given: the clustering keys of one partition, ascending.\n    List<String> clusteringKeys(String pk) {\n        TreeMap<String, String> p = partitions.get(pk);\n        return p == null ? new ArrayList<>() : new ArrayList<>(p.keySet());\n    }\n}\n\n// Query-first design: one table per query, kept in sync on every write.\n//   orders_by_customer: pk = customer, ck = orderId, value = status\n//   orders_by_status:   pk = status,   ck = orderId, value = customer\n// plus a lookup orderId -> customer so updates know where the row lives.\nclass OrderStore {\n    private final WideColumnTable byCustomer = new WideColumnTable();\n    private final WideColumnTable byStatus = new WideColumnTable();\n    private final Map<String, String> customerOf = new HashMap<>();\n\n    // Write both copies. Placing an existing orderId again replaces it (no duplicates).\n    void placeOrder(String customer, String orderId, String status) {\n        String prevCustomer = customerOf.get(orderId);\n        if (prevCustomer != null) {            // re-placing: remove the old copies first\n            byStatus.delete(byCustomer.get(prevCustomer, orderId), orderId);\n            byCustomer.delete(prevCustomer, orderId);\n        }\n        customerOf.put(orderId, customer);\n        byCustomer.put(customer, orderId, status);\n        byStatus.put(status, orderId, customer);\n    }\n\n    // Move the order to newStatus in both tables. False if the order is unknown.\n    boolean updateStatus(String orderId, String newStatus) {\n        String customer = customerOf.get(orderId);\n        if (customer == null) return false;\n        String old = byCustomer.get(customer, orderId);\n        byStatus.delete(old, orderId);\n        byStatus.put(newStatus, orderId, customer);\n        byCustomer.put(customer, orderId, newStatus);\n        return true;\n    }\n\n    List<String> byCustomer(String customer) {\n        return keys(byCustomer, customer);\n    }\n\n    List<String> byStatus(String status) {\n        return keys(byStatus, status);\n    }\n\n    // Helper: the clustering keys (order ids) of one partition, in order.\n    private static List<String> keys(WideColumnTable t, String pk) {\n        return t.clusteringKeys(pk);\n    }\n}\n",
+  "filename": "WideColumnLab.java",
+  "run": "java WideColumnLab.java"
+ },
+ "test": [
+  {
+   "q": "A bank ledger: each transfer debits one account and credits another atomically, auditors run ad-hoc queries, peak 2,000 writes/s. First choice?",
+   "options": [
+    "Cassandra",
+    "Redis",
+    "A relational database such as PostgreSQL",
+    "A document store with each account as one document and no transactions"
+   ],
+   "answer": 2,
+   "why": "Atomic multi-row updates, constraints and ad-hoc queries at a rate one primary handles: that is the relational sweet spot. Cassandra and Redis lack multi-row ACID; a document store without transactions cannot keep two accounts consistent."
+  },
+  {
+   "q": "500,000 sensors each write a reading every second; the main query is \"last 24 hours of sensor X\"; data expires after 30 days. Best fit?",
+   "options": [
+    "A wide-column store partitioned by (sensor, day), clustered by time, with TTL",
+    "One PostgreSQL primary with a single table and an index on timestamp",
+    "A graph database",
+    "A document store with one document per sensor holding all its readings"
+   ],
+   "answer": 0,
+   "why": "500K appends/s with range reads per entity and TTL suits LSM-based wide-column storage. One relational primary would need sharding and heavy purging. One document per sensor grows without bound (and past MongoDB's 16 MB limit)."
+  },
+  {
+   "q": "Which are signs that a relational database is the better fit?",
+   "options": [
+    "2 million simple appends per second spread across many keys",
+    "Many-to-many relationships that are queried in varied, unplanned ways",
+    "Every request is a single get by key at very high scale",
+    "Invariants span several entities and must hold after every transaction"
+   ],
+   "answer": [
+    1,
+    3
+   ],
+   "why": "Ad-hoc relational queries and multi-entity invariants favour SQL. Massive simple appends and pure key lookups are where partitioned key-value and wide-column stores shine."
+  },
+  {
+   "q": "In Cassandra, why is a query that filters on a non-key column discouraged?",
+   "options": [
+    "It returns incorrect results",
+    "CQL rejects it in all cases",
+    "It takes a table-wide lock",
+    "Without the partition key it must visit every partition on every node: a cluster-wide scan"
+   ],
+   "answer": 3,
+   "why": "Cassandra routes by partition key. Without it the coordinator must ask all nodes to scan, which is why CQL demands ALLOW FILTERING (or an index) to run it. Results are correct, and Cassandra does not lock tables."
+  },
+  {
+   "q": "The lab's OrderStore keeps orders_by_customer and orders_by_status. What does the second table cost?",
+   "options": [
+    "Nothing; storage is free",
+    "Every status change writes to both tables, and the copies can disagree if one write fails",
+    "Reads by customer get slower",
+    "Reads by status need a join at query time"
+   ],
+   "answer": 1,
+   "why": "Denormalization moves work to write time and creates a consistency obligation between copies. Reads by status become a single partition read, with no join."
+  },
+  {
+   "q": "A user-profile document embeds every order the user ever placed. What goes wrong for heavy users?",
+   "options": [
+    "The document grows without bound toward the 16 MB limit, and each update rewrites a large document",
+    "MongoDB starts joining collections automatically",
+    "Indexes on the document stop working",
+    "Nothing; documents have no size limit"
+   ],
+   "answer": 0,
+   "why": "Unbounded embedded arrays are a classic document-model mistake. Embed a bounded recent slice; keep orders in their own collection keyed by user."
+  },
+  {
+   "q": "200,000 couriers each send a 100-byte GPS point every 4 seconds, kept 30 days, replication factor 3. Raw storage?",
+   "options": [
+    "About 390 GB",
+    "About 3.9 PB",
+    "About 39 TB",
+    "About 3.9 TB"
+   ],
+   "answer": 2,
+   "why": "50,000 writes/s x 100 B = 5 MB/s = 432 GB/day; x 30 days = about 13 TB; x 3 replicas = about 39 TB."
+  },
+  {
+   "q": "Why do key-value and wide-column stores scale writes horizontally more easily than a single-primary relational database?",
+   "options": [
+    "They use faster disks",
+    "Every request carries a partition key, so it goes to one shard with no cross-shard coordination",
+    "They do not persist writes",
+    "SQL parsing is the bottleneck in relational databases"
+   ],
+   "answer": 1,
+   "why": "Partitioning by a key every request names lets the cluster add nodes and spread load. They persist writes (commit log plus memtable), and SQL parsing is rarely the bottleneck."
+  }
+ ],
+ "recall": [
+  {
+   "q": "First question to ask before naming a database?",
+   "a": "<p>What are the access patterns: which queries by which key, how many per second, which invariants, how big and for how long?</p>"
+  },
+  {
+   "q": "What does a partition key decide, and what does a clustering key decide?",
+   "a": "<p>Partition key: which node(s) and partition hold the row. Clustering key: the sort order inside the partition, which makes range reads sequential.</p>"
+  },
+  {
+   "q": "Two partition-key mistakes?",
+   "a": "<p>Low cardinality (hot partition, for example status or day alone) and unbounded growth (all of one entity's history in one partition). Fix with a bucket such as (entity, day).</p>"
+  },
+  {
+   "q": "What is denormalization's price?",
+   "a": "<p>Every logical write updates several copies, and you must keep them consistent (batches, idempotent retries, CDC-derived copies, reconciliation).</p>"
+  },
+  {
+   "q": "How does DynamoDB replicate a partition?",
+   "a": "<p>Three replicas across availability zones; the replication group elects a leader with Multi-Paxos, and the leader serves writes and strongly consistent reads (2022 ATC paper).</p>"
+  },
+  {
+   "q": "How do you update a relational DB and publish an event without losing either?",
+   "a": "<p>Transactional outbox: write the change and an outbox row in one transaction; a relay or CDC publishes the row; consumers dedupe.</p>"
+  },
+  {
+   "q": "Name stores that blur the SQL/NoSQL line.",
+   "a": "<p>PostgreSQL JSONB, MongoDB multi-document transactions, DynamoDB transactions, Spanner and CockroachDB (distributed SQL).</p>"
+  }
+ ]
+}

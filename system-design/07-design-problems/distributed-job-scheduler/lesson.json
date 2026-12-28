@@ -1,0 +1,515 @@
+{
+ "id": "sd-distributed-job-scheduler-v1",
+ "title": "Design a Distributed Job Scheduler (cron at scale)",
+ "kind": "system-design",
+ "level": "hard",
+ "category": "07-design-problems",
+ "minutes": 75,
+ "learner": "cloud engineer on a MapR team, strong in distributed systems, large data, OS and file systems; codes Java/Go/C++/C; preparing for L5/SD3 at MANGO companies and building deep internals knowledge; angle: separating trigger from execution, sharded trigger ownership, timing wheels, leases with fencing tokens and at-least-once semantics",
+ "why": "<p>Cron on one machine is simple, but if that machine dies, nightly billing doesn't run and nobody notices until customers complain. Put cron on every machine and billing runs ten times. In between lie the real questions: who decides that a job is due, who runs it, what happens when the runner freezes halfway, and what <i>exactly once</i> can even mean when machines and networks fail.</p><p>A distributed scheduler is a small consensus problem (one owner per trigger), a timer problem (millions of deadlines, mostly far away) and a delivery problem (at-least-once execution plus idempotency), stacked on top of each other.</p>",
+ "analogy": "<p>The OS kernel's timer and run queue. The kernel keeps millions of pending timeouts in a timer wheel and, when one expires, puts a task on a CPU's run queue; the scheduler then decides which CPU actually runs it. Trigger and execution are separate layers there too.</p><p>Where it breaks: a kernel has one clock and its CPUs share memory, so 'this task is running on CPU 3' is a fact. Across machines there is no shared memory and no shared clock. 'Worker 7 is running the job' is only a lease that may already have expired while worker 7 sits in a GC pause, still believing it is the owner.</p>",
+ "steps": [
+  {
+   "title": "Two halves: deciding when, and running safely",
+   "body": "<p>Split the problem early, the way interviewers like:</p><ul><li><b>Trigger plane:</b> stores schedules (cron expression, time zone, misfire policy) and emits a <b>run</b> when one is due. The run's identity is <code>jobId@scheduledTime</code>.</li><li><b>Execution plane:</b> a queue of runs plus a fleet of workers that claim, execute, heartbeat and report.</li></ul><p>Naive designs and what kills them:</p><ul><li><b>One cron box:</b> a single point of failure, no history, no retries.</li><li><b>Cron on every box:</b> N copies of each run.</li><li><b>A DB poll loop on every box:</b> <code>SELECT * FROM jobs WHERE next_run &lt;= now()</code> works until two pollers grab the same row. Fix it with row locks: <code>FOR UPDATE SKIP LOCKED</code> lets concurrent pollers take disjoint rows. Airflow 2's HA scheduler and Quartz's clustered JDBC store both rely on database locks.</li></ul>",
+   "check": {
+    "q": "Three scheduler instances poll the same jobs table every second with <code>SELECT ... WHERE next_run <= now() FOR UPDATE SKIP LOCKED LIMIT 100</code>, then advance next_run and commit. Which statements are true?",
+    "options": [
+     "Two instances cannot both claim the same due row in overlapping transactions",
+     "This design gives exactly-once execution of the job's side effects",
+     "At large scale the database becomes the bottleneck, because every poll scans the due-time index and takes row locks",
+     "If an instance commits the next_run update and then crashes before handing off the run, the run can be lost unless the hand-off is in the same transaction",
+     "SKIP LOCKED makes waiting pollers block until the lock holder commits"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "SKIP LOCKED skips rows another transaction has locked, so concurrent pollers take disjoint rows and never wait (which is why the last option is wrong). It protects <i>claiming</i>, not side effects: the job can still run twice if a worker retries after a timeout. Every poll hits one shared index and lock manager, so the DB caps throughput. Advancing next_run and enqueuing the run must be atomic (same transaction, or a transactional outbox); otherwise a crash between them drops the run."
+   }
+  },
+  {
+   "title": "Finding what is due: polling vs a timing wheel",
+   "body": "<p>Holding 10 M future deadlines and finding the due ones cheaply is a classic OS problem.</p><ul><li><b>Sorted index / min-heap:</b> O(log n) insert and pop. Fine for thousands of timers; a heap of millions with frequent cancels gets expensive.</li><li><b>Hashed timing wheel</b> (Varghese and Lauck, 1987): an array of S slots, each one tick wide. A timer due at tick T goes in slot <code>T mod S</code>. Every tick the wheel turns one slot and fires the entries whose due tick has come. Insert and cancel are O(1). Timers more than one revolution away wait in the same slot for a later round.</li><li><b>Hierarchical wheels:</b> seconds, minutes, hours, like a clock's hands. Far timers sit in a coarse wheel and cascade down as they approach. Kafka uses this for delayed requests (its purgatory) and only advances the wheel when a bucket is actually due, via a DelayQueue of buckets, so empty ticks cost nothing.</li></ul><p>The trace: 8 slots, tick = 100 ms. Timer <i>near</i> due at 200 ms, <i>far</i> at 1,000 ms.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "s0",
+       "s1",
+       "s2: near(t2), far(t10)",
+       "s3",
+       "s4",
+       "s5",
+       "s6",
+       "s7"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "cur": 0
+      },
+      "state": "near: dueTick 2 -> slot 2\nfar: dueTick 10 -> slot 10 mod 8 = 2",
+      "note": "Both land in slot 2. far is a full revolution away."
+     },
+     {
+      "cells": [
+       "s0",
+       "s1",
+       "s2: near(t2), far(t10)",
+       "s3",
+       "s4",
+       "s5",
+       "s6",
+       "s7"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "cur": 2
+      },
+      "state": "tick 2: visit slot 2\nnear: 2 <= 2 fire\nfar: 10 > 2 keep",
+      "note": "Only near fires. Without the dueTick check, far would fire 800 ms early."
+     },
+     {
+      "cells": [
+       "s0",
+       "s1",
+       "s2: far(t10)",
+       "s3",
+       "s4",
+       "s5",
+       "s6",
+       "s7"
+      ],
+      "hot": [],
+      "pointers": {
+       "cur": 7
+      },
+      "state": "ticks 3..9 visit slots 3..7, 0, 1",
+      "note": "Each tick touches one slot. Cost is O(entries in that slot), not O(all timers)."
+     },
+     {
+      "cells": [
+       "s0",
+       "s1",
+       "s2: far(t10)",
+       "s3",
+       "s4",
+       "s5",
+       "s6",
+       "s7"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "cur": 2
+      },
+      "state": "tick 10: visit slot 2\nfar: 10 <= 10 fire",
+      "note": "Second revolution: far fires on time."
+     }
+    ]
+   },
+   "check": {
+    "q": "A wheel has 60 slots of 1 s and holds 10 M timers spread evenly over the next 24 hours. Which statements are true?",
+    "options": [
+     "Each slot holds about 167,000 timers, and every tick scans all of them even though only about 1/1,440 are due",
+     "Inserting and cancelling a timer stay O(1)",
+     "A hierarchical wheel (seconds, minutes, hours) would keep far-away timers out of the per-second scan",
+     "A min-heap would fire timers in the wrong order",
+     "Raising the slot count to 86,400 makes each tick touch only about the timers due in that second"
+    ],
+    "answer": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "why": "10 M / 60 slots ≈ 167 K per slot, and a 24 h horizon is 1,440 revolutions, so each tick scans entries mostly due in later rounds. Insert and cancel are still hashing into a slot. Hierarchical wheels or a slot per second of the horizon both fix the scan: 86,400 slots × 1 s covers 24 h in one revolution, so ~116 timers per slot, all due. A min-heap fires in correct order; its cost is O(log n) per operation, not wrong ordering."
+   }
+  },
+  {
+   "title": "Sharding trigger ownership",
+   "body": "<p>One scheduler process cannot own 10 M schedules, and two must never own the same one. Standard pattern:</p><ul><li>Hash <code>jobId</code> into P partitions (say 1,024).</li><li>Each partition has exactly one <b>owner</b>, decided by a lease in a coordination service (etcd, ZooKeeper) or by a consensus group. Owners renew the lease; if one dies, another takes the partition after the lease expires.</li><li>The owner loads its partition's schedules due in the next window (say 1 hour) into an in-memory timing wheel, and refreshes on schedule changes.</li><li>When a timer fires, the owner writes the run <code>jobId@scheduledTime</code> durably (a DB row or a Kafka message) and only then advances the schedule's <code>next_run</code>. Kafka-style partitions, HDFS block ownership and Kubernetes leader election all use the same idea: <b>exclusive ownership per shard by lease</b>.</li></ul>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  API[\"Job API: create/update/pause\"] --> DB[(\"schedules: partitioned by hash(jobId)\")]\n  C[\"etcd / ZooKeeper: partition leases\"] --- S1[\"scheduler A owns p0..p511\"]\n  C --- S2[\"scheduler B owns p512..p1023\"]\n  DB --> S1\n  DB --> S2\n  S1 -->|\"timing wheel fires\"| Q[[\"run queue (Kafka / DB)\"]]\n  S2 --> Q\n  Q --> W1[\"worker\"]\n  Q --> W2[\"worker\"]\n  W1 -->|\"heartbeat, result\"| RS[(\"run state: leases, tokens, status\")]\n  W2 --> RS"
+   },
+   "check": {
+    "q": "Scheduler A owns partition 7 but stalls in a 40 s GC pause; its lease is 10 s. Scheduler B takes partition 7. A wakes and fires the 09:00 trigger for job X, which B already fired. Which statements are true?",
+    "options": [
+     "With run identity <code>X@09:00</code> and a unique constraint on it, the second insert fails and the duplicate run is never created",
+     "A's write could be fenced if every write carries the partition lease's epoch and the store rejects epochs lower than the latest it has seen",
+     "Lease expiry alone guarantees A cannot act after B takes over",
+     "A should check its lease before every write, which fully closes the race",
+     "Making leases longer removes the problem"
+    ],
+    "answer": [
+     0,
+     1
+    ],
+    "why": "Deterministic run identity turns a duplicate trigger into an idempotent no-op at the store. Fencing by epoch, as in ZooKeeper zxid or Chubby sequencers, makes the store reject the stale owner. Lease expiry does not stop a paused process; it only lets someone else start. Checking the lease before writing still leaves a window between the check and the write (the pause can land there). Longer leases only lengthen failover; the pause can always be longer."
+   }
+  },
+  {
+   "title": "Execution: at-least-once, leases and fencing tokens",
+   "body": "<p>A worker claims a run by taking a <b>lease</b> with a TTL and heartbeats to renew it. If the heartbeats stop, the lease expires and another worker retries the run. That is <b>at-least-once</b>: a run can execute twice (the first worker was slow, not dead).</p><p>Two tools make that safe:</p><ul><li><b>Fencing token:</b> every successful acquire gets a strictly larger token. The worker passes it on every side-effecting write and on completion, and the store rejects anything older than the newest token it has seen. A worker resuming from a pause gets rejected.</li><li><b>Idempotency:</b> the job's own effects are keyed by <code>jobId@scheduledTime</code> (an upsert, not an insert; a payment with an idempotency key), so running twice yields one effect.</li></ul><p>Exactly-once execution of arbitrary side effects is not achievable; <i>effectively once</i> = at-least-once delivery + idempotent effects.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n  participant W1 as worker 1\n  participant L as lease store\n  participant W2 as worker 2\n  participant S as target store\n  W1->>L: acquire X@09:00 (ttl 30s)\n  L-->>W1: token 41\n  Note over W1: GC pause 60s\n  W2->>L: acquire X@09:00 (expired)\n  L-->>W2: token 42\n  W2->>S: write result (token 42)\n  S-->>W2: ok, highest = 42\n  W1->>S: write result (token 41)\n  S-->>W1: rejected: 41 < 42\n  W2->>L: complete (token 42)"
+   },
+   "check": {
+    "q": "Which statement about the lease-and-token scheme is correct?",
+    "options": [
+     "Fencing only works if the resource being written checks the token; a token that nothing checks protects nothing",
+     "Heartbeating every second guarantees a run never executes twice",
+     "The token can be the worker's hostname, as long as it is unique",
+     "With fencing tokens, the job no longer needs to be idempotent",
+     "Fencing tokens only need to be unique, not ordered"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "Only the first is correct. The guarantee lives in the store that compares tokens (Kleppmann's point about Redlock-style locks). Heartbeats shorten detection but a pause or partition can still outlast the lease. A hostname is not monotonic, and comparison needs order: the store accepts only the newest. Tokens reject <i>late</i> writes, but a worker can crash after its effect and before marking completion, so the retry re-executes, and idempotency is still required."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<ul><li><b>Google's distributed cron</b> (described in the SRE book, chapter 'Distributed Periodic Scheduling with Cron'): replicas in a Paxos group; only the leader launches jobs. It records in Paxos that a launch is <i>about to start</i> and that it <i>finished</i>, so a new leader knows which launches may be partial. It is explicit that launching is not idempotent in general, and pushes jobs to be idempotent or to have state a new leader can look up.</li><li><b>Kubernetes CronJob controller:</b> one controller (leader-elected) creates Job objects named from the scheduled time, which makes creation idempotent. <code>concurrencyPolicy</code> is Allow, Forbid or Replace; <code>startingDeadlineSeconds</code> bounds how late a missed run may start; if it counts more than 100 missed schedules it stops trying and logs an error.</li><li><b>Airflow 2:</b> several schedulers run active-active and coordinate through the metadata DB with <code>SELECT ... FOR UPDATE SKIP LOCKED</code>; no separate consensus system.</li><li><b>Quartz (Java):</b> clustered mode uses a lock row in the JDBC store; misfire instructions per trigger such as fire-now or do-nothing.</li><li><b>Kafka:</b> hierarchical timing wheels for delayed operations, advanced through a DelayQueue of buckets.</li><li><b>Temporal / Cadence:</b> durable timers stored as events in the workflow history, sharded by workflow ID; a timer survives process restarts because it is state, not a sleeping thread.</li></ul>",
+   "check": {
+    "q": "Why does the Kubernetes CronJob controller name each Job deterministically from its scheduled time?",
+    "options": [
+     "So a controller that restarts and retries creation hits 'already exists' instead of creating a duplicate Job",
+     "Because Kubernetes forbids random names",
+     "So that concurrencyPolicy: Forbid can be implemented without any state",
+     "So the run identity is the same thing as the idempotency key: <code>cronjob@scheduledTime</code>"
+    ],
+    "answer": [
+     0,
+     3
+    ],
+    "why": "A deterministic name makes 'create run' idempotent: the API server rejects a second object with the same name. That is the <code>jobId@scheduledTime</code> identity from this lesson. Kubernetes allows generated names (generateName) in general. Forbid still needs to know whether a previous Job is active, which the controller reads from the cluster's Job objects, not from the name alone."
+   }
+  },
+  {
+   "title": "Misfires, time zones and the top-of-the-hour stampede",
+   "body": "<p><b>Misfire:</b> the scheduler was down from 01:00 to 04:30 and a job runs hourly. Run 02:00, 03:00 and 04:00 (catch up), only 04:00 (coalesce), or nothing until 05:00 (skip)? A backup wants coalesce; hourly billing wants every slot; a cache warm-up wants skip. Make it a per-job policy, like Quartz's misfire instructions.</p><p><b>Time zones and DST:</b> <i>02:30 every day in America/New_York</i> does not exist on the spring-forward day and happens twice on fall-back. Store schedules with an explicit IANA zone, compute next fire times in that zone, convert to UTC for the wheel, and document the DST rule (skip or run once).</p><p><b>Stampede:</b> humans love <code>0 0 * * *</code>. If 30 % of 10 M jobs fire at midnight UTC, workers see 3 M runs at once. Mitigations: let jobs declare a tolerance window and spread them with deterministic jitter (hash of jobId); rate-limit the run queue per tenant; autoscale workers ahead of known peaks.</p><p><b>Backpressure:</b> if workers fall behind, the queue grows and runs start late. Track <i>schedule lag</i> (start time minus scheduled time) as the key SLO metric.</p>",
+   "check": {
+    "q": "A job is scheduled <code>0 * * * *</code> (hourly) with policy FIRE_ONCE. The scheduler was down from 01:10 to 04:30. Which statements are true?",
+    "options": [
+     "On recovery it launches exactly one run, for the 04:00 slot",
+     "It launches runs for 02:00, 03:00 and 04:00",
+     "The next regular run after recovery is 05:00",
+     "The run it launches should carry identity <code>job@04:00</code>, not <code>job@04:30</code>",
+     "FIRE_ONCE is the right policy for an hourly billing job"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "Missed slots are 02:00, 03:00 and 04:00; coalescing launches one run for the latest (04:00), and then the schedule continues at 05:00. The identity uses the scheduled slot, not the wall-clock launch time, so a retry or a second scheduler produces the same key. Launching all three is FIRE_ALL. Billing per hour needs every slot (FIRE_ALL), otherwise two hours go unbilled."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "1. Requirements",
+   "prompt": "<p><i>Design a distributed cron service for the whole company.</i> Write functional and non-functional requirements and the clarifying questions that change the design.</p>",
+   "hints": [
+    "One-off delayed jobs or only recurring ones?",
+    "What does the customer expect when a run fails or is missed?",
+    "How late is too late?"
+   ],
+   "reference": "<p><b>Functional:</b> create, update, pause and delete jobs with a cron expression or a one-off time, plus a time zone; run a payload (container image, HTTP callback or queue message); retries with backoff; per-job misfire and concurrency policy (allow, forbid, replace); run history and logs; manual trigger.</p><p><b>Non-functional:</b> 10 M schedules; launch within 1 s of scheduled time at p99 (schedule lag); no lost runs; at-least-once execution, duplicates rare and identifiable; trigger plane highly available (no single point of failure); multi-tenant isolation.</p><p><b>Questions:</b> are payloads idempotent, and can we require an idempotency key? Do we run the job, or only call back the owner? (Callbacks shrink the problem.) Typical job duration? Are there tight dependencies between jobs (that is a workflow engine, like Airflow or Temporal, a bigger scope)?</p>",
+   "rubric": [
+    "separates scheduling from execution",
+    "states at-least-once and why exactly-once is not promised",
+    "defines schedule lag as an SLO",
+    "asks about idempotency of jobs",
+    "includes misfire and concurrency policies",
+    "scopes out DAG workflows or asks about them"
+   ]
+  },
+  {
+   "title": "2. Capacity estimate",
+   "prompt": "<p>Estimate trigger rate (average and peak), concurrent runs, worker fleet and storage. Show the arithmetic.</p>",
+   "hints": [
+    "Average interval per job gives the average rate.",
+    "Concurrency = rate x duration (Little's law).",
+    "Peaks come from humans choosing round times."
+   ],
+   "reference": "<p><b>Assume:</b> 10 M schedules, average one run per hour, average run 60 s, a worker runs 50 jobs at once.</p><p><b>Average trigger rate:</b> 10 M / 3,600 s ≈ 2,800 runs/s.</p><p><b>Peak:</b> if 30 % fire at the top of the hour = 3 M runs. Launching them within 1 s would need 3 M/s: impossible and pointless. Spread over a 60 s tolerance window: 50 K runs/s. This is why jobs need a declared tolerance.</p><p><b>Concurrency (Little's law):</b> 2,800/s × 60 s ≈ 168 K concurrent runs on average → 168 K / 50 ≈ 3,400 workers, more at peak.</p><p><b>Storage:</b> schedules 10 M × 1 KB = 10 GB (fits one sharded DB). Run history: 2,800 × 86,400 ≈ 242 M runs/day × 500 B ≈ 120 GB/day; 30-day retention ≈ 3.6 TB, partitioned by day and dropped whole.</p><p><b>Scheduler shards:</b> 1,024 partitions ≈ 10 K schedules each; at 2,800/s total, a handful of scheduler nodes suffices. The hard part is correctness and the peak, not average throughput.</p>",
+   "rubric": [
+    "computes about 2,800 runs/s average",
+    "identifies the top-of-hour peak and quantifies it",
+    "uses Little's law for concurrency",
+    "sizes the worker fleet",
+    "sizes run history and plans time-partitioned retention"
+   ]
+  },
+  {
+   "title": "3. API and data model",
+   "prompt": "<p>Define the job API and the tables (or topics) for schedules, runs and leases. What is the run's identity?</p>",
+   "hints": [
+    "What key makes 'create run' idempotent?",
+    "Which fields does the scheduler need to scan quickly?"
+   ],
+   "reference": "<p><b>API:</b> <code>POST /jobs {cron, tz, payload, retry, misfire_policy, concurrency_policy, tolerance_s}</code>, <code>PATCH /jobs/{id}</code> (pause, update), <code>POST /jobs/{id}/trigger</code>, <code>GET /jobs/{id}/runs</code>.</p><p><b>schedules</b> (partition key = hash(job_id) mod 1,024): job_id, cron, tz, payload ref, policies, <code>next_run_utc</code>, version. Index (partition, next_run_utc) for loading the next window.</p><p><b>runs:</b> primary key <code>(job_id, scheduled_time)</code>: this is the identity and the idempotency key. Fields: status (pending, leased, succeeded, failed, dead), attempt, lease_owner, lease_expires_at, fencing_token, started/finished times.</p><p><b>partition_leases</b> in etcd: partition → owner, epoch.</p><p>Rejected: a random UUID per run. A retried or duplicated trigger would create a second run with a new ID, and nothing could detect the duplicate.</p>",
+   "rubric": [
+    "run identity is (job_id, scheduled_time)",
+    "schedules partitioned by job id with a next-run index",
+    "run row holds lease owner, expiry and fencing token",
+    "pause and manual trigger in the API",
+    "explains why random run IDs are rejected"
+   ]
+  },
+  {
+   "title": "4. High-level design",
+   "prompt": "<p>Describe the components and the life of one run from 'due' to 'succeeded'.</p>",
+   "hints": [
+    "Who owns which schedules, and how is that decided?",
+    "What makes the hand-off from trigger to queue safe?",
+    "How does a worker claim a run?"
+   ],
+   "reference": "<p><b>Job API</b> (stateless) writes schedules. <b>Scheduler nodes</b> hold partition leases in etcd; each owner loads schedules due within the next hour into a timing wheel and watches for changes (change stream, or a version bump that is polled). On fire: in one transaction insert the run row <code>(job, slot)</code> and advance <code>next_run</code> (or write the run to Kafka through a transactional outbox). <b>Dispatch:</b> run rows go to a queue partitioned by tenant for fairness. <b>Workers</b> claim a run: conditional update to leased with a new fencing token and a TTL; heartbeat every TTL/3; report success or failure with the token. A <b>reaper</b> finds expired leases and requeues them with attempt+1 and backoff, up to max attempts, then moves the run to dead (DLQ) and alerts.</p><p>Rejected: the scheduler executing jobs itself. It couples trigger availability to job behaviour (a job that eats memory takes down the scheduler) and prevents independent scaling.</p>",
+   "rubric": [
+    "partition ownership via leases in a coordination service",
+    "timing wheel loaded with a near-future window",
+    "atomic run creation and next_run advance",
+    "worker claim with lease, heartbeat and fencing token",
+    "reaper with retries, backoff and dead-letter",
+    "rejects scheduler-executes-job with a reason"
+   ]
+  },
+  {
+   "title": "5. Deep dive: failover of a scheduler partition",
+   "prompt": "<p>Scheduler A owns partition 7 and crashes at 08:59:59.5, just as the 09:00 triggers come due. Walk through exactly what happens and why no run is lost or doubled.</p>",
+   "hints": [
+    "When can B take over?",
+    "How does B know which 09:00 runs A already created?",
+    "What if A was paused, not dead?"
+   ],
+   "reference": "<p>1. A's etcd lease (TTL 10 s) expires around 09:00:09. B's watch sees it and B acquires partition 7 with epoch e+1.</p><p>2. B loads partition 7 from the DB. Any schedule whose <code>next_run_utc</code> is ≤ now is overdue. Because A advanced next_run in the same transaction that inserted the run, a schedule still showing 09:00 means its run was not created; one showing 10:00 means it was.</p><p>3. B applies each job's misfire policy (9 s late is within tolerance for most, so it fires) and inserts <code>(job, 09:00)</code>. If A had actually inserted it (a race), the primary key rejects the duplicate.</p><p>4. If A was paused, not dead, and wakes up: its writes carry epoch e, and the DB's conditional update <code>WHERE partition_epoch &lt;= e</code> fails, or the primary key absorbs it. A notices its lease is gone and drops the partition.</p><p>Worst case: runs from partition 7 start about 10 s late. That is the price of lease-based failover; shorter TTLs trade lower lag against false failovers during GC pauses or network blips.</p>",
+   "rubric": [
+    "takeover only after lease expiry",
+    "new owner derives what was fired from durable next_run state",
+    "duplicate run creation rejected by the run primary key",
+    "stale owner fenced by epoch",
+    "quantifies failover lag and the TTL trade-off"
+   ]
+  },
+  {
+   "title": "6. Failure handling",
+   "prompt": "<p>List the failures and responses: worker crash, worker pause, poison job, coordination service outage, DB outage, thundering herd, clock skew.</p>",
+   "hints": [
+    "Which failure causes duplicates, and which causes loss?",
+    "What runs forever and blocks a forbid-concurrency job?"
+   ],
+   "reference": "<ul><li><b>Worker crash:</b> heartbeats stop, lease expires, reaper retries with a new token; the job must be idempotent on <code>job@slot</code>.</li><li><b>Worker pause:</b> it may finish after a retry started; fencing tokens reject its writes and its completion.</li><li><b>Poison job:</b> it crashes every worker. Cap attempts, exponential backoff, then a dead-letter state plus an alert to the owner; per-job timeouts kill runaway runs (and free a Forbid-concurrency job).</li><li><b>etcd down:</b> existing owners keep their partitions until their leases would expire, then stop firing (safety over liveness); no new owners can be elected, so runs are delayed, not duplicated.</li><li><b>DB down:</b> schedulers cannot record runs, so they stop firing and catch up with the misfire policy on recovery; the timing wheel never fires without a durable write.</li><li><b>Thundering herd:</b> tolerance windows with jitter, per-tenant rate limits on dispatch, pre-scaling before known peaks.</li><li><b>Clock skew:</b> scheduler nodes use NTP-disciplined clocks; ownership correctness relies on lease <i>durations</i> measured locally (monotonic clock), not on comparing wall clocks across hosts.</li></ul>",
+   "rubric": [
+    "retry after lease expiry with idempotent jobs",
+    "fencing for paused workers",
+    "max attempts plus DLQ for poison jobs",
+    "coordination outage favours safety over liveness",
+    "no firing without a durable record",
+    "jitter or rate limiting for peaks",
+    "monotonic clocks for lease timing"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why can't a distributed scheduler promise exactly-once execution, and what does it promise instead?",
+   "rubric": [
+    "worker can crash after the effect and before acknowledging",
+    "cannot distinguish slow from dead (FLP-style uncertainty)",
+    "retries therefore duplicate",
+    "promises at-least-once plus deduplication by run identity",
+    "effectively-once requires idempotent or transactional effects"
+   ],
+   "model": "<p>The scheduler learns about a run's outcome only through messages. If a worker goes silent, it may be dead, partitioned or paused; the scheduler must either retry (risking a duplicate) or not (risking loss). And a worker can perform the effect and crash before recording success. So the honest guarantee is at-least-once with a stable run identity (<code>job@slot</code>). Combined with idempotent effects keyed on it, or effects written in the same transaction as the completion record, you get effectively-once outcomes.</p>"
+  },
+  {
+   "q": "When would you choose a DB polling scheduler (Airflow style) over sharded owners with timing wheels?",
+   "rubric": [
+    "polling is simpler with fewer moving parts",
+    "fine up to thousands of due rows per second",
+    "SKIP LOCKED gives safe concurrency",
+    "sharded wheels needed for millions of timers or sub-second precision",
+    "mentions DB as the bottleneck and SPOF"
+   ],
+   "model": "<p>For thousands of jobs and second-level precision, a DB with an index on next_run and <code>FOR UPDATE SKIP LOCKED</code> is hard to beat: one source of truth, transactional run creation, no consensus system to operate. It breaks down when the poll rate and lock churn saturate the DB (millions of timers, sub-second timing) or when one DB is too big a failure domain. Then shard ownership and keep timers in memory, with the DB or log only recording fired runs.</p>"
+  },
+  {
+   "q": "What breaks if the scheduler advances next_run before durably recording the run, and what breaks if it records the run before advancing next_run, in separate transactions?",
+   "rubric": [
+    "advance first then crash: run lost",
+    "record first then crash: a new owner fires it again",
+    "duplicate is absorbed by run primary key",
+    "so prefer record-first or a single transaction",
+    "states loss is worse than a detectable duplicate"
+   ],
+   "model": "<p>Advance first, crash: the schedule says 10:00 and no 09:00 run exists, so it is silently lost. Record first, crash: the run exists but the schedule still says 09:00, so the next owner fires it again; with run identity <code>(job, 09:00)</code> as the primary key, that second insert fails, so nothing happens twice. So record-first (or one transaction) is right: it turns the failure into a harmless duplicate attempt instead of silent loss.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build three core pieces of a scheduler, all deterministic (time is passed in):</p><ul><li><code>TimingWheel</code>: a hashed timing wheel with rounds. Timers in the same slot but a later revolution must not fire early; cancel is supported; overdue timers fire on the next tick.</li><li><code>LeaseTable</code>: claim a run with a TTL lease, renew it, and complete it. Every acquire issues a larger fencing token; a stale token cannot renew or complete; a completed run cannot be claimed again.</li><li><code>Misfire</code>: after downtime, decide which missed slots to run (FIRE_ALL, FIRE_ONCE, SKIP) and the next future slot.</li></ul><p>Run with <code>java SchedulerLab.java</code> (JDK 17+).</p>",
+  "filename": "SchedulerLab.java",
+  "run": "java SchedulerLab.java",
+  "starter": "import java.util.*;\n\npublic class SchedulerLab {\n    static int failures = 0;\n\n    static void check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        if (!ok) failures++;\n    }\n\n    public static void main(String[] args) {\n        // ---------- Part 1: hashed timing wheel ----------\n        {\n            TimingWheel w = new TimingWheel(8, 100, 0);\n            check(\"empty wheel fires nothing\", w.advanceTo(10_000).isEmpty());\n        }\n        {\n            TimingWheel w = new TimingWheel(8, 100, 0);\n            w.schedule(\"a\", 250);  // first tick at or after 250 ms is tick 3 (300 ms)\n            check(\"not fired before its tick\", w.advanceTo(299).isEmpty());\n            check(\"fired at tick 3\", w.advanceTo(300).equals(List.of(\"a\")));\n            check(\"fires only once\", w.advanceTo(5_000).isEmpty());\n        }\n        {\n            // due beyond one revolution (8 slots x 100 ms = 800 ms): must wait for its round\n            TimingWheel w = new TimingWheel(8, 100, 0);\n            w.schedule(\"far\", 1_000);   // tick 10, same slot as tick 2\n            w.schedule(\"near\", 200);    // tick 2\n            check(\"same slot, earlier round fires alone\", w.advanceTo(200).equals(List.of(\"near\")));\n            check(\"later round does not fire early\", w.advanceTo(999).isEmpty());\n            check(\"later round fires at its tick\", w.advanceTo(1_000).equals(List.of(\"far\")));\n        }\n        {\n            TimingWheel w = new TimingWheel(4, 10, 1_000);\n            w.schedule(\"x\", 1_030);\n            w.schedule(\"y\", 1_015);\n            w.schedule(\"z\", 1_030);\n            w.schedule(\"past\", 500);   // already due: fires on the next tick\n            check(\"cancel existing returns true\", w.cancel(\"z\"));\n            check(\"cancel unknown returns false\", !w.cancel(\"nope\"));\n            check(\"size after cancel\", w.size() == 3);\n            List<String> got = w.advanceTo(1_100);\n            check(\"fires in tick order, overdue first, cancelled skipped: \" + got,\n                  got.equals(List.of(\"past\", \"y\", \"x\")));\n            check(\"size zero after firing\", w.size() == 0);\n        }\n        {\n            // large: 100k timers spread over 50 revolutions, all fire exactly once, in due-tick order\n            TimingWheel w = new TimingWheel(64, 1, 0);\n            Random r = new Random(1);\n            int n = 100_000;\n            long[] due = new long[n];\n            for (int i = 0; i < n; i++) { due[i] = 1 + r.nextInt(64 * 50); w.schedule(\"t\" + i, due[i]); }\n            int fired = 0;\n            boolean ordered = true;\n            for (long now = 0; now < 64 * 50 + 37; now += 37) {\n                for (String id : w.advanceTo(now)) {\n                    long d = due[Integer.parseInt(id.substring(1))];\n                    if (d > now || d <= now - 37) ordered = false;\n                    fired++;\n                }\n            }\n            check(\"large: every timer fired exactly once (\" + fired + \")\", fired == n && w.size() == 0);\n            check(\"large: each timer fired in the advance that crossed its due time\", ordered);\n        }\n\n        // ---------- Part 2: leases with fencing tokens ----------\n        {\n            LeaseTable t = new LeaseTable();\n            long a = t.tryAcquire(\"job1@1000\", \"w1\", 0, 30);\n            check(\"first acquire gets a positive token\", a > 0);\n            check(\"second worker blocked while lease is live\", t.tryAcquire(\"job1@1000\", \"w2\", 10, 30) == -1);\n            check(\"holder can renew\", t.renew(\"job1@1000\", \"w1\", a, 25, 30));\n            check(\"renewal extended the lease\", t.tryAcquire(\"job1@1000\", \"w2\", 40, 30) == -1);\n            long b = t.tryAcquire(\"job1@1000\", \"w2\", 56, 30);   // lease ran to 55\n            check(\"expired lease can be taken with a higher token\", b > a);\n            check(\"old holder cannot renew after takeover\", !t.renew(\"job1@1000\", \"w1\", a, 57, 30));\n            check(\"stale token cannot complete (fencing)\", !t.complete(\"job1@1000\", a));\n            check(\"current token completes\", t.complete(\"job1@1000\", b));\n            check(\"completed run cannot be acquired again\", t.tryAcquire(\"job1@1000\", \"w3\", 500, 30) == -1);\n            check(\"duplicate complete is rejected\", !t.complete(\"job1@1000\", b));\n        }\n        {\n            LeaseTable t = new LeaseTable();\n            long a = t.tryAcquire(\"r\", \"w1\", 0, 10);\n            // lease expired but nobody took over: the slow worker's work is still the latest attempt\n            check(\"expired but not taken over: holder may still complete\", t.complete(\"r\", a));\n            check(\"unknown key cannot complete\", !t.complete(\"missing\", 1));\n            long x = t.tryAcquire(\"k1\", \"w1\", 0, 10);\n            long y = t.tryAcquire(\"k2\", \"w1\", 0, 10);\n            check(\"tokens are unique across keys\", x != y && x > 0 && y > 0);\n            check(\"same worker re-acquiring its own live lease is refused\", t.tryAcquire(\"k1\", \"w1\", 5, 10) == -1);\n        }\n\n        // ---------- Part 3: misfire policy ----------\n        {\n            check(\"on time: nothing missed\", Misfire.runsNow(1_000, 1_500, 1_000, Misfire.Policy.FIRE_ALL).isEmpty());\n            check(\"exactly due: one run\", Misfire.runsNow(1_000, 2_000, 1_000, Misfire.Policy.FIRE_ALL).equals(List.of(2_000L)));\n            check(\"FIRE_ALL replays every missed slot\",\n                  Misfire.runsNow(1_000, 4_500, 1_000, Misfire.Policy.FIRE_ALL).equals(List.of(2_000L, 3_000L, 4_000L)));\n            check(\"FIRE_ONCE coalesces to the latest missed slot\",\n                  Misfire.runsNow(1_000, 4_500, 1_000, Misfire.Policy.FIRE_ONCE).equals(List.of(4_000L)));\n            check(\"SKIP drops missed slots\",\n                  Misfire.runsNow(1_000, 4_500, 1_000, Misfire.Policy.SKIP).isEmpty());\n            check(\"next slot after a skip is in the future\", Misfire.nextAfter(1_000, 4_500, 1_000) == 5_000L);\n            check(\"next slot when exactly on a boundary\", Misfire.nextAfter(1_000, 4_000, 1_000) == 5_000L);\n        }\n\n        System.out.println(failures == 0 ? \"ALL PASSED\" : failures + \" FAILED\");\n        if (failures > 0) System.exit(1);\n    }\n}\n\n/**\n * Single-level hashed timing wheel (Varghese and Lauck; Netty HashedWheelTimer, Kafka's purgatory uses a hierarchical one).\n * Tick k is at time startMs + k * tickMs. A timer due at dueMs fires at the first tick whose time is >= dueMs;\n * if that tick has already passed, it fires at the next tick. advanceTo(now) processes every tick up to now\n * and returns fired ids in tick order, and in insertion order within a tick.\n * Slot of a timer = dueTick % slots. A slot can hold timers for later rounds: fire only those whose dueTick has come.\n */\nfinal class TimingWheel {\n    @SuppressWarnings(\"unchecked\")\n    TimingWheel(int slots, long tickMs, long startMs) {\n        // TODO: allocate slots, remember tickMs/startMs, currentTick = 0 (last tick processed)\n    }\n\n    void schedule(String id, long dueMs) {\n        // TODO: dueTick = ceil((dueMs - startMs) / tickMs); if dueTick <= currentTick use currentTick + 1\n    }\n\n    boolean cancel(String id) {\n        return false; // TODO\n    }\n\n    int size() { return -1; } // TODO: number of scheduled, not yet fired or cancelled timers\n\n    List<String> advanceTo(long nowMs) {\n        return new ArrayList<>(); // TODO: process ticks currentTick+1 .. floor((now - startMs) / tickMs)\n    }\n}\n\n/**\n * Lease table for job runs, keyed by run key (e.g. \"jobId@scheduledTime\").\n * Every successful acquire issues a new, globally increasing fencing token.\n */\nfinal class LeaseTable {\n    /** Returns a new token, or -1 if the run is done or another live lease exists (expiresAt > now). */\n    long tryAcquire(String key, String worker, long now, long ttl) {\n        return -1; // TODO\n    }\n\n    /** Extend only if the caller holds the current token, the run is not done, and the lease has not expired. */\n    boolean renew(String key, String worker, long token, long now, long ttl) {\n        return false; // TODO\n    }\n\n    /** Accept completion only from the latest token, once. */\n    boolean complete(String key, long token) {\n        return false; // TODO\n    }\n}\n\n/** What to run when the scheduler wakes up late (Quartz and Kubernetes CronJob face the same choice). */\nfinal class Misfire {\n    enum Policy { FIRE_ALL, FIRE_ONCE, SKIP }\n\n    /** Scheduled slots s = last + k*interval with last < s <= now, filtered by policy. */\n    static List<Long> runsNow(long lastScheduled, long now, long interval, Policy p) {\n        return new ArrayList<>(); // TODO\n    }\n\n    /** First slot strictly after now. */\n    static long nextAfter(long lastScheduled, long now, long interval) {\n        return 0; // TODO\n    }\n}\n",
+  "solution": "import java.util.*;\n\npublic class SchedulerLab {\n    static int failures = 0;\n\n    static void check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        if (!ok) failures++;\n    }\n\n    public static void main(String[] args) {\n        // ---------- Part 1: hashed timing wheel ----------\n        {\n            TimingWheel w = new TimingWheel(8, 100, 0);\n            check(\"empty wheel fires nothing\", w.advanceTo(10_000).isEmpty());\n        }\n        {\n            TimingWheel w = new TimingWheel(8, 100, 0);\n            w.schedule(\"a\", 250);  // first tick at or after 250 ms is tick 3 (300 ms)\n            check(\"not fired before its tick\", w.advanceTo(299).isEmpty());\n            check(\"fired at tick 3\", w.advanceTo(300).equals(List.of(\"a\")));\n            check(\"fires only once\", w.advanceTo(5_000).isEmpty());\n        }\n        {\n            // due beyond one revolution (8 slots x 100 ms = 800 ms): must wait for its round\n            TimingWheel w = new TimingWheel(8, 100, 0);\n            w.schedule(\"far\", 1_000);   // tick 10, same slot as tick 2\n            w.schedule(\"near\", 200);    // tick 2\n            check(\"same slot, earlier round fires alone\", w.advanceTo(200).equals(List.of(\"near\")));\n            check(\"later round does not fire early\", w.advanceTo(999).isEmpty());\n            check(\"later round fires at its tick\", w.advanceTo(1_000).equals(List.of(\"far\")));\n        }\n        {\n            TimingWheel w = new TimingWheel(4, 10, 1_000);\n            w.schedule(\"x\", 1_030);\n            w.schedule(\"y\", 1_015);\n            w.schedule(\"z\", 1_030);\n            w.schedule(\"past\", 500);   // already due: fires on the next tick\n            check(\"cancel existing returns true\", w.cancel(\"z\"));\n            check(\"cancel unknown returns false\", !w.cancel(\"nope\"));\n            check(\"size after cancel\", w.size() == 3);\n            List<String> got = w.advanceTo(1_100);\n            check(\"fires in tick order, overdue first, cancelled skipped: \" + got,\n                  got.equals(List.of(\"past\", \"y\", \"x\")));\n            check(\"size zero after firing\", w.size() == 0);\n        }\n        {\n            // large: 100k timers spread over 50 revolutions, all fire exactly once, in due-tick order\n            TimingWheel w = new TimingWheel(64, 1, 0);\n            Random r = new Random(1);\n            int n = 100_000;\n            long[] due = new long[n];\n            for (int i = 0; i < n; i++) { due[i] = 1 + r.nextInt(64 * 50); w.schedule(\"t\" + i, due[i]); }\n            int fired = 0;\n            boolean ordered = true;\n            for (long now = 0; now < 64 * 50 + 37; now += 37) {\n                for (String id : w.advanceTo(now)) {\n                    long d = due[Integer.parseInt(id.substring(1))];\n                    if (d > now || d <= now - 37) ordered = false;\n                    fired++;\n                }\n            }\n            check(\"large: every timer fired exactly once (\" + fired + \")\", fired == n && w.size() == 0);\n            check(\"large: each timer fired in the advance that crossed its due time\", ordered);\n        }\n\n        // ---------- Part 2: leases with fencing tokens ----------\n        {\n            LeaseTable t = new LeaseTable();\n            long a = t.tryAcquire(\"job1@1000\", \"w1\", 0, 30);\n            check(\"first acquire gets a positive token\", a > 0);\n            check(\"second worker blocked while lease is live\", t.tryAcquire(\"job1@1000\", \"w2\", 10, 30) == -1);\n            check(\"holder can renew\", t.renew(\"job1@1000\", \"w1\", a, 25, 30));\n            check(\"renewal extended the lease\", t.tryAcquire(\"job1@1000\", \"w2\", 40, 30) == -1);\n            long b = t.tryAcquire(\"job1@1000\", \"w2\", 56, 30);   // lease ran to 55\n            check(\"expired lease can be taken with a higher token\", b > a);\n            check(\"old holder cannot renew after takeover\", !t.renew(\"job1@1000\", \"w1\", a, 57, 30));\n            check(\"stale token cannot complete (fencing)\", !t.complete(\"job1@1000\", a));\n            check(\"current token completes\", t.complete(\"job1@1000\", b));\n            check(\"completed run cannot be acquired again\", t.tryAcquire(\"job1@1000\", \"w3\", 500, 30) == -1);\n            check(\"duplicate complete is rejected\", !t.complete(\"job1@1000\", b));\n        }\n        {\n            LeaseTable t = new LeaseTable();\n            long a = t.tryAcquire(\"r\", \"w1\", 0, 10);\n            // lease expired but nobody took over: the slow worker's work is still the latest attempt\n            check(\"expired but not taken over: holder may still complete\", t.complete(\"r\", a));\n            check(\"unknown key cannot complete\", !t.complete(\"missing\", 1));\n            long x = t.tryAcquire(\"k1\", \"w1\", 0, 10);\n            long y = t.tryAcquire(\"k2\", \"w1\", 0, 10);\n            check(\"tokens are unique across keys\", x != y && x > 0 && y > 0);\n            check(\"same worker re-acquiring its own live lease is refused\", t.tryAcquire(\"k1\", \"w1\", 5, 10) == -1);\n        }\n\n        // ---------- Part 3: misfire policy ----------\n        {\n            check(\"on time: nothing missed\", Misfire.runsNow(1_000, 1_500, 1_000, Misfire.Policy.FIRE_ALL).isEmpty());\n            check(\"exactly due: one run\", Misfire.runsNow(1_000, 2_000, 1_000, Misfire.Policy.FIRE_ALL).equals(List.of(2_000L)));\n            check(\"FIRE_ALL replays every missed slot\",\n                  Misfire.runsNow(1_000, 4_500, 1_000, Misfire.Policy.FIRE_ALL).equals(List.of(2_000L, 3_000L, 4_000L)));\n            check(\"FIRE_ONCE coalesces to the latest missed slot\",\n                  Misfire.runsNow(1_000, 4_500, 1_000, Misfire.Policy.FIRE_ONCE).equals(List.of(4_000L)));\n            check(\"SKIP drops missed slots\",\n                  Misfire.runsNow(1_000, 4_500, 1_000, Misfire.Policy.SKIP).isEmpty());\n            check(\"next slot after a skip is in the future\", Misfire.nextAfter(1_000, 4_500, 1_000) == 5_000L);\n            check(\"next slot when exactly on a boundary\", Misfire.nextAfter(1_000, 4_000, 1_000) == 5_000L);\n        }\n\n        System.out.println(failures == 0 ? \"ALL PASSED\" : failures + \" FAILED\");\n        if (failures > 0) System.exit(1);\n    }\n}\n\n/**\n * Single-level hashed timing wheel (Varghese and Lauck; Netty HashedWheelTimer, Kafka's purgatory uses a hierarchical one).\n * Tick k is at time startMs + k * tickMs. A timer due at dueMs fires at the first tick whose time is >= dueMs;\n * if that tick has already passed, it fires at the next tick. advanceTo(now) processes every tick up to now\n * and returns fired ids in tick order, and in insertion order within a tick.\n */\nfinal class TimingWheel {\n    private static final class Entry {\n        final String id; final long dueTick;\n        Entry(String id, long dueTick) { this.id = id; this.dueTick = dueTick; }\n    }\n\n    private final List<Entry>[] slots;\n    private final long tickMs, startMs;\n    private long currentTick = 0;            // last tick processed\n    private final Map<String, Entry> live = new HashMap<>();\n\n    @SuppressWarnings(\"unchecked\")\n    TimingWheel(int slots, long tickMs, long startMs) {\n        this.slots = new List[slots];\n        for (int i = 0; i < slots; i++) this.slots[i] = new ArrayList<>();\n        this.tickMs = tickMs;\n        this.startMs = startMs;\n    }\n\n    void schedule(String id, long dueMs) {\n        long dueTick = Math.floorDiv(dueMs - startMs + tickMs - 1, tickMs);   // ceil\n        if (dueTick <= currentTick) dueTick = currentTick + 1;\n        Entry e = new Entry(id, dueTick);\n        slots[(int) (dueTick % slots.length)].add(e);\n        live.put(id, e);\n    }\n\n    boolean cancel(String id) {\n        Entry e = live.remove(id);\n        if (e == null) return false;\n        slots[(int) (e.dueTick % slots.length)].remove(e);\n        return true;\n    }\n\n    int size() { return live.size(); }\n\n    List<String> advanceTo(long nowMs) {\n        List<String> out = new ArrayList<>();\n        long target = Math.floorDiv(nowMs - startMs, tickMs);\n        while (currentTick < target) {\n            currentTick++;\n            List<Entry> slot = slots[(int) (currentTick % slots.length)];\n            Iterator<Entry> it = slot.iterator();\n            while (it.hasNext()) {\n                Entry e = it.next();\n                if (e.dueTick <= currentTick) {      // otherwise it belongs to a later round\n                    it.remove();\n                    live.remove(e.id);\n                    out.add(e.id);\n                }\n            }\n        }\n        return out;\n    }\n}\n\n/**\n * Lease table for job runs, keyed by run key (e.g. \"jobId@scheduledTime\").\n * Every successful acquire issues a new, globally increasing fencing token.\n */\nfinal class LeaseTable {\n    private static final class Lease {\n        String worker; long token; long expiresAt; boolean done;\n    }\n\n    private final Map<String, Lease> leases = new HashMap<>();\n    private long nextToken = 1;\n\n    /** Returns a new token, or -1 if the run is done or another live lease exists (expiresAt > now). */\n    long tryAcquire(String key, String worker, long now, long ttl) {\n        Lease l = leases.get(key);\n        if (l != null && (l.done || l.expiresAt > now)) return -1;\n        if (l == null) { l = new Lease(); leases.put(key, l); }\n        l.worker = worker;\n        l.token = nextToken++;\n        l.expiresAt = now + ttl;\n        return l.token;\n    }\n\n    /** Extend only if the caller holds the current token, the run is not done, and the lease has not expired. */\n    boolean renew(String key, String worker, long token, long now, long ttl) {\n        Lease l = leases.get(key);\n        if (l == null || l.done || l.token != token || !l.worker.equals(worker) || l.expiresAt <= now) return false;\n        l.expiresAt = now + ttl;\n        return true;\n    }\n\n    /** Accept completion only from the latest token, once. */\n    boolean complete(String key, long token) {\n        Lease l = leases.get(key);\n        if (l == null || l.done || l.token != token) return false;\n        l.done = true;\n        return true;\n    }\n}\n\n/** What to run when the scheduler wakes up late (Quartz and Kubernetes CronJob face the same choice). */\nfinal class Misfire {\n    enum Policy { FIRE_ALL, FIRE_ONCE, SKIP }\n\n    /** Scheduled slots s = last + k*interval with last < s <= now, filtered by policy. */\n    static List<Long> runsNow(long lastScheduled, long now, long interval, Policy p) {\n        List<Long> missed = new ArrayList<>();\n        for (long s = lastScheduled + interval; s <= now; s += interval) missed.add(s);\n        if (missed.isEmpty() || p == Policy.SKIP) return new ArrayList<>();\n        if (p == Policy.FIRE_ONCE) return new ArrayList<>(List.of(missed.get(missed.size() - 1)));\n        return missed;\n    }\n\n    /** First slot strictly after now. */\n    static long nextAfter(long lastScheduled, long now, long interval) {\n        if (now < lastScheduled) return lastScheduled + interval;\n        long k = (now - lastScheduled) / interval + 1;\n        return lastScheduled + k * interval;\n    }\n}\n",
+  "rubric": [
+   "computes due tick with ceiling division and clamps overdue timers to the next tick",
+   "fires only entries whose due tick has arrived (handles rounds)",
+   "cancel removes from both the slot and the id map",
+   "tokens strictly increase across all acquires",
+   "renew and complete reject stale tokens and expired or completed leases",
+   "misfire policies return the right slots, including the exact-boundary case"
+  ]
+ },
+ "test": [
+  {
+   "q": "What is the best identity for a run of a recurring job?",
+   "options": [
+    "A random UUID generated at fire time",
+    "jobId plus the wall-clock time the run actually started",
+    "jobId plus the scheduled slot time",
+    "The worker's hostname plus a counter"
+   ],
+   "answer": 2,
+   "why": "The scheduled slot is the same no matter which scheduler fires it, when, or how many times, so duplicates collide on the key. Random IDs and actual start times differ between duplicate attempts."
+  },
+  {
+   "q": "A hashed timing wheel has 512 slots of 10 ms. A timer is due 7.68 s from now. What happens when the wheel reaches its slot for the first time?",
+   "options": [
+    "It stays, because its due tick is in a later revolution; it fires on the next visit to that slot",
+    "It fires 2.56 s early",
+    "It is moved to the next slot",
+    "It is dropped because it is out of range"
+   ],
+   "answer": 0,
+   "why": "One revolution = 512 × 10 ms = 5.12 s. 7.68 s is tick 768, slot 768 mod 512 = 256. The first visit to slot 256 is tick 256 (2.56 s from now): its due tick 768 has not come, so it stays. The next visit is tick 768, when it fires on time. Without the due-tick check it would fire 5.12 s early, not 2.56 s; nothing is moved or dropped."
+  },
+  {
+   "q": "What do fencing tokens protect against?",
+   "options": [
+    "A worker that crashed before starting",
+    "A job that is not idempotent being retried after a clean failure",
+    "Network packet reordering inside one TCP connection",
+    "A worker that paused past its lease expiry and then writes after another worker took over"
+   ],
+   "answer": 3,
+   "why": "Tokens order lease holders, so a store that checks them rejects the late writer. A crashed worker writes nothing. TCP already orders bytes. A clean-failure retry with the new holder is legitimate; tokens do not make the job's effects idempotent."
+  },
+  {
+   "q": "Kubernetes CronJob with concurrencyPolicy: Forbid. The previous run is still active when the next schedule comes due. What happens?",
+   "options": [
+    "The new run starts alongside the old one",
+    "The new run is skipped",
+    "The old run is killed and the new one starts",
+    "The controller waits and starts it as soon as the old run ends, however late"
+   ],
+   "answer": 1,
+   "why": "Forbid skips the new run while one is active. Allow runs both; Replace kills the old one. Waiting indefinitely is not how Forbid behaves (startingDeadlineSeconds bounds lateness in general)."
+  },
+  {
+   "q": "10 M hourly jobs, average 60 s runtime. About how many runs execute concurrently on average?",
+   "options": [
+    "2,800",
+    "168,000",
+    "46,000",
+    "10,000,000"
+   ],
+   "answer": 1,
+   "why": "Little's law: L = λ × W = (10 M / 3,600 s) × 60 s ≈ 2,778 × 60 ≈ 167 K."
+  },
+  {
+   "q": "The coordination service (etcd) is unreachable for 2 minutes. What should a correctly designed scheduler do?",
+   "options": [
+    "Every scheduler node takes ownership of all partitions to avoid missing runs",
+    "Switch every job to FIRE_ALL",
+    "Workers stop executing runs they already hold",
+    "Owners stop firing once their leases could have expired; runs are delayed and caught up later per misfire policy"
+   ],
+   "answer": 3,
+   "why": "Without the lease authority, nobody can prove exclusive ownership, so the safe choice is to stop firing (safety over liveness) and catch up afterwards. Grabbing everything would duplicate runs. Running workers can finish; they use the run store's leases, not etcd's."
+  },
+  {
+   "q": "Which statements about at-least-once execution are true? Select all that apply.",
+   "options": [
+    "A job may run more than once for the same scheduled slot",
+    "Idempotent effects keyed by the run identity make duplicates harmless",
+    "Exactly-once can be guaranteed by making heartbeats frequent enough",
+    "A worker can finish the effect and crash before recording success"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Retries after timeouts duplicate runs, idempotency neutralises that, and the crash-after-effect window is the reason retries happen. No heartbeat rate removes the uncertainty between slow and dead."
+  },
+  {
+   "q": "Why does Kafka advance its hierarchical timing wheel via a DelayQueue of buckets instead of ticking every millisecond?",
+   "options": [
+    "Empty ticks cost nothing: a thread sleeps until the next non-empty bucket expires",
+    "DelayQueue gives exactly-once delivery",
+    "Java timers cannot tick faster than 1 s",
+    "It removes the need for timer cancellation"
+   ],
+   "answer": 0,
+   "why": "Ticking a fine-grained wheel when most slots are empty burns CPU. Putting only non-empty buckets in a DelayQueue lets the reaper thread wake exactly when work exists, while inserts and cancels stay O(1) in the wheel."
+  },
+  {
+   "q": "A job runs at 02:30 America/New_York daily. On the spring-forward DST day, what is the real issue?",
+   "options": [
+    "02:30 local happens twice",
+    "UTC also skips an hour",
+    "02:30 local does not exist, so the scheduler must have a defined rule (skip, or run at 03:00)",
+    "Cron expressions cannot express time zones, so it is impossible"
+   ],
+   "answer": 2,
+   "why": "In spring the clock jumps from 02:00 to 03:00, so 02:30 never occurs that day (in autumn it occurs twice). UTC has no DST. Schedulers that store an IANA zone must document what they do on those days."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Two planes of a job scheduler?",
+   "a": "<p>Trigger plane (decides a run is due, creates it durably) and execution plane (queue plus workers that claim, run, heartbeat and report).</p>"
+  },
+  {
+   "q": "Run identity, and why?",
+   "a": "<p><code>jobId@scheduledTime</code>. It is the same for every duplicate attempt, so a unique key turns duplicates into no-ops.</p>"
+  },
+  {
+   "q": "Hashed timing wheel cost?",
+   "a": "<p>O(1) insert and cancel; each tick scans one slot. Timers beyond one revolution wait for a later round (or a coarser wheel in a hierarchy).</p>"
+  },
+  {
+   "q": "What is a fencing token?",
+   "a": "<p>A strictly increasing number issued with each lease; the resource rejects writes carrying a token lower than the highest it has seen.</p>"
+  },
+  {
+   "q": "Three misfire policies?",
+   "a": "<p>Fire all missed slots, fire once (latest missed slot), or skip to the next future slot.</p>"
+  },
+  {
+   "q": "Why advance next_run and create the run atomically?",
+   "a": "<p>Advance-then-crash loses the run silently; create-then-crash only causes a duplicate attempt that the run's unique key absorbs.</p>"
+  },
+  {
+   "q": "How does Airflow 2 run multiple schedulers safely?",
+   "a": "<p>Active-active schedulers coordinating through the metadata DB with row-level locks (<code>SELECT ... FOR UPDATE SKIP LOCKED</code>).</p>"
+  },
+  {
+   "q": "Key SLO metric for a scheduler?",
+   "a": "<p>Schedule lag: actual start time minus scheduled time, at p99.</p>"
+  }
+ ]
+}

@@ -1,0 +1,519 @@
+{
+ "id": "sd-replication-leader-multi-quorum-v1",
+ "title": "Replication: single-leader, multi-leader and leaderless quorums",
+ "kind": "system-design",
+ "level": "medium",
+ "category": "02-data-and-storage",
+ "minutes": 70,
+ "learner": "Cloud engineer (MapR team, strong in distributed systems, OS and file systems, codes Java) preparing for L5/SD3 and building deep knowledge; angle: what each replication topology promises and loses on failure, quorum arithmetic, read repair and hinted handoff, as done by Postgres, MySQL, Kafka, Aurora, Dynamo and Cassandra.",
+ "why": "<p>One copy of data is one disk, one machine and one zone away from loss or downtime. Replication keeps copies on several machines, which also lets you serve reads near users. But every copy is a new question: which copy accepts writes, when is a write acknowledged, what does a reader see while copies disagree, and what happens to writes in flight when a node or a network link fails.</p><p>Interviews probe exactly these edges: \"the leader dies right after acknowledging a write: is it lost?\", \"two regions edit the same row: who wins?\", \"with N=3, W=2, R=1 can I read stale data?\".</p>",
+ "analogy": "<p>Single-leader is one editor with a master copy who mails photocopies to branch offices. Multi-leader is several editors in different cities, each editing their own copy and mailing changes to the others. Leaderless is a committee: you hand your change to any few members, and when you ask a question you poll several and believe the newest answer.</p><p>Where it breaks: paper copies do not get half-delivered, but network messages do; and an editor who was locked out of the building (partitioned, not dead) may keep editing as if still in charge, which no office analogy captures well.</p>",
+ "steps": [
+  {
+   "title": "Why replicate, and sync versus async",
+   "body": "<p>Reasons: durability (survive disk or node loss), availability (keep serving through failures), read scale (more copies serve reads), latency (copies near users).</p><p>The core decision is when a write is <b>acknowledged</b>:</p><ul><li><b>Synchronous</b>: wait until replicas have the write. No acknowledged write is lost if the leader dies, but latency includes the slowest required replica, and a dead replica blocks writes unless you drop it from the required set.</li><li><b>Asynchronous</b>: acknowledge after the local write; ship later. Fast and tolerant of slow replicas, but a leader crash loses whatever had not shipped, and followers serve stale reads (replication lag).</li><li><b>Semi-synchronous / quorum</b>: wait for some of the replicas (one follower, or a majority). The usual production compromise.</li></ul><p>Three topologies answer \"who accepts writes\": one leader, several leaders, or no leader at all. The rest of the lesson takes them in turn.</p>",
+   "check": {
+    "q": "A leader replicates to two followers in other zones. Which statements are true?",
+    "options": [
+     "With fully synchronous replication to both followers, one slow follower raises every write's latency",
+     "With asynchronous replication, a leader crash can lose writes that clients were told succeeded",
+     "Asynchronous replication guarantees followers are at most one write behind",
+     "Waiting for one of the two followers (semi-sync) survives a leader crash without losing acknowledged writes, as long as the promoted follower is one that acknowledged",
+     "Synchronous replication removes the need for a failover procedure"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Synchronous latency is the max over required replicas. Async acknowledges before shipping, so a crash loses the unshipped tail. Async lag is unbounded: under load or a slow link a follower can be seconds or hours behind. Semi-sync guarantees at least one other copy, but failover must promote the up-to-date follower. Replication does not choose a new leader; you still need failover."
+   }
+  },
+  {
+   "title": "Single-leader replication",
+   "body": "<p>All writes go to the leader, which writes its log (Postgres WAL, MySQL binlog, a Raft log) and streams it to followers, which apply it in order. Reads can go to the leader (fresh) or followers (possibly stale).</p><p>Replication lag creates anomalies users notice:</p><ul><li><b>Read-your-writes</b>: you post a comment, reload from a lagging follower, and it is gone. Fix: read from the leader for a while after writing, or read from a follower only once it has applied your last write's log position.</li><li><b>Monotonic reads</b>: two reads hit two followers with different lag, and time appears to go backwards. Fix: pin a user to one follower.</li></ul><p><b>Failover</b> is where single-leader systems lose data. You must detect the failure (timeouts: too short causes needless failovers, too long extends downtime), choose the most up-to-date follower, and make everyone, including the old leader, accept the new one. An old leader that was only partitioned may still accept writes: <b>split brain</b>. Systems prevent this with a consensus-backed lease plus an <b>epoch</b> or term number (a fencing token) that followers and storage check, rejecting the stale leader's writes. Raft builds this in: a leader is elected by a majority for a term, and a write commits only when a majority has it.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n participant C as Client\n participant L as Leader (term 7)\n participant F1 as Follower 1\n participant F2 as Follower 2\n C->>L: UPDATE balance\n L->>L: append to WAL at LSN 1042\n L->>F1: ship WAL up to 1042\n L->>F2: ship WAL up to 1042\n F1-->>L: flushed 1042\n L-->>C: COMMIT ok (semi-sync: one follower has it)\n F2-->>L: flushed 1042 (later)\n Note over L,F2: leader dies: promote F1 (has 1042) as term 8, old leader's term-7 writes rejected"
+   },
+   "check": {
+    "q": "Replication is fully asynchronous. The leader acknowledges a write, then crashes before shipping it, and a follower is promoted. What happens to that write?",
+    "options": [
+     "It is lost, even though the client was told it succeeded",
+     "The promoted follower fetches it from the dead leader's disk before serving",
+     "Clients automatically resend it because they saw a timeout",
+     "It is merged in later by read repair",
+     "The new leader rejects all writes until the old leader returns"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "Only the first is right. Nothing copied the write, and the new leader never saw it. Some systems try to recover it if the old leader's disk comes back, but that is not automatic and the new leader has already moved on. The client saw a success, not a timeout, so it will not resend. Read repair belongs to leaderless designs. Waiting for the old leader would defeat the purpose of failover."
+   }
+  },
+  {
+   "title": "Multi-leader replication",
+   "body": "<p>Several nodes accept writes, typically one leader per datacenter, and replicate to each other asynchronously. Users write locally with low latency, and each region keeps working during an inter-region partition. Offline-capable clients (a calendar app on a phone) are the extreme case: every device is a leader.</p><p>The cost is <b>write conflicts</b>: two leaders change the same record concurrently, and neither knew of the other. Resolution options:</p><ul><li><b>Last writer wins (LWW)</b> by timestamp: simple and convergent, but silently discards one write, and clock skew decides which.</li><li><b>Merge in the application</b>: keep both versions (siblings) and let code or the user merge them on read or write.</li><li><b>CRDTs</b>: data types whose merge is commutative, associative and idempotent (counters, sets, registers, sequences), so replicas converge without coordination.</li><li><b>Avoid conflicts</b>: route all writes for a given record to one home leader (per-user home region), turning it into single-leader per key.</li></ul><p>Topologies matter too: in a ring or star, one failed node breaks the path; in all-to-all, messages can arrive out of causal order (an update before the insert it modifies), which needs version vectors to detect.</p>",
+   "check": {
+    "q": "Two regions each run a leader with async replication and last-writer-wins by wall clock. Both edit the same document title within 50 ms. Which statements are true?",
+    "options": [
+     "Both edits are kept and shown side by side",
+     "One edit is silently discarded once the replicas converge",
+     "Clock skew between the regions can make the earlier edit win",
+     "The database reports a conflict error to both users",
+     "Replicas stay permanently divergent"
+    ],
+    "answer": [
+     1,
+     2
+    ],
+    "why": "LWW keeps the version with the larger timestamp everywhere, so one write disappears without an error, and skewed clocks can make the 'later' one actually earlier. Keeping both is sibling or CRDT behaviour, not LWW. No error is raised because the conflict is resolved silently, and convergence is LWW's one guarantee."
+   }
+  },
+  {
+   "title": "Leaderless replication: quorums, read repair, hinted handoff",
+   "body": "<p>Dynamo (2007), Cassandra, Riak and Voldemort let the client (or a coordinator node) send each write to all <b>N</b> replicas of a key and treat it as successful after <b>W</b> acknowledge; a read asks replicas and waits for <b>R</b> answers, returning the newest version. If <b>R + W &gt; N</b>, every read set overlaps every successful write set in at least one replica, so the read sees the latest acknowledged write (under normal conditions). Typical: N=3, W=2, R=2.</p><p>Replicas that missed writes catch up in three ways:</p><ul><li><b>Read repair</b>: a read that finds a stale replica writes the newest version back to it. Only keys that are read get repaired.</li><li><b>Anti-entropy</b>: background comparison of replicas using Merkle trees (hash trees over key ranges) so only differing ranges are exchanged.</li><li><b>Hinted handoff</b>: if a home replica is down, a <b>sloppy quorum</b> lets another node accept the write with a hint naming the intended owner, and hand it over when the owner returns. Writes stay available, but the W nodes may not be the home nodes, so R + W &gt; N no longer guarantees overlap until the hints are delivered.</li></ul><p>Even with R + W &gt; N, quorums are not linearizable: concurrent writes, a write that failed (fewer than W acks) but was not rolled back on the replicas that took it, and LWW clock skew can all produce surprising reads. The trace shows a normal quorum read.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "A: v1",
+       "B: v1",
+       "C: v1"
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "N=3, W=2, R=2\nall replicas at v1",
+      "note": "Three replicas agree."
+     },
+     {
+      "cells": [
+       "A: v2",
+       "B: v2",
+       "C: v1"
+      ],
+      "hot": [
+       0,
+       1
+      ],
+      "pointers": {
+       "write": 0
+      },
+      "state": "write v2: A ack, B ack, C dropped\nacks = 2 >= W: success",
+      "note": "C missed the write (packet loss or a GC pause). The write still succeeds."
+     },
+     {
+      "cells": [
+       "A: v2",
+       "B: v2",
+       "C: v1"
+      ],
+      "hot": [
+       1,
+       2
+      ],
+      "pointers": {
+       "read": 1
+      },
+      "state": "read asks B and C\nanswers: v2, v1 -> return v2",
+      "note": "Read set {B, C} and write set {A, B} overlap at B, because 2 + 2 > 3. The newest version wins."
+     },
+     {
+      "cells": [
+       "A: v2",
+       "B: v2",
+       "C: v2"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "repair": 2
+      },
+      "state": "read repair: send v2 to C",
+      "note": "The coordinator writes v2 back to the stale replica it saw. Replicas converge without a leader."
+     }
+    ]
+   },
+   "check": {
+    "q": "N = 3 replicas. Which statements are true?",
+    "options": [
+     "W = 2 and R = 2 make every read overlap the latest successful write's replica set",
+     "W = 1 and R = 1 can return a stale value",
+     "Read repair eventually fixes keys that are never read",
+     "With a sloppy quorum, a write can succeed while two home replicas are down, and a quorum read of the home replicas may then miss it",
+     "Using R + W > N makes the system linearizable in all cases"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "2 + 2 > 3 forces overlap; 1 + 1 does not. Read repair only touches keys that are read; cold keys need anti-entropy. A sloppy quorum counts fallback nodes, so the read set of home replicas may not intersect the actual write set until hints are delivered. Quorum overlap alone is not linearizability: concurrent writes, partial failed writes and clock-based LWW break it."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<p><b>PostgreSQL</b>: streaming replication ships WAL to standbys; <code>synchronous_standby_names</code> with <code>synchronous_commit</code> decides whether commit waits for standbys (including quorum forms such as ANY 1 of two). Failover is external (Patroni with etcd, or a managed service).</p><p><b>MySQL</b>: binlog replication; semi-synchronous mode waits until at least one replica has received the transaction into its relay log. Group Replication and InnoDB Cluster add Paxos-based group membership.</p><p><b>Kafka</b>: each partition has a leader and followers; the <b>in-sync replica set (ISR)</b> holds followers that are caught up. With <code>acks=all</code> the leader acknowledges once all current ISR members have the record, and <code>min.insync.replicas</code> refuses writes when the ISR shrinks below that size. Only ISR members are eligible to become leader (unless unclean election is enabled, which risks loss).</p><p><b>Raft / Paxos systems</b> (etcd, ZooKeeper's Zab, CockroachDB, Spanner, TiKV): single leader per group, commit on majority, election by majority with terms. This is single-leader replication with failover built into the protocol.</p><p><b>Amazon Aurora</b> (SIGMOD 2017): the storage layer keeps 6 copies across 3 AZs and uses a write quorum of 4 and a read quorum of 3, so it can lose a whole AZ and still write, and lose an AZ plus one more node and still read and rebuild.</p><p><b>Dynamo and Cassandra</b>: leaderless with tunable consistency levels (ONE, QUORUM, LOCAL_QUORUM, ALL), hinted handoff (Cassandra keeps hints for a node down up to <code>max_hint_window</code>, 3 hours by default), read repair on digest mismatch, and Merkle-tree repair. Dynamo used vector clocks and returned siblings to the shopping cart, which merged them.</p><p><b>Multi-leader</b>: DynamoDB global tables and Cassandra multi-DC resolve conflicts with last-writer-wins; CouchDB keeps revision trees and picks a deterministic winner while keeping the losers available.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n P[\"producer acks=all\"] --> LDR[\"partition leader (broker 1)\"]\n LDR -- fetch --> F1[\"follower broker 2: in ISR\"]\n LDR -- fetch --> F2[\"follower broker 3: lagging, dropped from ISR\"]\n LDR -- \"ack when every ISR member has it\" --> P\n Z[\"controller: ISR changes, leader election from ISR only\"] -.-> LDR\n Z -.-> F1"
+   },
+   "check": {
+    "q": "Which statements match how these systems work?",
+    "options": [
+     "Kafka with acks=all acknowledges once every current ISR member has the record, and min.insync.replicas rejects writes when the ISR is too small",
+     "Aurora's storage uses 6 copies across 3 AZs with write quorum 4 and read quorum 3",
+     "MySQL semi-synchronous replication waits until at least one replica has received the transaction",
+     "Raft commits an entry once a majority of the group has it in its log",
+     "Cassandra keeps hints for a down node indefinitely, so a node down for a week needs no repair"
+    ],
+    "answer": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "why": "The first four are each the systems' documented behaviour. Cassandra stops collecting hints for a node once it has been down longer than max_hint_window (3 hours by default); after that, repair is needed to bring it back in sync."
+   }
+  },
+  {
+   "title": "Choosing a topology and handling failures",
+   "body": "<p>Decide per data type, not per company:</p><ul><li><b>Single-leader</b> (with consensus for failover): when you need transactions, uniqueness constraints or linearizable reads. Writes pay a trip to the leader, and in multi-region setups, cross-region latency.</li><li><b>Multi-leader</b>: when users in several regions need local write latency and availability during partitions, and the data tolerates or can merge conflicts (profiles, carts, collaborative docs with CRDTs or OT).</li><li><b>Leaderless</b>: high write availability, no failover step, tunable per request; you accept eventual consistency and must handle conflicts (LWW or siblings).</li></ul><p>Failure checklist for an interview:</p><ul><li>Node failure: async loss window, failover detection time, catch-up from log position or snapshot.</li><li>Network partition: split brain in single-leader (fencing), divergence in multi-leader (conflicts), sloppy quorum in leaderless (hints).</li><li>Slow replica: sync systems stall; drop it from the required set (Kafka shrinks the ISR) rather than block all writes.</li><li>Replication lag: monitor it (seconds behind, log position delta) and route consistency-sensitive reads accordingly.</li><li>Long outages: hint windows expire; schedule anti-entropy repair.</li></ul>",
+   "check": {
+    "q": "Which statements about choosing a replication design are correct?",
+    "options": [
+     "A bank ledger that must never double-spend fits single-leader (consensus-backed) replication better than leaderless LWW",
+     "Leaderless replication removes conflicts because there is no leader to disagree with",
+     "A slow follower should be removed from the set of required acknowledgers rather than allowed to stall every write",
+     "Multi-leader replication avoids conflicts as long as clocks are synchronised with NTP",
+     "Increasing N without changing W and R always strengthens consistency"
+    ],
+    "answer": [
+     0,
+     2
+    ],
+    "why": "Invariants like no double-spend need one serialization point, which a leader provides. Slow required acknowledgers make every write slow, so systems drop them (Kafka's ISR shrink) and let them catch up. Leaderless still has concurrent writes, and it resolves rather than avoids conflicts. NTP reduces skew but cannot stop two concurrent edits from conflicting. Raising N while keeping W and R can break R + W > N and weaken guarantees."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements",
+   "prompt": "<p>A retailer runs in two regions (US-East, EU-West), each with three availability zones. Two kinds of data need replication: shopping carts and customer store-credit balances. Write requirements for each.</p>",
+   "hints": [
+    "Which one must accept writes even during a region split?",
+    "Which one has an invariant that must never break?",
+    "What staleness is acceptable for each?"
+   ],
+   "reference": "<p><b>Carts</b>: always writable, even when a region or zone is cut off; adds must never be lost (losing an add costs a sale); a removed item reappearing is tolerable but undesirable; reads may be slightly stale; local write latency under 20 ms.</p><p><b>Balances</b>: no overdraft and no double-spend (linearizable debits); acknowledged writes never lost, even on a zone loss; can tolerate brief unavailability during failover (seconds); cross-region latency for writes acceptable if the user's home region is used.</p><p>Both: survive the loss of one AZ with no data loss; region loss: carts continue in the other region, balances fail over with a bounded recovery point.</p>",
+   "rubric": [
+    "separates availability-first carts from correctness-first balances",
+    "states never lose adds for carts",
+    "states no double-spend for balances",
+    "states staleness tolerance for each",
+    "states AZ and region loss expectations",
+    "states latency targets"
+   ]
+  },
+  {
+   "title": "Capacity estimate",
+   "prompt": "<p>Assume 100M customers, carts of 2 KB average, 20K cart writes/s and 100K cart reads/s at peak, 2K balance updates/s. Each region keeps 3 replicas of everything. Estimate storage, replication bandwidth, and the latency cost of synchronous cross-region writes (inter-region RTT 70 ms).</p>",
+   "hints": [
+    "Replicas per write = 3 local + 3 remote.",
+    "Bandwidth = writes/s x size x copies shipped.",
+    "A synchronous cross-region write pays at least one RTT."
+   ],
+   "reference": "<p>Storage: 100M x 2 KB = 200 GB of carts; x 6 replicas = 1.2 TB total. Balances: 100M x 100 B = 10 GB, x 6 = 60 GB. Small: replication design, not capacity, is the hard part.</p><p>Bandwidth: each cart write goes to 2 more local replicas and 3 remote ones (or 1 remote copy that fans out locally): 20K x 2 KB = 40 MB/s per copy; 5 copies = 200 MB/s total, of which cross-region is 40 MB/s if you ship once per region (120 MB/s if to each remote replica). Ship once per region.</p><p>Latency: a synchronous cross-region write costs at least 70 ms (one RTT) plus local commit; consensus across regions needs a majority, which with 2 regions means waiting on the remote one. For carts: async cross-region, local quorum (LOCAL_QUORUM, about 1-2 ms within a region). For balances: synchronous within the home region (3 AZs, majority = 2), async to the other region.</p>",
+   "rubric": [
+    "computes total storage with replicas",
+    "computes replication bandwidth per copy and total",
+    "recommends shipping once per region across the WAN",
+    "quantifies sync cross-region latency at least one RTT",
+    "chooses local quorum for carts",
+    "chooses in-region sync plus async cross-region for balances"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the API for carts and balances, including what version information travels with reads and writes.</p>",
+   "hints": [
+    "Leaderless writes need to say what version they were based on.",
+    "A cart read might return more than one version.",
+    "A debit must be conditional."
+   ],
+   "reference": "<p>Carts: <code>GET /cart/{id}</code> returns the item set plus an opaque <b>context</b> (a version vector, as in Dynamo); if replicas hold concurrent versions it returns them all (siblings) or a merged view. <code>PUT /cart/{id}</code> with the change and the context it was based on, so the store knows which versions it supersedes. Better: model the cart as an OR-Set CRDT: <code>add(item, tag)</code> and <code>remove(item, observedTags)</code>, which merge without loss.</p><p>Balances: <code>POST /credit/{customer}/debit {amount, idempotency_key}</code>, executed by the leader as a conditional update: <code>UPDATE ... SET bal = bal - x WHERE bal &gt;= x</code> within a transaction, logged and replicated; the idempotency key makes retries safe. Reads that decide spending go to the leader; display reads may use followers.</p><p>Rejected: plain LWW timestamps for carts (concurrent adds from two devices drop one).</p>",
+   "rubric": [
+    "cart writes carry a causal context (version vector)",
+    "cart reads can return or merge siblings",
+    "mentions CRDT (OR-Set) as conflict-free cart model",
+    "debit is conditional and executed by the leader",
+    "uses idempotency key for retries",
+    "rejects LWW for carts with a reason"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Draw both replication paths: a cart update in US-East, and a balance debit for an EU customer.</p>",
+   "hints": [
+    "Carts: leaderless within a region, async multi-region.",
+    "Balances: one leader per shard, in the customer's home region.",
+    "Where does a US user's request for an EU customer's balance go?"
+   ],
+   "reference": "<p><b>Carts</b>: Cassandra-style cluster per region, N=3 (one replica per AZ), writes at LOCAL_QUORUM (2 of 3), reads at LOCAL_QUORUM. Cross-region replication async; concurrent updates from both regions merge via the CRDT (or siblings). Hinted handoff covers short node outages; scheduled Merkle repair covers long ones.</p><p><b>Balances</b>: sharded by customer id; each shard is a Raft group of 3 voters in the home region's 3 AZs (commit = 2 of 3, a few ms), plus non-voting learners in the other region fed asynchronously for disaster recovery and local reads. A request in the wrong region is forwarded to the home leader (pays 70 ms, acceptable for a debit).</p><p>Rejected: a 5-voter Raft group spanning both regions (every commit waits on the WAN with only 2 regions, and losing the region holding 3 voters stops writes anyway).</p>",
+   "rubric": [
+    "carts: N=3 across AZs with local quorum",
+    "carts: async cross-region with merge",
+    "balances: Raft or single-leader per shard in home region",
+    "balances: async learners in other region",
+    "forwards wrong-region writes to home leader",
+    "explains why not a cross-region consensus group with 2 regions"
+   ]
+  },
+  {
+   "title": "Deep dive: conflicts in the cart",
+   "prompt": "<p>A customer adds a lamp on their phone (US-East) and, at the same time, removes a mug and adds a rug on a laptop routed to EU-West during a partition. Walk through what LWW, Dynamo-style sibling union, and an OR-Set CRDT each produce after the partition heals.</p>",
+   "hints": [
+    "LWW keeps one whole cart.",
+    "Union of siblings keeps every item that appears in any version.",
+    "An OR-Set remove only deletes the add-tags it observed."
+   ],
+   "reference": "<p>Start: {mug}. Phone: {mug, lamp}. Laptop: {rug} (mug removed).</p><p><b>LWW</b>: whichever cart has the later timestamp wins: either {mug, lamp} (the rug add is lost and the mug returns) or {rug} (the lamp add is lost). A lost add costs a sale.</p><p><b>Sibling union</b> (Dynamo's cart): {mug, lamp, rug}. No add is lost, but the removed mug comes back, which the Dynamo paper accepted for carts.</p><p><b>OR-Set</b>: each add has a unique tag; the laptop's remove(mug) deletes the tag it saw. Merge: lamp (new tag), rug (new tag), mug's tag removed: {lamp, rug}. Correct, unless the phone had re-added the mug with a new tag, in which case add wins. Concurrency is detected with version vectors (or dotted version vectors, as in Riak), not timestamps.</p>",
+   "rubric": [
+    "shows LWW loses an add",
+    "shows union resurrects the removed item",
+    "shows OR-Set gives the intended result",
+    "explains unique add tags and observed-remove",
+    "mentions version vectors for detecting concurrency"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>Walk through: one cart replica down for 10 minutes; one down for 2 days; the balance shard leader's AZ goes dark; the inter-region link is cut for an hour; the old balance leader comes back thinking it is still leader.</p>",
+   "hints": [
+    "What happens when hints expire?",
+    "Raft election needs a majority.",
+    "What stops the old leader's writes?"
+   ],
+   "reference": "<p><b>10 minutes</b>: LOCAL_QUORUM still met by 2 replicas; coordinators store hints; on return, hints replay; read repair fixes any keys read meanwhile.</p><p><b>2 days</b>: beyond the hint window, so hints stop; on return run Merkle-tree repair (or replace the node and stream data) before it serves reads at ONE.</p><p><b>Leader AZ dark</b>: remaining two voters form a majority, elect a new leader for term t+1 after an election timeout (hundreds of ms to seconds); committed entries are on at least one survivor, so none are lost. Clients retry with idempotency keys.</p><p><b>Region link cut</b>: carts keep working in both regions and merge later; balances keep working in each customer's home region; the other region's learners serve stale reads and forward writes fail, so the UI shows read-only balance for remote customers.</p><p><b>Old leader returns</b>: its term is stale; followers reject its appends; any client write it accepted was never committed (no majority), so the client got no success. Lease-based reads must expire before a new leader serves, or reads must go through a quorum check.</p>",
+   "rubric": [
+    "short outage handled by quorum plus hints",
+    "long outage needs anti-entropy repair after hint window",
+    "Raft majority election without losing committed writes",
+    "idempotent client retries",
+    "partition behaviour per data type",
+    "stale leader fenced by term"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why can R + W > N still return a stale or surprising value?",
+   "rubric": [
+    "sloppy quorum: write set not home replicas",
+    "failed writes not rolled back on replicas that took them",
+    "concurrent writes and LWW clock skew",
+    "read and write racing: overlap replica may not have applied yet"
+   ],
+   "model": "<p>The overlap argument assumes the W replicas are the N home replicas and that writes either fully succeed or vanish. Sloppy quorums break the first: writes land on fallbacks. Failed writes break the second: replicas that accepted them keep the value, so a later read may see a write that was reported as failed. Concurrent writes resolved by LWW depend on clocks. And a read racing a write can see the new value on one replica and the old on another, so two consecutive reads can go backwards unless the read waits for read repair to finish first.</p>"
+  },
+  {
+   "q": "What breaks if failover promotes a follower that is behind?",
+   "rubric": [
+    "acknowledged writes missing on new leader are lost",
+    "old leader's extra writes conflict if it rejoins",
+    "auto-increment ids reused, breaking references in other systems",
+    "need to discard or reconcile old leader's tail"
+   ],
+   "model": "<p>Writes acknowledged by the old leader but not shipped disappear. If the old leader rejoins, its extra log tail conflicts with the new leader's history and must be discarded. Worse, ids generated by the old leader can be reissued by the new one: GitHub's 2012 incident reused MySQL auto-increment ids that were also stored in Redis, leaking data between users. Prefer promoting the most caught-up replica, use semi-sync or consensus so committed writes exist on the candidate, and fence the old leader.</p>"
+  },
+  {
+   "q": "When would you choose multi-leader over single-leader with a remote leader?",
+   "rubric": [
+    "users in several regions need local write latency",
+    "must stay writable during inter-region partitions",
+    "data can tolerate or merge conflicts",
+    "offline clients"
+   ],
+   "model": "<p>When write latency to a remote leader (70-200 ms) is unacceptable and each region must keep accepting writes while cut off, and the data has a sensible merge: carts, profiles, presence, collaborative documents with CRDTs, offline-first mobile apps. If the data has invariants (balances, inventory counts that must not go negative), use single-leader per key instead, possibly with per-user home regions to keep most writes local.</p>"
+  },
+  {
+   "q": "Why does Kafka shrink the ISR instead of waiting for a slow follower?",
+   "rubric": [
+    "acks=all would block on slowest replica",
+    "availability vs durability trade-off",
+    "min.insync.replicas bounds how small ISR can get",
+    "only ISR members are electable"
+   ],
+   "model": "<p>With acks=all, every write waits for all ISR members. A follower stalled by GC or a slow disk would stall the whole partition. Removing it from the ISR keeps writes flowing on the healthy replicas; it rejoins when caught up. min.insync.replicas sets the floor: below it, writes fail rather than become under-replicated. Leaders are chosen from the ISR, so a removed follower cannot become leader and lose data (unless unclean election is enabled).</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build a Dynamo-style leaderless store in one Java file (JDK 17+; run with <code>java QuorumLab.java</code>). Every key lives on home nodes 0..N-1; extra nodes are fallbacks for sloppy quorums. Versions are writer-supplied numbers and every replica keeps the higher one (last-writer-wins).</p><ul><li><code>write</code>: send to every up home replica; if sloppy, give each down home replica's copy to the next up fallback as a <b>hint</b>; succeed when acks reach W; never roll back.</li><li><code>read</code>: ask the first R up home replicas in order, return the newest version, and <b>read-repair</b> the stale ones you asked.</li><li><code>recover</code>: mark the node up and deliver its hints (<b>hinted handoff</b>).</li></ul><p>Tests cover missing keys, reordered and duplicate writes, failed writes that stay on some replicas, stale reads when R + W &lt;= N, repair scope, sloppy quorums and a 10,000-write run with rolling failures.</p>",
+  "rubric": [
+   "write counts acks from home replicas and, if sloppy, fallbacks",
+   "write is not rolled back when below W",
+   "read asks exactly the first R up home replicas and fails if fewer",
+   "read returns highest version and repairs only asked replicas",
+   "hints keep newest version per key and are cleared on handoff",
+   "every apply is last-writer-wins"
+  ],
+  "starter": "import java.util.*;\nimport java.util.function.BooleanSupplier;\n\npublic class QuorumLab {\n    public static void main(String[] args) {\n        int failed = 0;\n        failed += run(\"quorum write then quorum read returns the value\", () -> {\n            QuorumStore s = new QuorumStore(3, 3, 2, 2, false);\n            boolean w = s.write(\"k\", \"v1\", 1);\n            ReadResult r = s.read(\"k\");\n            return w && r.ok() && \"v1\".equals(r.value()) && r.version() == 1;\n        });\n        failed += run(\"missing key reads as ok with null value and version 0\", () -> {\n            QuorumStore s = new QuorumStore(3, 3, 2, 2, false);\n            ReadResult r = s.read(\"nope\");\n            return r.ok() && r.value() == null && r.version() == 0;\n        });\n        failed += run(\"last-writer-wins: an older version arriving late does not overwrite\", () -> {\n            QuorumStore s = new QuorumStore(3, 3, 2, 2, false);\n            s.write(\"k\", \"new\", 5);\n            s.write(\"k\", \"old\", 3);          // delayed duplicate / reordered write\n            s.write(\"k\", \"new\", 5);          // exact duplicate is harmless\n            ReadResult r = s.read(\"k\");\n            return \"new\".equals(r.value()) && r.version() == 5 && \"new\".equals(s.valueOn(2, \"k\"));\n        });\n        failed += run(\"write fails when fewer than W replicas ack, and is not rolled back\", () -> {\n            QuorumStore s = new QuorumStore(3, 3, 2, 2, false);\n            s.fail(1); s.fail(2);\n            boolean w = s.write(\"k\", \"v\", 1);\n            return !w && \"v\".equals(s.valueOn(0, \"k\")) && s.valueOn(1, \"k\") == null;\n        });\n        failed += run(\"R + W <= N can read stale data\", () -> {\n            QuorumStore s = new QuorumStore(3, 3, 1, 1, false);\n            s.write(\"k\", \"v1\", 1);\n            s.fail(0);\n            s.write(\"k\", \"v2\", 2);           // n0 misses it\n            s.recover(0);                    // no hints: n0 is still stale\n            ReadResult r = s.read(\"k\");      // R=1 asks n0 first\n            return r.ok() && \"v1\".equals(r.value());\n        });\n        failed += run(\"R + W > N reads the latest and read-repairs the stale replica\", () -> {\n            QuorumStore s = new QuorumStore(3, 3, 2, 2, false);\n            s.write(\"k\", \"v1\", 1);\n            s.fail(0);\n            boolean w = s.write(\"k\", \"v2\", 2); // n1, n2 ack\n            s.recover(0);\n            ReadResult r = s.read(\"k\");        // asks n0 (stale) and n1 (fresh)\n            return w && \"v2\".equals(r.value()) && r.version() == 2 && \"v2\".equals(s.valueOn(0, \"k\"));\n        });\n        failed += run(\"read repair only touches replicas that were asked\", () -> {\n            QuorumStore s = new QuorumStore(3, 3, 1, 2, false);\n            s.fail(0); s.fail(1);\n            s.write(\"k\", \"v\", 1);               // only n2 has it\n            s.recover(0); s.recover(1);\n            s.read(\"k\");                         // asks n0, n1: neither has it\n            boolean before = s.valueOn(0, \"k\") == null && s.valueOn(1, \"k\") == null;\n            s.fail(1);\n            ReadResult r = s.read(\"k\");          // asks n0, n2: finds v, repairs n0\n            return before && \"v\".equals(r.value()) && \"v\".equals(s.valueOn(0, \"k\")) && s.valueOn(1, \"k\") == null;\n        });\n        failed += run(\"read fails when fewer than R home replicas are up\", () -> {\n            QuorumStore s = new QuorumStore(3, 3, 2, 2, false);\n            s.write(\"k\", \"v\", 1);\n            s.fail(0); s.fail(1);\n            return !s.read(\"k\").ok();\n        });\n        failed += run(\"sloppy quorum: fallbacks hold hints and count toward W\", () -> {\n            QuorumStore s = new QuorumStore(5, 3, 2, 2, true);   // n3, n4 are fallbacks\n            s.fail(1); s.fail(2);\n            boolean w = s.write(\"k\", \"v\", 1);                    // n0 + hints on n3, n4\n            return w && s.hintCount(3) == 1 && s.hintCount(4) == 1 && s.valueOn(1, \"k\") == null;\n        });\n        failed += run(\"hinted handoff delivers on recovery and clears the hint\", () -> {\n            QuorumStore s = new QuorumStore(5, 3, 2, 2, true);\n            s.fail(1); s.fail(2);\n            s.write(\"k\", \"v\", 1);\n            s.recover(1);\n            boolean mid = \"v\".equals(s.valueOn(1, \"k\")) && s.hintCount(3) == 0 && s.hintCount(4) == 1;\n            s.recover(2);\n            return mid && \"v\".equals(s.valueOn(2, \"k\")) && s.hintCount(4) == 0;\n        });\n        failed += run(\"several writes while down: the hint keeps only the newest version\", () -> {\n            QuorumStore s = new QuorumStore(4, 3, 2, 2, true);\n            s.fail(2);\n            s.write(\"k\", \"a\", 1); s.write(\"k\", \"b\", 2);\n            boolean one = s.hintCount(3) == 1;\n            s.recover(2);\n            return one && \"b\".equals(s.valueOn(2, \"k\"));\n        });\n        failed += run(\"strict quorum (sloppy off) stores no hints\", () -> {\n            QuorumStore s = new QuorumStore(5, 3, 2, 2, false);\n            s.fail(2);\n            s.write(\"k\", \"v\", 1);\n            return s.hintCount(3) == 0 && s.hintCount(4) == 0;\n        });\n        failed += run(\"large: 10,000 keys under rolling failures, all reads see the latest\", () -> {\n            QuorumStore s = new QuorumStore(4, 3, 2, 2, true);\n            int down = -1;\n            for (int i = 0; i < 10_000; i++) {\n                if (i % 1000 == 0) { if (down >= 0) s.recover(down); down = (i / 1000) % 3; s.fail(down); }\n                if (!s.write(\"k\" + (i % 2500), \"v\" + i, i + 1)) return false;\n            }\n            s.recover(down);\n            for (int j = 0; j < 2500; j++) {\n                int last = 7500 + j;                      // last write to key j\n                ReadResult r = s.read(\"k\" + j);\n                if (!r.ok() || !(\"v\" + last).equals(r.value()) || r.version() != last + 1) return false;\n            }\n            return s.hintCount(3) == 0;\n        });\n        System.out.println(failed == 0 ? \"ALL PASSED\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int run(String name, BooleanSupplier t) {\n        try {\n            boolean ok = t.getAsBoolean();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n}\n\nrecord Versioned(long version, String value) {}\n\nrecord ReadResult(boolean ok, String value, long version) {}\n\n// Leaderless (Dynamo-style) replication of every key on nodes 0..n-1 (\"home\" replicas).\n// Nodes n..total-1 are fallbacks used only by sloppy quorums. Versions are writer-supplied\n// timestamps; every replica applies last-writer-wins (keep the higher version).\nclass QuorumStore {\n    private final int n, w, r;\n    private final boolean sloppy;\n    private final boolean[] up;\n    private final List<Map<String, Versioned>> data = new ArrayList<>();\n    // hints.get(fallback).get(homeNode).get(key) = newest version to hand off\n    private final List<Map<Integer, Map<String, Versioned>>> hints = new ArrayList<>();\n\n    QuorumStore(int totalNodes, int n, int w, int r, boolean sloppy) {\n        this.n = n; this.w = w; this.r = r; this.sloppy = sloppy;\n        up = new boolean[totalNodes];\n        Arrays.fill(up, true);\n        for (int i = 0; i < totalNodes; i++) { data.add(new HashMap<>()); hints.add(new HashMap<>()); }\n    }\n\n    void fail(int node) { up[node] = false; }\n\n    String valueOn(int node, String key) { Versioned v = data.get(node).get(key); return v == null ? null : v.value(); }\n\n    int hintCount(int node) {\n        int c = 0;\n        for (Map<String, Versioned> m : hints.get(node).values()) c += m.size();\n        return c;\n    }\n\n    // Given helper: last-writer-wins apply on one node's map.\n    static void lww(Map<String, Versioned> m, String key, Versioned v) {\n        Versioned cur = m.get(key);\n        if (cur == null || v.version() > cur.version()) m.put(key, v);\n    }\n\n    // Send to every up home replica (each is an ack). If sloppy, each down home replica's copy goes\n    // to the next unused up fallback node as a hint (also an ack). Return acks >= W. No rollback.\n    boolean write(String key, String value, long version) {\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    // Ask the first R up home replicas in index order. Fewer than R up: ok=false.\n    // Answer with the highest version seen (missing = version 0, value null), then\n    // read-repair every asked replica that returned an older version.\n    ReadResult read(String key) {\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    // Mark the node up, then every fallback hands off the hints it holds for this node\n    // (last-writer-wins) and forgets them.\n    void recover(int node) {\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.BooleanSupplier;\n\npublic class QuorumLab {\n    public static void main(String[] args) {\n        int failed = 0;\n        failed += run(\"quorum write then quorum read returns the value\", () -> {\n            QuorumStore s = new QuorumStore(3, 3, 2, 2, false);\n            boolean w = s.write(\"k\", \"v1\", 1);\n            ReadResult r = s.read(\"k\");\n            return w && r.ok() && \"v1\".equals(r.value()) && r.version() == 1;\n        });\n        failed += run(\"missing key reads as ok with null value and version 0\", () -> {\n            QuorumStore s = new QuorumStore(3, 3, 2, 2, false);\n            ReadResult r = s.read(\"nope\");\n            return r.ok() && r.value() == null && r.version() == 0;\n        });\n        failed += run(\"last-writer-wins: an older version arriving late does not overwrite\", () -> {\n            QuorumStore s = new QuorumStore(3, 3, 2, 2, false);\n            s.write(\"k\", \"new\", 5);\n            s.write(\"k\", \"old\", 3);          // delayed duplicate / reordered write\n            s.write(\"k\", \"new\", 5);          // exact duplicate is harmless\n            ReadResult r = s.read(\"k\");\n            return \"new\".equals(r.value()) && r.version() == 5 && \"new\".equals(s.valueOn(2, \"k\"));\n        });\n        failed += run(\"write fails when fewer than W replicas ack, and is not rolled back\", () -> {\n            QuorumStore s = new QuorumStore(3, 3, 2, 2, false);\n            s.fail(1); s.fail(2);\n            boolean w = s.write(\"k\", \"v\", 1);\n            return !w && \"v\".equals(s.valueOn(0, \"k\")) && s.valueOn(1, \"k\") == null;\n        });\n        failed += run(\"R + W <= N can read stale data\", () -> {\n            QuorumStore s = new QuorumStore(3, 3, 1, 1, false);\n            s.write(\"k\", \"v1\", 1);\n            s.fail(0);\n            s.write(\"k\", \"v2\", 2);           // n0 misses it\n            s.recover(0);                    // no hints: n0 is still stale\n            ReadResult r = s.read(\"k\");      // R=1 asks n0 first\n            return r.ok() && \"v1\".equals(r.value());\n        });\n        failed += run(\"R + W > N reads the latest and read-repairs the stale replica\", () -> {\n            QuorumStore s = new QuorumStore(3, 3, 2, 2, false);\n            s.write(\"k\", \"v1\", 1);\n            s.fail(0);\n            boolean w = s.write(\"k\", \"v2\", 2); // n1, n2 ack\n            s.recover(0);\n            ReadResult r = s.read(\"k\");        // asks n0 (stale) and n1 (fresh)\n            return w && \"v2\".equals(r.value()) && r.version() == 2 && \"v2\".equals(s.valueOn(0, \"k\"));\n        });\n        failed += run(\"read repair only touches replicas that were asked\", () -> {\n            QuorumStore s = new QuorumStore(3, 3, 1, 2, false);\n            s.fail(0); s.fail(1);\n            s.write(\"k\", \"v\", 1);               // only n2 has it\n            s.recover(0); s.recover(1);\n            s.read(\"k\");                         // asks n0, n1: neither has it\n            boolean before = s.valueOn(0, \"k\") == null && s.valueOn(1, \"k\") == null;\n            s.fail(1);\n            ReadResult r = s.read(\"k\");          // asks n0, n2: finds v, repairs n0\n            return before && \"v\".equals(r.value()) && \"v\".equals(s.valueOn(0, \"k\")) && s.valueOn(1, \"k\") == null;\n        });\n        failed += run(\"read fails when fewer than R home replicas are up\", () -> {\n            QuorumStore s = new QuorumStore(3, 3, 2, 2, false);\n            s.write(\"k\", \"v\", 1);\n            s.fail(0); s.fail(1);\n            return !s.read(\"k\").ok();\n        });\n        failed += run(\"sloppy quorum: fallbacks hold hints and count toward W\", () -> {\n            QuorumStore s = new QuorumStore(5, 3, 2, 2, true);   // n3, n4 are fallbacks\n            s.fail(1); s.fail(2);\n            boolean w = s.write(\"k\", \"v\", 1);                    // n0 + hints on n3, n4\n            return w && s.hintCount(3) == 1 && s.hintCount(4) == 1 && s.valueOn(1, \"k\") == null;\n        });\n        failed += run(\"hinted handoff delivers on recovery and clears the hint\", () -> {\n            QuorumStore s = new QuorumStore(5, 3, 2, 2, true);\n            s.fail(1); s.fail(2);\n            s.write(\"k\", \"v\", 1);\n            s.recover(1);\n            boolean mid = \"v\".equals(s.valueOn(1, \"k\")) && s.hintCount(3) == 0 && s.hintCount(4) == 1;\n            s.recover(2);\n            return mid && \"v\".equals(s.valueOn(2, \"k\")) && s.hintCount(4) == 0;\n        });\n        failed += run(\"several writes while down: the hint keeps only the newest version\", () -> {\n            QuorumStore s = new QuorumStore(4, 3, 2, 2, true);\n            s.fail(2);\n            s.write(\"k\", \"a\", 1); s.write(\"k\", \"b\", 2);\n            boolean one = s.hintCount(3) == 1;\n            s.recover(2);\n            return one && \"b\".equals(s.valueOn(2, \"k\"));\n        });\n        failed += run(\"strict quorum (sloppy off) stores no hints\", () -> {\n            QuorumStore s = new QuorumStore(5, 3, 2, 2, false);\n            s.fail(2);\n            s.write(\"k\", \"v\", 1);\n            return s.hintCount(3) == 0 && s.hintCount(4) == 0;\n        });\n        failed += run(\"large: 10,000 keys under rolling failures, all reads see the latest\", () -> {\n            QuorumStore s = new QuorumStore(4, 3, 2, 2, true);\n            int down = -1;\n            for (int i = 0; i < 10_000; i++) {\n                if (i % 1000 == 0) { if (down >= 0) s.recover(down); down = (i / 1000) % 3; s.fail(down); }\n                if (!s.write(\"k\" + (i % 2500), \"v\" + i, i + 1)) return false;\n            }\n            s.recover(down);\n            for (int j = 0; j < 2500; j++) {\n                int last = 7500 + j;                      // last write to key j\n                ReadResult r = s.read(\"k\" + j);\n                if (!r.ok() || !(\"v\" + last).equals(r.value()) || r.version() != last + 1) return false;\n            }\n            return s.hintCount(3) == 0;\n        });\n        System.out.println(failed == 0 ? \"ALL PASSED\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int run(String name, BooleanSupplier t) {\n        try {\n            boolean ok = t.getAsBoolean();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n}\n\nrecord Versioned(long version, String value) {}\n\nrecord ReadResult(boolean ok, String value, long version) {}\n\n// Leaderless (Dynamo-style) replication of every key on nodes 0..n-1 (\"home\" replicas).\n// Nodes n..total-1 are fallbacks used only by sloppy quorums. Versions are writer-supplied\n// timestamps; every replica applies last-writer-wins (keep the higher version).\nclass QuorumStore {\n    private final int n, w, r;\n    private final boolean sloppy;\n    private final boolean[] up;\n    private final List<Map<String, Versioned>> data = new ArrayList<>();\n    // hints.get(fallback).get(homeNode).get(key) = newest version to hand off\n    private final List<Map<Integer, Map<String, Versioned>>> hints = new ArrayList<>();\n\n    QuorumStore(int totalNodes, int n, int w, int r, boolean sloppy) {\n        this.n = n; this.w = w; this.r = r; this.sloppy = sloppy;\n        up = new boolean[totalNodes];\n        Arrays.fill(up, true);\n        for (int i = 0; i < totalNodes; i++) { data.add(new HashMap<>()); hints.add(new HashMap<>()); }\n    }\n\n    void fail(int node) { up[node] = false; }\n\n    String valueOn(int node, String key) { Versioned v = data.get(node).get(key); return v == null ? null : v.value(); }\n\n    int hintCount(int node) {\n        int c = 0;\n        for (Map<String, Versioned> m : hints.get(node).values()) c += m.size();\n        return c;\n    }\n\n    // Given helper: last-writer-wins apply on one node's map.\n    static void lww(Map<String, Versioned> m, String key, Versioned v) {\n        Versioned cur = m.get(key);\n        if (cur == null || v.version() > cur.version()) m.put(key, v);\n    }\n\n    // Send to every up home replica (each is an ack). If sloppy, each down home replica's copy goes\n    // to the next unused up fallback node as a hint (also an ack). Return acks >= W. No rollback.\n    boolean write(String key, String value, long version) {\n        Versioned v = new Versioned(version, value);\n        int acks = 0;\n        int nextFallback = n;\n        for (int i = 0; i < n; i++) {\n            if (up[i]) { lww(data.get(i), key, v); acks++; continue; }\n            if (!sloppy) continue;\n            while (nextFallback < up.length && !up[nextFallback]) nextFallback++;\n            if (nextFallback >= up.length) continue;\n            lww(hints.get(nextFallback).computeIfAbsent(i, k -> new HashMap<>()), key, v);\n            acks++;\n            nextFallback++;\n        }\n        return acks >= w;\n    }\n\n    // Ask the first R up home replicas in index order. Fewer than R up: ok=false.\n    // Answer with the highest version seen (missing = version 0, value null), then\n    // read-repair every asked replica that returned an older version.\n    ReadResult read(String key) {\n        List<Integer> asked = new ArrayList<>();\n        for (int i = 0; i < n && asked.size() < r; i++) if (up[i]) asked.add(i);\n        if (asked.size() < r) return new ReadResult(false, null, 0);\n        Versioned best = null;\n        for (int i : asked) {\n            Versioned v = data.get(i).get(key);\n            if (v != null && (best == null || v.version() > best.version())) best = v;\n        }\n        if (best == null) return new ReadResult(true, null, 0);\n        for (int i : asked) lww(data.get(i), key, best);\n        return new ReadResult(true, best.value(), best.version());\n    }\n\n    // Mark the node up, then every fallback hands off the hints it holds for this node\n    // (last-writer-wins) and forgets them.\n    void recover(int node) {\n        up[node] = true;\n        for (Map<Integer, Map<String, Versioned>> h : hints) {\n            Map<String, Versioned> mine = h.remove(node);\n            if (mine == null) continue;\n            for (Map.Entry<String, Versioned> e : mine.entrySet()) lww(data.get(node), e.getKey(), e.getValue());\n        }\n    }\n}\n",
+  "filename": "QuorumLab.java",
+  "run": "java QuorumLab.java"
+ },
+ "test": [
+  {
+   "q": "N = 3. Which (W, R) guarantees a read set overlaps every successful write set?",
+   "options": [
+    "W = 1, R = 1",
+    "W = 1, R = 2",
+    "W = 2, R = 2",
+    "W = 2, R = 1"
+   ],
+   "answer": 2,
+   "why": "Overlap needs R + W > N: only 2 + 2 = 4 > 3. The others sum to 2 or 3."
+  },
+  {
+   "q": "Async single-leader replication with 2 s follower lag. A user edits their profile, reloads, and sees the old version. Which guarantee was broken?",
+   "options": [
+    "Read-your-writes consistency",
+    "Durability",
+    "Partition tolerance",
+    "Atomicity"
+   ],
+   "answer": 0,
+   "why": "The write is safe on the leader; the user's own read went to a lagging follower. That is a read-your-writes violation."
+  },
+  {
+   "q": "Which fixes address that anomaly?",
+   "options": [
+    "Route the user's reads to the leader for a short time after they write",
+    "Raise W in the single-leader system",
+    "Make replication fully asynchronous",
+    "Remember the log position of the user's last write and read only from a follower that has applied it"
+   ],
+   "answer": [
+    0,
+    3
+   ],
+   "why": "Both route the read to a copy that has the write. W is a leaderless concept, and more asynchrony makes lag worse."
+  },
+  {
+   "q": "Why does Aurora use write quorum 4 and read quorum 3 over 6 copies in 3 AZs?",
+   "options": [
+    "It is cheaper than 3 copies",
+    "It can lose a whole AZ (2 copies) and still write, and an AZ plus one more node and still read and repair",
+    "Paxos requires exactly 6 replicas",
+    "Reads would otherwise be slower than writes"
+   ],
+   "answer": 1,
+   "why": "4 + 3 > 6 gives overlap, 4 of 6 survives an AZ loss for writes, and 3 of 6 survives AZ + 1 for reads."
+  },
+  {
+   "q": "Kafka topic: RF 3, min.insync.replicas = 2, producer acks=all. Both followers drop out of the ISR. What does a produce do?",
+   "options": [
+    "Succeeds with only the leader",
+    "Succeeds, and the followers copy it later",
+    "Retries silently for ever",
+    "Fails with a not-enough-replicas error until the ISR is back to at least 2"
+   ],
+   "answer": 3,
+   "why": "min.insync.replicas sets the floor for acks=all. Below it the broker refuses writes rather than accept under-replicated data."
+  },
+  {
+   "q": "Two regions run multi-leader with last-writer-wins. Both update one row's title within 100 ms. Result?",
+   "options": [
+    "Both versions are kept",
+    "Users get a conflict error",
+    "One update is silently discarded, chosen by timestamp",
+    "The database merges the two strings"
+   ],
+   "answer": 2,
+   "why": "LWW converges by dropping the write with the smaller timestamp, without telling anyone."
+  },
+  {
+   "q": "Which is NOT guaranteed by hinted handoff?",
+   "options": [
+    "Writes remain possible while home replicas are down",
+    "The value reaches the intended replica even if the hint holder dies before handing it off",
+    "Hints are delivered when the replica comes back",
+    "Under a sloppy quorum, fallback acknowledgements count toward W"
+   ],
+   "answer": 1,
+   "why": "Hints live on one fallback; if it dies first, the hint is gone and anti-entropy repair must fix the replica."
+  },
+  {
+   "q": "Cassandra, RF 3, writes at QUORUM and reads at ONE. Can a read return stale data?",
+   "options": [
+    "Yes: 2 + 1 = 3 is not greater than 3",
+    "No, QUORUM writes make every read fresh",
+    "Only if two nodes have failed",
+    "Only in multi-datacenter clusters"
+   ],
+   "answer": 0,
+   "why": "The single replica read may be the one that missed the write. Use QUORUM reads (2 + 2 > 3) for overlap."
+  },
+  {
+   "q": "A partitioned old leader still accepts writes after a new leader is elected. What prevents split brain from corrupting data?",
+   "options": [
+    "A higher W",
+    "Asynchronous replication",
+    "Read repair",
+    "A term or epoch number (fencing token) that followers and storage check, rejecting the old leader"
+   ],
+   "answer": 3,
+   "why": "Fencing makes the stale leader's writes fail. W, async shipping and read repair do nothing to stop two leaders."
+  },
+  {
+   "q": "In the lab's QuorumStore, which statements are true?",
+   "options": [
+    "A write with fewer than W acks is rolled back from replicas that took it",
+    "Read repair only fixes replicas that answered the read",
+    "With sloppy quorums a write can succeed while two home replicas are down",
+    "The hint store keeps every version written for a key"
+   ],
+   "answer": [
+    1,
+    2
+   ],
+   "why": "Repair touches only the asked replicas, and fallbacks count toward W when sloppy. Failed writes are not rolled back (that is the leaderless reality), and hints keep only the newest version per key (last-writer-wins)."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Sync vs async replication in one line each?",
+   "a": "<p>Sync: no acknowledged write lost, latency of the slowest required replica. Async: fast, but a leader crash loses the unshipped tail and followers lag.</p>"
+  },
+  {
+   "q": "Quorum overlap condition?",
+   "a": "<p>R + W &gt; N. Typical N=3, W=2, R=2.</p>"
+  },
+  {
+   "q": "Three ways leaderless replicas catch up?",
+   "a": "<p>Read repair (on reads), anti-entropy with Merkle trees (background), hinted handoff (writes held for a down node).</p>"
+  },
+  {
+   "q": "What is a sloppy quorum?",
+   "a": "<p>Counting writes on fallback nodes toward W when home replicas are down; improves availability but breaks the overlap guarantee until hints are delivered.</p>"
+  },
+  {
+   "q": "How do you prevent split brain on failover?",
+   "a": "<p>Elect by majority with a term or epoch number and fence: followers and storage reject writes carrying an older term.</p>"
+  },
+  {
+   "q": "Kafka ISR and min.insync.replicas?",
+   "a": "<p>ISR = caught-up replicas; acks=all waits for all of them; writes fail if ISR size drops below min.insync.replicas; leaders come from the ISR.</p>"
+  },
+  {
+   "q": "Aurora's quorum?",
+   "a": "<p>6 copies across 3 AZs, write 4/6, read 3/6: write through an AZ loss, read through AZ + 1.</p>"
+  },
+  {
+   "q": "Three conflict resolution options in multi-leader?",
+   "a": "<p>Last-writer-wins (loses data), siblings merged by the application, CRDTs; or avoid conflicts by giving each record a home leader.</p>"
+  }
+ ]
+}

@@ -1,0 +1,500 @@
+{
+ "id": "sd-consistency-models-v1",
+ "title": "Consistency models: linearizable to eventual, and the session guarantees in between",
+ "kind": "system-design",
+ "level": "medium",
+ "category": "04-distributed-systems-core",
+ "minutes": 60,
+ "learner": "cloud engineer on a MapR team, strong in replication, file systems and OS memory models, codes Java; angle: define each model by which histories it allows, check them mechanically (as Jepsen does), and map them to Spanner, etcd, ZooKeeper, Cosmos DB, MongoDB and S3",
+ "why": "<p>'Strongly consistent' and 'eventually consistent' are too coarse to design with. Between them sit models that cost very different amounts and prevent very different bugs: a user who does not see their own comment, a reply that appears before the post it answers, a balance that goes backwards on refresh, two people who both get the last ticket.</p><p>A consistency model is a contract: the set of histories (who invoked what, when, and what came back) the system is allowed to produce. Once you see models as sets of allowed histories, you can pick the weakest one that rules out the bugs your product cannot tolerate, and you can test a system by checking its histories.</p>",
+ "analogy": "<p>CPU memory models. On a single core, a load sees the last store: that is the behaviour you expect. On x86 multicore, each core has a store buffer, so another core can see your stores late (TSO), and on ARM even out of order. Fences restore order at a cost. Distributed replicas are the same story with store buffers that are milliseconds to seconds long and can be lost. Where it breaks: CPUs never partition, and their caches agree through a coherence protocol, so every core eventually sees every store in the same order for a single location; replicas need an explicit protocol for even that.</p>",
+ "steps": [
+  {
+   "title": "Histories: the language of consistency",
+   "body": "<p>A history is a set of operations, each with an invocation time, a response time, a process and a result. Operations whose intervals overlap are <b>concurrent</b>; if A responds before B is invoked, A <b>precedes</b> B in real time.</p><p>A model says which histories are legal. Most models are defined as: there exists a single total order of all operations such that (1) each read returns the latest write before it in that order, and (2) the order respects some set of constraints. The constraints are what differ:</p><table><tr><th>Model</th><th>The total order must respect</th></tr><tr><td>Linearizable</td><td>real-time order across all processes</td></tr><tr><td>Sequential</td><td>each process's own program order only</td></tr><tr><td>Causal</td><td>no single order; each process sees causally related writes in cause-before-effect order</td></tr><tr><td>Eventual</td><td>nothing, except that replicas converge if writes stop</td></tr></table>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart TB\n  SS[\"Strict serializable (Spanner: external consistency)\"] --> L[Linearizable]\n  SS --> SER[Serializable]\n  L --> SC[Sequential]\n  SC --> CC[Causal]\n  CC --> PRAM[\"PRAM = read-your-writes + monotonic reads + monotonic writes\"]\n  PRAM --> EV[Eventual]"
+   },
+   "check": {
+    "q": "P1 writes x = 1 during [0, 10] ms. P2 reads x during [20, 30] ms and gets 0 (the initial value). Which models allow this history?",
+    "options": [
+     "Linearizable",
+     "Sequential",
+     "Eventual",
+     "Causal",
+     "Strict serializable"
+    ],
+    "answer": [
+     1,
+     2,
+     3
+    ],
+    "why": "The write completed before the read began, so any real-time-respecting order puts the write first and the read must return 1: linearizable and strict serializable forbid it. Sequential consistency may order P2's read before P1's write, because they are different processes and only program order binds. Causal allows it too: P2 never observed anything that depends on the write. Eventual allows anything before convergence."
+   }
+  },
+  {
+   "title": "Linearizability, checked mechanically",
+   "body": "<p>Linearizable (Herlihy and Wing, 1990): every operation appears to take effect at one instant between its invocation and response. Equivalently, find a total order that respects real time and register semantics. Checking is a search (Wing and Gong's algorithm, which Jepsen's checkers build on): repeatedly pick an operation that no other remaining operation precedes in real time, apply it, and backtrack on a contradiction. Your lab implements exactly this.</p><p>Trace the 'new then old' history: P1 writes 1 during [0, 100]. P2 reads 1 during [10, 20]. P3 reads 0 during [30, 40].</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "w1 [0,100]",
+       "r1 [10,20]",
+       "r0 [30,40]"
+      ],
+      "hot": [
+       0,
+       1
+      ],
+      "pointers": {},
+      "state": "value = 0\nremaining = {w1, r1, r0}\ncandidates: w1, r1 (r0 is preceded by r1)",
+      "note": "r1 finished at 20 before r0 started at 30, so r0 cannot go first."
+     },
+     {
+      "cells": [
+       "w1 [0,100]",
+       "r1 [10,20]",
+       "r0 [30,40]"
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "try": 0
+      },
+      "state": "place w1: value = 1\nremaining = {r1, r0}\ncandidates: r1 only",
+      "note": "w1 overlaps both reads, so it may take effect at any instant inside [0, 100]. r0 is still blocked behind r1."
+     },
+     {
+      "cells": [
+       "w1 [0,100]",
+       "r1 [10,20]",
+       "r0 [30,40]"
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "try": 1
+      },
+      "state": "place r1: returns 1, value is 1, ok\nremaining = {r0}",
+      "note": "r1 reads the value w1 set."
+     },
+     {
+      "cells": [
+       "w1 [0,100]",
+       "r1 [10,20]",
+       "r0 [30,40]"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "try": 2
+      },
+      "state": "place r0: needs 0, value is 1\ndead end, backtrack to the start",
+      "note": "After w1 the value can never be 0 again, because nothing writes 0."
+     },
+     {
+      "cells": [
+       "w1 [0,100]",
+       "r1 [10,20]",
+       "r0 [30,40]"
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "try": 1
+      },
+      "state": "try r1 first: needs 1, value is 0\nno candidates left",
+      "note": "Every order fails, so the history is not linearizable: once any reader has seen 1 and returned, later readers must too. Sequential consistency allows it (order r0, w1, r1)."
+     }
+    ]
+   },
+   "check": {
+    "q": "Which statements about linearizability are true?",
+    "options": [
+     "A read that overlaps an in-flight write may return either the old or the new value",
+     "Once some read has returned the new value and completed, every read that starts later must return it (or a newer one)",
+     "It requires synchronized wall clocks on the servers",
+     "It is composable: if each object is linearizable, the system of objects is linearizable",
+     "Checking an arbitrary history is cheap, linear in its length"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Overlap allows either outcome (option 0); after a completed read sees the new value, real-time order forbids going back (option 1, the trace). Linearizability is local, or composable (option 3), one of its key properties from Herlihy and Wing. The definition uses real time as an observer would see it, but implementations need no synchronized clocks: Raft provides it with a leader and quorums (option 2 is false). Checking is NP-complete in general, which is why checkers use pruning and memoization (option 4 is false)."
+   }
+  },
+  {
+   "title": "Sequential and causal consistency",
+   "body": "<p><b>Sequential</b> (Lamport, 1979, for multiprocessors): some total order exists that every process agrees on and that keeps each process's own order. It may disagree with real time across processes. That sounds harmless, but it lets a system serve stale reads from a replica as long as everyone sees the same order. ZooKeeper is the classic example: writes are linearizable through the leader, each client's operations are FIFO, but a read from a follower can lag behind a write another client already completed.</p><p><b>Causal</b>: if operation A could have influenced B (same process earlier, or B read A's write, or a chain of those), everyone sees A before B. Concurrent writes may be seen in different orders by different replicas. This is the strongest model that stays available during partitions (it is achievable with every replica accepting writes locally), so it is attractive for geo-replication. Implementations track dependencies: COPS (SOSP 2011) attaches the versions a write depends on and a remote data center delays applying the write until those dependencies are present. Vector clocks or hybrid logical clocks capture the 'happened before' relation.</p><p>The bug causal prevents: Alice posts 'I lost my job', then after seeing replies, posts 'just kidding, got a new one!'. Without causality, Bob might see a reply that references the second post before the second post itself, or a comment before the post it comments on.</p>",
+   "check": {
+    "q": "Alice writes post P. Bob reads P, then writes comment C on P. Carol, on another replica, reads. Under causal consistency, which can Carol observe?",
+    "options": [
+     "P without C",
+     "C without P",
+     "Both P and C",
+     "Neither",
+     "P and C, and a concurrent unrelated post by Dave in either order relative to them"
+    ],
+    "answer": [
+     0,
+     2,
+     3,
+     4
+    ],
+    "why": "C causally depends on P because Bob read P before writing C, so C must not be visible without P (option 1 is the one forbidden case). P alone, both, or neither are fine (options 0, 2, 3). Dave's post is concurrent with both, so it can appear in any position (option 4)."
+   }
+  },
+  {
+   "title": "Session guarantees: what one user needs",
+   "body": "<p>Terry and colleagues (Bayou, 1994) defined four guarantees per client session, cheap to provide on top of an eventually consistent store:</p><ul><li><b>Read your writes</b>: after I write, my reads reflect it.</li><li><b>Monotonic reads</b>: once I have seen a version, I never see an older one.</li><li><b>Monotonic writes</b>: my writes are applied in the order I issued them.</li><li><b>Writes follow reads</b>: a write I make after reading X is ordered after X everywhere.</li></ul><p>Together they give causal consistency for what one client does. Implementation: the client carries a token, the highest version (or log position, or vector) it has written and read; a replica serves the request only if it has caught up to that token, otherwise it waits, forwards, or the client goes elsewhere. Sticky routing to one replica is the cheap version, and it breaks on failover. MongoDB's causally consistent sessions pass an operation time; Cosmos DB's default 'session' level passes a session token.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n  participant U as User session\n  participant A as Replica A (up to v42)\n  participant B as Replica B (up to v40)\n  U->>A: write profile\n  A-->>U: ok, token = v42\n  U->>B: read profile, token v42\n  Note over B: B is at v40 &lt; v42\n  B-->>U: wait until caught up, or redirect\n  U->>A: read profile, token v42\n  A-->>U: profile at v42"
+   },
+   "check": {
+    "q": "A user's reads are load-balanced randomly across three asynchronous replicas lagging 0 s, 2 s and 5 s. With no session tokens, which anomalies can the user see?",
+    "options": [
+     "Their own edit missing right after saving",
+     "A counter going backwards between two page refreshes",
+     "Two different users' simultaneous edits applied in different orders on different replicas, permanently",
+     "A comment of theirs appearing, then disappearing on the next refresh",
+     "None, because all replicas eventually converge"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Hitting a lagging replica after a write breaks read-your-writes (option 0); hopping from a fresh replica to a lagging one breaks monotonic reads (options 1 and 3). Asynchronous replication from one primary applies writes in the primary's order on every replica, so permanent divergence (option 2) does not happen in this setup. Eventual convergence says nothing about what a user sees on the way (option 4)."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<ul><li><b>Google Spanner</b>: external consistency, which is strict serializability: transactions are serializable and the order matches real time. Mechanism: Paxos per shard, and TrueTime gives each commit a timestamp; the leader waits out the clock uncertainty (commit wait) before making the commit visible, so a transaction that starts later always gets a larger timestamp.</li><li><b>etcd</b>: Raft; linearizable reads by default (the leader confirms its leadership with a quorum via ReadIndex), or serializable reads from any member, faster and possibly stale.</li><li><b>ZooKeeper</b>: linearizable writes, FIFO order per client, reads served by the connected server and possibly stale; <code>sync</code> before a read gets the latest. Often summarized as sequentially consistent reads.</li><li><b>Azure Cosmos DB</b>: five named levels: strong, bounded staleness (at most K versions or T seconds behind), session (the default), consistent prefix (never see writes out of order), eventual.</li><li><b>Amazon S3</b>: since December 2020, strong read-after-write consistency for all object PUTs and DELETEs and for list operations, at no extra cost; before that, overwrites and deletes were eventually consistent.</li><li><b>DynamoDB</b>: eventually consistent reads by default; strongly consistent reads on request from the leader replica of the partition.</li><li><b>Cassandra</b>: per-request levels; QUORUM reads and writes give overlap, and lightweight transactions (Paxos) give linearizable compare-and-set on one partition.</li></ul><p>Testing: Jepsen runs clients against a cluster while injecting partitions and clock skew, records every invocation and result, and checks the history against the claimed model with checkers like Knossos (linearizability) and Elle (transactional isolation). Many databases have been found to violate their documented guarantees this way.</p>",
+   "check": {
+    "q": "Which of these guarantees is the strongest?",
+    "options": [
+     "Cosmos DB session consistency",
+     "etcd serializable read",
+     "Spanner external consistency",
+     "Cosmos DB consistent prefix",
+     "ZooKeeper read without sync"
+    ],
+    "answer": [
+     2
+    ],
+    "why": "External consistency is strict serializability: serializable transactions in real-time order, which implies linearizability for single operations. Session consistency gives per-client guarantees only; an etcd serializable read and a ZooKeeper read without sync can be stale; consistent prefix only promises no out-of-order writes."
+   }
+  },
+  {
+   "title": "The cost of each level",
+   "body": "<p>Linearizable reads need either a round trip to a quorum, or a leader lease that relies on bounded clock drift. Linearizable writes need a quorum round trip, and across regions that is tens to hundreds of milliseconds (see the CAP lesson). Under a partition, the minority side must refuse.</p><p>Causal and session guarantees can be served from a local replica that has caught up to the client's token, so they stay fast and available; the price is metadata (tokens, dependency lists, vector clocks) and occasionally waiting for a lagging replica.</p><p>Design rule: <b>default to the weakest model that the feature tolerates</b>, and make the few operations that need more (uniqueness, balances, locks, leader election) go through a linearizable path. Many products run mostly on session consistency with a handful of linearizable operations.</p>",
+   "check": {
+    "q": "Which features need a linearizable (or stronger) operation rather than session or causal consistency?",
+    "options": [
+     "Claiming a unique username",
+     "Showing a user their own profile edit",
+     "Acquiring a distributed lock that protects a shared file",
+     "Displaying comments under a post in cause-before-effect order",
+     "Selling the last seat on a flight"
+    ],
+    "answer": [
+     0,
+     2,
+     4
+    ],
+    "why": "Uniqueness, mutual exclusion and taking the last unit are all 'only one of us may win' decisions: two clients on different replicas must not both succeed, which requires a single agreed order in real time, a linearizable compare-and-set or a consensus write. Seeing your own edit is read-your-writes (option 1), and comment ordering is causal (option 3)."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements: choose a model per feature",
+   "prompt": "<p>A social app runs in three regions: profiles, posts, comments, like counts, usernames and account passwords. For each, name the weakest model it tolerates and the anomaly that forced that choice.</p>",
+   "hints": [
+    "Which features have 'only one can win'?",
+    "Which anomaly would a user notice in comments?"
+   ],
+   "reference": "<p>Usernames: linearizable (two people must not claim the same name). Password change and session revocation: linearizable within a bounded time, since a revoked session must stop working. Posts and comments: causal, so a comment never appears without its post. Profile edits: session (read your writes, monotonic reads). Like counts: eventual; approximate values are fine. Everything else defaults to session.</p>",
+   "rubric": [
+    "linearizable for uniqueness",
+    "causal for replies and comments",
+    "session guarantees for own edits",
+    "eventual for counters",
+    "names the anomaly for each choice"
+   ]
+  },
+  {
+   "title": "Capacity and latency estimate",
+   "prompt": "<p>Estimate latency per model. 100,000 reads/s, 5,000 writes/s; regions 70 to 140 ms apart; in-region 1 ms; asynchronous replication lag typically 200 ms, p99 2 s. Show the arithmetic.</p>",
+   "hints": [
+    "What does a session read cost if the local replica is caught up?",
+    "How often is it not?"
+   ],
+   "reference": "<p>Session or causal read: local, about 1 ms. It waits only when the local replica is behind the client's token, which happens mainly right after the client wrote in another region; if 1% of reads arrive within the lag window and wait about 200 ms, the average adds about 2 ms and p99 is affected only slightly. Linearizable username claim: one cross-region quorum write, about 70 to 150 ms, but only about 10 per second, so cost is negligible overall. If everything were linearizable: every one of 5,000 writes/s pays at least 70 ms, and linearizable reads need a quorum or leader round trip, often cross-region: p50 read jumps from 1 ms to tens of ms.</p>",
+   "rubric": [
+    "computes local read cost",
+    "estimates the fraction of reads that must wait and its effect",
+    "computes quorum write latency",
+    "contrasts with an all-linearizable design"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>How does the API carry consistency? Define the session token and the dependency metadata for comments.</p>",
+   "hints": [
+    "What does the client send with each request?",
+    "What does a comment record about its post?"
+   ],
+   "reference": "<p>Every response carries a session token: the highest commit position (or hybrid logical clock timestamp) the client has written or read, per region or as a vector. Every request sends it back; a replica serves only when it has applied up to that token, otherwise waits up to 100 ms then forwards. Comments store their post's version as a dependency: a remote region applies the comment only after it has that post version (COPS style). Usernames: a separate table in a consensus-backed store with a conditional insert <code>claim(name, userId)</code> that fails if taken. Rejected: a global wall-clock timestamp as the token, because skew would let a replica claim it is caught up when it is not.</p>",
+   "rubric": [
+    "session token returned and sent on every request",
+    "replica checks token before serving",
+    "comments carry explicit dependencies",
+    "uniqueness via conditional write in a consensus store",
+    "rejects wall-clock tokens with a reason"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Sketch the stores and the replication paths.</p>",
+   "hints": [
+    "Two stores?",
+    "Where does each region read from?"
+   ],
+   "reference": "<p>Main store: multi-region, every region accepts writes for its home users, asynchronous replication with causal delivery (dependency checks before apply), anti-entropy repair. Each region reads locally with token checks. Consensus store (etcd, Spanner or a CockroachDB-like system) with five replicas across three regions for usernames and session revocation. Counters: per-region sharded counters merged asynchronously (a CRDT G-counter). A user is homed in one region to make most of their own reads trivially read-your-writes.</p>",
+   "rubric": [
+    "local reads with token checks",
+    "causal replication between regions",
+    "separate consensus store for linearizable data",
+    "counters as mergeable state",
+    "home region for users"
+   ]
+  },
+  {
+   "title": "Deep dive: proving it with a checker",
+   "prompt": "<p>How would you test that the system really provides what you claim? Describe a Jepsen-style test for the username claim and for session reads.</p>",
+   "hints": [
+    "What do you record?",
+    "What faults do you inject?"
+   ],
+   "reference": "<p>Run many clients doing claims and reads against the cluster while injecting partitions, node kills, pauses and clock skew. Record every invocation time, response time and result (including timeouts, which are 'indeterminate': the operation may or may not have happened). For usernames, check that the history is linearizable: at most one successful claim per name, and no read that misses a claim completed before it started. A search like the lab's, with pruning, works for small windows; partition the history per key to keep it tractable (linearizability composes). For sessions, check per client that versions never go backwards and never fall below the client's own writes: linear time.</p>",
+   "rubric": [
+    "records invocation and response times",
+    "treats timeouts as indeterminate",
+    "injects partitions and clock skew",
+    "checks per key using locality",
+    "session checks are per client and linear"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>What happens to each guarantee when a region is cut off, when a client fails over to another region, and when a replica falls far behind?</p>",
+   "hints": [
+    "Does the session token travel with the client?",
+    "What does the minority do?"
+   ],
+   "reference": "<p>Region cut off: session and causal operations continue locally; username claims there fail (the consensus store's majority is elsewhere), surfaced as 'try again'. Client fails over to another region: its token comes along; the new region may not have the client's latest writes, so it waits up to a bound and then either serves with a visible warning or returns an error, never silently older data. Replica far behind: requests with fresh tokens are forwarded or wait; route new sessions away; alert on lag. After the partition heals, causal replication applies the queued writes in dependency order.</p>",
+   "rubric": [
+    "linearizable operations fail on the minority side",
+    "session token travels with the client",
+    "bounded wait then explicit error",
+    "lagging replicas are routed around"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why is sequential consistency weaker than linearizability in a way that matters to users?",
+   "rubric": [
+    "sequential ignores real-time order across processes",
+    "a read can return a value older than a write that completed before it started",
+    "two users talking out of band notice the difference",
+    "replicas can serve stale reads while staying sequential"
+   ],
+   "model": "<p>Sequential consistency only requires one agreed order that respects each process's own sequence. Across processes it may contradict real time: Alice saves, tells Bob on the phone, and Bob's read can still return the old value, because ordering Bob's read before Alice's write is a legal sequential order. Linearizability forbids that. Systems use the gap to serve reads from lagging replicas (ZooKeeper's follower reads).</p>"
+  },
+  {
+   "q": "Why is causal consistency attractive for geo-replicated systems?",
+   "rubric": [
+    "it is achievable while staying available during partitions",
+    "it prevents the anomalies users notice most (reply before post)",
+    "it needs no cross-region round trip on the write path",
+    "cost is dependency metadata"
+   ],
+   "model": "<p>It is the strongest model that can stay available under partition with local writes in every region, so writes stay fast (no cross-region quorum). It still prevents the anomalies people notice: effects before causes, such as replies before posts or a permission change being ignored by the action it was meant to block. The price is tracking dependencies and delaying the visibility of writes whose dependencies have not arrived.</p>"
+  },
+  {
+   "q": "What breaks if you implement read-your-writes with sticky sessions to one replica only?",
+   "rubric": [
+    "replica failure moves the client to a replica without its writes",
+    "load balancer changes break stickiness",
+    "multiple devices of the same user are not covered",
+    "a token-based approach survives these"
+   ],
+   "model": "<p>Stickiness is an accident of routing, not a guarantee. When that replica fails or the load balancer rebalances, the client lands on a replica that may not have its writes and sees them vanish. A user's phone and laptop are separate sessions and see different states. Carrying a version token with the request lets any replica decide whether it is caught up, so the guarantee survives failover.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build a small consistency checker, the core of tools like Jepsen's Knossos. <code>Checker.isLinearizable</code> and <code>Checker.isSequential</code> search for a legal total order of register operations (initial value 0): the linearizable search may only pick an operation that no remaining one precedes in real time; the sequential search may only pick each process's next operation. Memoize on (remaining set, current value). <code>Session</code> checks read-your-writes and monotonic reads over versioned per-client histories in linear time. Needs Java 21.</p>",
+  "filename": "ConsistencyLab.java",
+  "run": "java ConsistencyLab.java",
+  "starter": "import java.util.*;\n\npublic class ConsistencyLab {\n    static Op w(int p, int v, long s, long e) { return new Op(p, true, v, s, e); }\n    static Op r(int p, int v, long s, long e) { return new Op(p, false, v, s, e); }\n\n    public static void main(String[] args) {\n        int failed = 0;\n        failed += t(\"empty history is both linearizable and sequential\", () ->\n            Checker.isLinearizable(List.of()) && Checker.isSequential(List.of()));\n        failed += t(\"read after completed write sees it\", () -> {\n            List<Op> h = List.of(w(1, 1, 0, 10), r(2, 1, 20, 30));\n            return Checker.isLinearizable(h) && Checker.isSequential(h);\n        });\n        failed += t(\"stale read after completed write: sequential but NOT linearizable\", () -> {\n            List<Op> h = List.of(w(1, 1, 0, 10), r(2, 0, 20, 30));\n            return !Checker.isLinearizable(h) && Checker.isSequential(h);\n        });\n        failed += t(\"read overlapping a write may return old or new\", () ->\n            Checker.isLinearizable(List.of(w(1, 1, 0, 10), r(2, 1, 5, 6)))\n            && Checker.isLinearizable(List.of(w(1, 1, 0, 10), r(2, 0, 5, 6))));\n        failed += t(\"new then old during one long write: not linearizable, still sequential\", () -> {\n            List<Op> h = List.of(w(1, 1, 0, 100), r(2, 1, 10, 20), r(3, 0, 30, 40));\n            return !Checker.isLinearizable(h) && Checker.isSequential(h);\n        });\n        failed += t(\"value never written is neither\", () -> {\n            List<Op> h = List.of(w(1, 1, 0, 10), r(2, 7, 20, 30));\n            return !Checker.isLinearizable(h) && !Checker.isSequential(h);\n        });\n        failed += t(\"program order violated: reads 2 then 1 after writes 1 then 2\", () -> {\n            List<Op> h = List.of(w(1, 1, 0, 1), w(1, 2, 2, 3), r(2, 2, 4, 5), r(2, 1, 6, 7));\n            return !Checker.isLinearizable(h) && !Checker.isSequential(h);\n        });\n        failed += t(\"duplicate values: two writes of 1 and concurrent readers\", () -> {\n            List<Op> h = List.of(w(1, 1, 0, 10), w(2, 1, 0, 10), w(3, 2, 0, 10), r(4, 1, 20, 30), r(4, 1, 31, 40));\n            return Checker.isLinearizable(h) && Checker.isSequential(h);\n        });\n        failed += t(\"input order does not matter\", () -> {\n            List<Op> h = List.of(r(2, 1, 20, 30), w(1, 1, 0, 10));\n            return Checker.isLinearizable(h) && Checker.isSequential(h);\n        });\n        failed += t(\"large: 60 alternating ops from 6 processes\", () -> {\n            List<Op> h = new ArrayList<>();\n            for (int i = 0; i < 30; i++) {\n                h.add(w(i % 3, i + 1, i * 10L, i * 10L + 4));\n                h.add(r(3 + i % 3, i + 1, i * 10L + 5, i * 10L + 9));\n            }\n            boolean ok = Checker.isLinearizable(h) && Checker.isSequential(h);\n            List<Op> bad = new ArrayList<>(h);\n            bad.set(59, r(5, 1, 295, 299)); // last read returns a long-overwritten value\n            return ok && !Checker.isLinearizable(bad);\n        });\n        failed += t(\"large: 14 fully concurrent writes then a read of any of them\", () -> {\n            List<Op> h = new ArrayList<>();\n            for (int i = 0; i < 14; i++) h.add(w(i, i + 1, 0, 100));\n            h.add(r(99, 13, 200, 210));\n            List<Op> bad = new ArrayList<>(h);\n            bad.set(14, r(99, 0, 200, 210));\n            return Checker.isLinearizable(h) && !Checker.isLinearizable(bad);\n        });\n        // ---- session guarantees ----\n        failed += t(\"read-your-writes holds and is violated\", () -> {\n            List<SOp> ok = List.of(new SOp(1, true, 5), new SOp(1, false, 5), new SOp(2, false, 3), new SOp(1, false, 6));\n            List<SOp> bad = List.of(new SOp(1, true, 5), new SOp(2, false, 2), new SOp(1, false, 4));\n            return Session.firstRywViolation(ok) == -1 && Session.firstRywViolation(bad) == 2\n                && Session.firstRywViolation(List.of()) == -1;\n        });\n        failed += t(\"monotonic reads holds and is violated, per client\", () -> {\n            List<SOp> ok = List.of(new SOp(1, false, 3), new SOp(2, false, 9), new SOp(1, false, 3), new SOp(2, false, 10));\n            List<SOp> bad = List.of(new SOp(1, false, 7), new SOp(2, false, 1), new SOp(1, false, 8), new SOp(1, false, 6));\n            return Session.firstMonotonicViolation(ok) == -1 && Session.firstMonotonicViolation(bad) == 3\n                && Session.firstMonotonicViolation(List.of(new SOp(1, true, 5))) == -1;\n        });\n        failed += t(\"writes do not count as reads for monotonic reads\", () -> {\n            List<SOp> h = List.of(new SOp(1, false, 4), new SOp(1, true, 2), new SOp(1, false, 4));\n            return Session.firstMonotonicViolation(h) == -1 && Session.firstRywViolation(h) == -1;\n        });\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    interface Case { boolean run(); }\n\n    static int t(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n}\n\n// One completed operation on a single register whose initial value is 0.\n// start and end are real-time invocation and response times (start <= end).\nrecord Op(int process, boolean isWrite, int value, long start, long end) {}\n\n// One session operation with a version number (higher = newer), in the order the client issued them.\nrecord SOp(int client, boolean isWrite, long version) {}\n\n// Search for a legal total order (Wing and Gong style backtracking, memoized on (remaining set, value)).\n// Linearizable: an op may be placed next only if no remaining op finished before it started (real-time order).\n// Sequential:   an op may be placed next only if it is the earliest remaining op of its own process\n//               (program order); real time across processes is ignored.\n// In both, a read placed next must return the register's current value; a write sets it.\n// Histories have at most 63 ops. Within one process, ops never overlap in time.\nclass Checker {\n    static boolean isLinearizable(List<Op> h) { throw new UnsupportedOperationException(\"TODO\"); }\n    static boolean isSequential(List<Op> h) { throw new UnsupportedOperationException(\"TODO\"); }\n}\n\nclass Session {\n    // Index of the first read that returns a version older than one its own client wrote earlier; -1 if none.\n    static int firstRywViolation(List<SOp> h) { throw new UnsupportedOperationException(\"TODO\"); }\n\n    // Index of the first read that returns an older version than an earlier read by the same client; -1 if none.\n    // Writes are ignored for this check.\n    static int firstMonotonicViolation(List<SOp> h) { throw new UnsupportedOperationException(\"TODO\"); }\n}\n",
+  "solution": "import java.util.*;\n\npublic class ConsistencyLab {\n    static Op w(int p, int v, long s, long e) { return new Op(p, true, v, s, e); }\n    static Op r(int p, int v, long s, long e) { return new Op(p, false, v, s, e); }\n\n    public static void main(String[] args) {\n        int failed = 0;\n        failed += t(\"empty history is both linearizable and sequential\", () ->\n            Checker.isLinearizable(List.of()) && Checker.isSequential(List.of()));\n        failed += t(\"read after completed write sees it\", () -> {\n            List<Op> h = List.of(w(1, 1, 0, 10), r(2, 1, 20, 30));\n            return Checker.isLinearizable(h) && Checker.isSequential(h);\n        });\n        failed += t(\"stale read after completed write: sequential but NOT linearizable\", () -> {\n            List<Op> h = List.of(w(1, 1, 0, 10), r(2, 0, 20, 30));\n            return !Checker.isLinearizable(h) && Checker.isSequential(h);\n        });\n        failed += t(\"read overlapping a write may return old or new\", () ->\n            Checker.isLinearizable(List.of(w(1, 1, 0, 10), r(2, 1, 5, 6)))\n            && Checker.isLinearizable(List.of(w(1, 1, 0, 10), r(2, 0, 5, 6))));\n        failed += t(\"new then old during one long write: not linearizable, still sequential\", () -> {\n            List<Op> h = List.of(w(1, 1, 0, 100), r(2, 1, 10, 20), r(3, 0, 30, 40));\n            return !Checker.isLinearizable(h) && Checker.isSequential(h);\n        });\n        failed += t(\"value never written is neither\", () -> {\n            List<Op> h = List.of(w(1, 1, 0, 10), r(2, 7, 20, 30));\n            return !Checker.isLinearizable(h) && !Checker.isSequential(h);\n        });\n        failed += t(\"program order violated: reads 2 then 1 after writes 1 then 2\", () -> {\n            List<Op> h = List.of(w(1, 1, 0, 1), w(1, 2, 2, 3), r(2, 2, 4, 5), r(2, 1, 6, 7));\n            return !Checker.isLinearizable(h) && !Checker.isSequential(h);\n        });\n        failed += t(\"duplicate values: two writes of 1 and concurrent readers\", () -> {\n            List<Op> h = List.of(w(1, 1, 0, 10), w(2, 1, 0, 10), w(3, 2, 0, 10), r(4, 1, 20, 30), r(4, 1, 31, 40));\n            return Checker.isLinearizable(h) && Checker.isSequential(h);\n        });\n        failed += t(\"input order does not matter\", () -> {\n            List<Op> h = List.of(r(2, 1, 20, 30), w(1, 1, 0, 10));\n            return Checker.isLinearizable(h) && Checker.isSequential(h);\n        });\n        failed += t(\"large: 60 alternating ops from 6 processes\", () -> {\n            List<Op> h = new ArrayList<>();\n            for (int i = 0; i < 30; i++) {\n                h.add(w(i % 3, i + 1, i * 10L, i * 10L + 4));\n                h.add(r(3 + i % 3, i + 1, i * 10L + 5, i * 10L + 9));\n            }\n            boolean ok = Checker.isLinearizable(h) && Checker.isSequential(h);\n            List<Op> bad = new ArrayList<>(h);\n            bad.set(59, r(5, 1, 295, 299)); // last read returns a long-overwritten value\n            return ok && !Checker.isLinearizable(bad);\n        });\n        failed += t(\"large: 14 fully concurrent writes then a read of any of them\", () -> {\n            List<Op> h = new ArrayList<>();\n            for (int i = 0; i < 14; i++) h.add(w(i, i + 1, 0, 100));\n            h.add(r(99, 13, 200, 210));\n            List<Op> bad = new ArrayList<>(h);\n            bad.set(14, r(99, 0, 200, 210));\n            return Checker.isLinearizable(h) && !Checker.isLinearizable(bad);\n        });\n        // ---- session guarantees ----\n        failed += t(\"read-your-writes holds and is violated\", () -> {\n            List<SOp> ok = List.of(new SOp(1, true, 5), new SOp(1, false, 5), new SOp(2, false, 3), new SOp(1, false, 6));\n            List<SOp> bad = List.of(new SOp(1, true, 5), new SOp(2, false, 2), new SOp(1, false, 4));\n            return Session.firstRywViolation(ok) == -1 && Session.firstRywViolation(bad) == 2\n                && Session.firstRywViolation(List.of()) == -1;\n        });\n        failed += t(\"monotonic reads holds and is violated, per client\", () -> {\n            List<SOp> ok = List.of(new SOp(1, false, 3), new SOp(2, false, 9), new SOp(1, false, 3), new SOp(2, false, 10));\n            List<SOp> bad = List.of(new SOp(1, false, 7), new SOp(2, false, 1), new SOp(1, false, 8), new SOp(1, false, 6));\n            return Session.firstMonotonicViolation(ok) == -1 && Session.firstMonotonicViolation(bad) == 3\n                && Session.firstMonotonicViolation(List.of(new SOp(1, true, 5))) == -1;\n        });\n        failed += t(\"writes do not count as reads for monotonic reads\", () -> {\n            List<SOp> h = List.of(new SOp(1, false, 4), new SOp(1, true, 2), new SOp(1, false, 4));\n            return Session.firstMonotonicViolation(h) == -1 && Session.firstRywViolation(h) == -1;\n        });\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    interface Case { boolean run(); }\n\n    static int t(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n}\n\n// One completed operation on a single register whose initial value is 0.\n// start and end are real-time invocation and response times (start <= end).\nrecord Op(int process, boolean isWrite, int value, long start, long end) {}\n\n// One session operation with a version number (higher = newer), in the order the client issued them.\nrecord SOp(int client, boolean isWrite, long version) {}\n\n// Search for a legal total order (Wing and Gong style backtracking, memoized on (remaining set, value)).\n// Linearizable: an op may be placed next only if no remaining op finished before it started (real-time order).\n// Sequential:   an op may be placed next only if it is the earliest remaining op of its own process\n//               (program order); real time across processes is ignored.\n// In both, a read placed next must return the register's current value; a write sets it.\n// Histories have at most 63 ops. Within one process, ops never overlap in time.\nclass Checker {\n    static boolean isLinearizable(List<Op> h) { return search(h, true); }\n    static boolean isSequential(List<Op> h) { return search(h, false); }\n\n    private static boolean search(List<Op> h, boolean realTime) {\n        List<Op> ops = new ArrayList<>(h);\n        ops.sort(Comparator.comparingLong(Op::start));\n        long full = ops.size() == 64 ? -1L : (1L << ops.size()) - 1;\n        return dfs(ops, realTime, full, 0, new HashSet<>());\n    }\n\n    private static boolean dfs(List<Op> ops, boolean realTime, long remaining, int value, Set<String> dead) {\n        if (remaining == 0) return true;\n        String memo = remaining + \":\" + value;\n        if (dead.contains(memo)) return false;\n        for (int i = 0; i < ops.size(); i++) {\n            if ((remaining & (1L << i)) == 0) continue;\n            Op o = ops.get(i);\n            if (!mayGoNext(ops, remaining, i, realTime)) continue;\n            if (!o.isWrite() && o.value() != value) continue;\n            int next = o.isWrite() ? o.value() : value;\n            if (dfs(ops, realTime, remaining & ~(1L << i), next, dead)) return true;\n        }\n        dead.add(memo);\n        return false;\n    }\n\n    private static boolean mayGoNext(List<Op> ops, long remaining, int i, boolean realTime) {\n        Op o = ops.get(i);\n        for (int j = 0; j < ops.size(); j++) {\n            if (j == i || (remaining & (1L << j)) == 0) continue;\n            Op p = ops.get(j);\n            if (realTime) { if (p.end() < o.start()) return false; }\n            else if (p.process() == o.process() && p.start() < o.start()) return false;\n        }\n        return true;\n    }\n}\n\nclass Session {\n    // Index of the first read that returns a version older than one its own client wrote earlier; -1 if none.\n    static int firstRywViolation(List<SOp> h) {\n        Map<Integer, Long> wrote = new HashMap<>();\n        for (int i = 0; i < h.size(); i++) {\n            SOp o = h.get(i);\n            if (o.isWrite()) wrote.merge(o.client(), o.version(), Math::max);\n            else if (o.version() < wrote.getOrDefault(o.client(), Long.MIN_VALUE)) return i;\n        }\n        return -1;\n    }\n\n    // Index of the first read that returns an older version than an earlier read by the same client; -1 if none.\n    static int firstMonotonicViolation(List<SOp> h) {\n        Map<Integer, Long> seen = new HashMap<>();\n        for (int i = 0; i < h.size(); i++) {\n            SOp o = h.get(i);\n            if (o.isWrite()) continue;\n            long prev = seen.getOrDefault(o.client(), Long.MIN_VALUE);\n            if (o.version() < prev) return i;\n            seen.put(o.client(), Math.max(prev, o.version()));\n        }\n        return -1;\n    }\n}\n",
+  "rubric": [
+   "linearizable search respects real-time precedence",
+   "sequential search respects per-process order only",
+   "reads must match the current value; writes set it",
+   "memoization keeps large histories fast",
+   "session checks are per client and ignore other clients"
+  ]
+ },
+ "test": [
+  {
+   "q": "What distinguishes linearizability from sequential consistency?",
+   "options": [
+    "Linearizability also respects real-time order across processes",
+    "Sequential consistency allows replicas to diverge forever",
+    "Linearizability allows stale reads",
+    "There is no difference for a single register"
+   ],
+   "answer": 0,
+   "why": "Both need one total order respecting program order; linearizability additionally respects real time."
+  },
+  {
+   "q": "P1: w(1) [0,10]. P2: r -> 1 [5,8]. P3: r -> 0 [12,15]. Linearizable?",
+   "options": [
+    "Yes",
+    "No, because P3 started after P2 had returned 1",
+    "Yes, because P3 overlaps the write",
+    "No, because P2 overlaps the write"
+   ],
+   "answer": 1,
+   "why": "P2 returned 1 and finished at 8, so the write took effect by 8. P3 starts at 12, after both, and must see 1. (P3 does not overlap the write, which ended at 10.)"
+  },
+  {
+   "q": "Which guarantees did Bayou define as session guarantees?",
+   "options": [
+    "Read your writes",
+    "Monotonic reads",
+    "Linearizable writes",
+    "Writes follow reads"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "The four are read your writes, monotonic reads, monotonic writes and writes follow reads. Linearizability is a global model, not a session guarantee."
+  },
+  {
+   "q": "A client reads version 9, then version 7 of the same key. Which guarantee is violated?",
+   "options": [
+    "Read your writes",
+    "Monotonic reads",
+    "Monotonic writes",
+    "None"
+   ],
+   "answer": 1,
+   "why": "It saw an older version after a newer one."
+  },
+  {
+   "q": "What does Spanner's external consistency add to serializability?",
+   "options": [
+    "Nothing",
+    "The serial order agrees with real time: a transaction that commits before another starts gets an earlier timestamp",
+    "Snapshot isolation",
+    "Causal order only"
+   ],
+   "answer": 1,
+   "why": "That is strict serializability, achieved with TrueTime and commit wait."
+  },
+  {
+   "q": "Which model is the strongest that can remain available (every replica serving reads and writes) during a partition?",
+   "options": [
+    "Linearizable",
+    "Sequential",
+    "Causal (and its variants)",
+    "Strict serializable"
+   ],
+   "answer": 2,
+   "why": "Causal consistency (including causal+ and real-time causal variants) can be provided with local writes; sequential and stronger require coordination."
+  },
+  {
+   "q": "Since December 2020, what does Amazon S3 provide for a GET after a successful PUT of a new version of an existing object?",
+   "options": [
+    "Eventual consistency only",
+    "Strong read-after-write consistency",
+    "Consistency only within one region's AZ",
+    "Consistency only for new objects"
+   ],
+   "answer": 1,
+   "why": "S3 moved to strong read-after-write for all PUTs and DELETEs, including overwrites and list operations."
+  },
+  {
+   "q": "How do session tokens give read-your-writes across replicas?",
+   "options": [
+    "Each replica checks it has applied at least the client's latest written position before serving",
+    "They force all reads to the leader",
+    "They lock the key until replication finishes",
+    "They encrypt the session"
+   ],
+   "answer": 0,
+   "why": "A caught-up replica can serve locally; a lagging one waits or forwards."
+  },
+  {
+   "q": "Why is checking linearizability of long histories hard, and what helps?",
+   "options": [
+    "It is NP-complete in general; checking per key (locality) and pruning help",
+    "It is linear time; nothing is needed",
+    "It needs synchronized clocks; NTP helps",
+    "It is undecidable"
+   ],
+   "answer": 0,
+   "why": "General checking is NP-complete; linearizability is local, so per-object histories can be checked independently, and memoization prunes the search."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Linearizable in one line?",
+   "a": "<p>Each operation appears to happen at one instant between its invocation and response; reads see the latest completed write.</p>"
+  },
+  {
+   "q": "Sequential in one line?",
+   "a": "<p>One total order everyone agrees on that respects each process's own order, but not real time across processes.</p>"
+  },
+  {
+   "q": "Causal in one line?",
+   "a": "<p>If A could have influenced B, everyone sees A before B; concurrent writes can be seen in different orders.</p>"
+  },
+  {
+   "q": "The four session guarantees?",
+   "a": "<p>Read your writes, monotonic reads, monotonic writes, writes follow reads.</p>"
+  },
+  {
+   "q": "Strict serializability?",
+   "a": "<p>Serializable transactions whose order matches real time; Spanner calls it external consistency.</p>"
+  },
+  {
+   "q": "How does Jepsen check a database?",
+   "a": "<p>Record invocations and results under injected faults, then search for a legal order under the claimed model (Knossos for linearizability, Elle for transactions).</p>"
+  },
+  {
+   "q": "Cosmos DB's five levels?",
+   "a": "<p>Strong, bounded staleness, session (default), consistent prefix, eventual.</p>"
+  },
+  {
+   "q": "Design rule for choosing a model?",
+   "a": "<p>Use the weakest model the feature tolerates; send 'only one can win' operations through a linearizable path.</p>"
+  }
+ ]
+}

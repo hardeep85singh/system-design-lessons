@@ -1,0 +1,509 @@
+{
+ "id": "sd-back-of-envelope-estimation-v1",
+ "title": "Back-of-the-envelope estimation",
+ "kind": "system-design",
+ "level": "basic",
+ "category": "01-foundations",
+ "minutes": 45,
+ "learner": "cloud engineer strong in distributed storage (MapR, HDFS-style systems), codes Java; preparing for L5/SD3 and wants to reason about capacity the way real capacity planners do",
+ "why": "<p>Every design choice in an interview hangs on a number. One Postgres box or a sharded cluster? A cache or not? A CDN or not? If you cannot say <b>how many requests per second, how many bytes per day, and how many machines</b>, every later choice is a guess, and interviewers notice. Estimation is the step that turns a vague prompt into a design with a shape.</p><p>The goal is the right <b>order of magnitude</b> in two minutes, with the arithmetic said out loud, not a precise figure.</p>",
+ "analogy": "<p>Sizing a file system before you format it. You ask how many files, how big, how fast they arrive, and how long you keep them, then pick block size, inode count and number of disks. Nobody counts bytes exactly; you round to powers of ten and leave headroom.</p><p>Where it breaks: a disk has a fixed size you cannot exceed, but web traffic has peaks (a sports final, New Year) that can be 5 to 10 times the average, and a distributed system adds replication and failover copies that a single file system never had. Estimating the average alone is the classic mistake.</p>",
+ "steps": [
+  {
+   "title": "Why the number comes first",
+   "body": "<p>An estimate exists to make a decision. Before computing anything, ask which decision it feeds:</p><ul><li><b>QPS</b> decides how many app servers, whether one database primary can take the writes, and whether you need a cache.</li><li><b>Storage</b> decides single node or sharded, SSD or HDD or object store, replication or erasure coding.</li><li><b>Bandwidth</b> decides whether you need a CDN and how many NICs.</li><li><b>Working set</b> (hot data) decides how much RAM the cache needs.</li></ul><p>A useful habit: after each number, say the consequence in one sentence. \"About 60 K reads per second at peak, so one database is out; we need a cache in front of read replicas.\"</p>",
+   "check": {
+    "q": "A service will store 2 TB in total and take 300 writes per second at peak. Before any other detail, which conclusions does that already support?",
+    "options": [
+     "The whole data set fits on one modern server's SSDs, so sharding is not forced by size",
+     "300 writes/s is within what a single well-tuned relational primary can usually take",
+     "It must be sharded, because any data set above 1 TB needs sharding",
+     "Replicas may still be needed, for availability rather than capacity",
+     "A CDN is required, because the data set is larger than RAM"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "2 TB fits on a single server with a few NVMe drives (multi-terabyte drives are common), and a few hundred writes per second is modest for one primary, so neither size nor write rate forces sharding; there is no 1 TB rule. Replicas are still justified by failure tolerance, which is a separate reason from capacity. A CDN is about serving static bytes close to users at high egress, not about the data set being bigger than RAM."
+   }
+  },
+  {
+   "title": "The conversions you must have memorised",
+   "body": "<p>Almost every estimate is a chain of multiplications. Round each link to one significant figure and a power of ten.</p><ul><li>A day has 86,400 s. Round to <b>10<sup>5</sup></b> (that overstates the seconds by about 16%, so your QPS comes out a bit low; say so).</li><li>So <b>1 million per day is about 12 per second</b>, and 1 billion per day is about 12 K per second.</li><li>A year is about 3 × 10<sup>7</sup> s; a month about 2.5 × 10<sup>6</sup> s.</li><li>Powers: 10<sup>3</sup> K, 10<sup>6</sup> M, 10<sup>9</sup> G, 10<sup>12</sup> T, 10<sup>15</sup> P. 2<sup>10</sup> ≈ 10<sup>3</sup>, so binary and decimal units differ by only 2.4% per step; for estimates, ignore it.</li><li>Sizes: a UUID is 16 bytes, a long or timestamp 8, a short text post 100 to 300 bytes, a JSON API response about 1 to 10 KB, a phone photo 2 to 5 MB, a minute of 1080p video about 50 to 100 MB.</li></ul>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  DAU[\"daily active users\"] --> RPD[\"requests per day = DAU x actions\"]\n  RPD --> AVG[\"avg QPS = per day / 86,400\"]\n  AVG --> PEAK[\"peak QPS = avg x 2..10\"]\n  PEAK --> SRV[\"servers = peak / per-server capacity / target util + spare\"]\n  RPD --> STO[\"storage/day = writes x bytes\"]\n  STO --> TOT[\"total = per day x 365 x years x replication\"]\n  PEAK --> BW[\"bandwidth = peak x bytes per response\"]"
+   },
+   "check": {
+    "q": "50 million users each send 20 messages a day. Which of these are correct, to estimation accuracy?",
+    "options": [
+     "That is 1 billion messages a day",
+     "Average write QPS is about 12 K per second",
+     "Average write QPS is about 1.2 K per second",
+     "Dividing by 10<sup>5</sup> instead of 86,400 gives a slightly low QPS, which you should state",
+     "At 200 bytes each, one day of messages is about 200 GB before replication"
+    ],
+    "answer": [
+     0,
+     1,
+     3,
+     4
+    ],
+    "why": "50 M × 20 = 10<sup>9</sup> per day. 10<sup>9</sup> / 86,400 ≈ 11.6 K/s, so about 12 K, not 1.2 K (that is a slipped power of ten). Using 10<sup>5</sup> seconds gives 10 K, a little under the true value, so the honest move is to say you rounded down. 10<sup>9</sup> × 200 B = 2 × 10<sup>11</sup> B = 200 GB."
+   }
+  },
+  {
+   "title": "Average is not what you provision for",
+   "body": "<p>Traffic follows the sun. A consumer app in one region can see evening peaks 2 to 3 times the daily average; a global service is flatter; an event (ticket sale, match final, Black Friday) can spike 10 times or more for minutes. You provision for the peak, and then you load each machine only to a <b>target utilisation</b> (often 50 to 70%) so latency stays flat and one machine failing does not overload the rest.</p><p>Step through the chain below for a timeline service: 300 M DAU, 2 posts per user per day, peak factor 3, 1 K QPS per server, 70% target, one spare.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "300M DAU",
+       "x2",
+       "?",
+       "?",
+       "?",
+       "?"
+      ],
+      "hot": [
+       0,
+       1
+      ],
+      "pointers": {
+       "step": 0
+      },
+      "state": "posts/day = 300M x 2",
+      "note": "Start from users and actions. Ask the interviewer for both; never invent DAU silently."
+     },
+     {
+      "cells": [
+       "300M DAU",
+       "x2",
+       "600M/day",
+       "?",
+       "?",
+       "?"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "step": 2
+      },
+      "state": "posts/day = 6 x 10^8",
+      "note": "600 million writes per day."
+     },
+     {
+      "cells": [
+       "300M DAU",
+       "x2",
+       "600M/day",
+       "~6.9K/s",
+       "?",
+       "?"
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "step": 3
+      },
+      "state": "avg = 6e8 / 86,400 = 6,944 -> 6,945 (round up)",
+      "note": "Quick path: 600 x 12 per second ≈ 7 K/s. Both agree to one figure."
+     },
+     {
+      "cells": [
+       "300M DAU",
+       "x2",
+       "600M/day",
+       "~6.9K/s",
+       "~21K/s",
+       "?"
+      ],
+      "hot": [
+       4
+      ],
+      "pointers": {
+       "step": 4
+      },
+      "state": "peak = 6,945 x 3 = 20,835",
+      "note": "Peak factor 3 for a single-region evening peak."
+     },
+     {
+      "cells": [
+       "300M DAU",
+       "x2",
+       "600M/day",
+       "~6.9K/s",
+       "~21K/s",
+       "31"
+      ],
+      "hot": [
+       5
+      ],
+      "pointers": {
+       "step": 5
+      },
+      "state": "usable per server = 1,000 x 0.7 = 700\n20,835 / 700 = 29.8 -> 30, + 1 spare = 31",
+      "note": "Round up, then add spare capacity. Rounding down here is how outages start."
+     }
+    ]
+   },
+   "check": {
+    "q": "In the trace, the team now wants to survive one whole region going down, with traffic split evenly across 2 regions today. What happens to the fleet size?",
+    "options": [
+     "Each region must be sized to carry the full peak alone, so total capacity roughly doubles",
+     "Nothing changes; the spare server already covers it",
+     "Each region needs about 31 servers, so about 62 in total",
+     "Each region needs about 16 servers, because traffic is split",
+     "Target utilisation should be lowered to 10% instead"
+    ],
+    "answer": [
+     0,
+     2
+    ],
+    "why": "With two regions in normal operation each takes half the traffic, but after a region fails the survivor takes all of it, so each must be sized for the full 21 K/s: about 31 per region, 62 in total. One spare server covers one machine, not a region. 16 per region is the no-failover size. Dropping utilisation to 10% is arbitrary and far more expensive than sizing for the known failure."
+   }
+  },
+  {
+   "title": "Storage, replication and the working set",
+   "body": "<p>Storage = writes per day × bytes per write × days retained × copies. Remember the multipliers people forget:</p><ul><li><b>Replication</b>: HDFS and many databases keep 3 copies by default. <b>Erasure coding</b> such as Reed-Solomon 6+3 (available in HDFS 3) stores about 1.5× instead of 3×, at the cost of more CPU and network on reads of lost blocks.</li><li><b>Indexes and metadata</b>: secondary indexes can add 20 to 100% on a database.</li><li><b>Write amplification and compaction headroom</b>: LSM stores (Cassandra, RocksDB) need free space for compaction; size-tiered compaction in Cassandra can temporarily need about as much free space as the data being compacted.</li></ul><p><b>Working set.</b> RAM is sized by what is hot, not by everything. A common starting assumption: 20% of items get 80% of reads, so cache about 20% of a day's read objects and adjust after measuring.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart TB\n  R[\"raw bytes/day\"] --> X3[\"x3 replication: 3.0x\"]\n  R --> EC[\"RS 6+3 erasure coding: 1.5x\"]\n  X3 --> IDX[\"+ indexes, metadata\"]\n  EC --> IDX\n  IDX --> H[\"+ compaction and growth headroom\"]\n  H --> D[\"disks to buy\"]\n  R --> HOT[\"hot 20% -> cache RAM\"]"
+   },
+   "check": {
+    "q": "A log store ingests 10 TB of raw data per day and keeps it 30 days. Which statements are correct?",
+    "options": [
+     "With 3× replication it needs about 900 TB of disk before headroom",
+     "With Reed-Solomon 6+3 erasure coding it needs about 450 TB before headroom",
+     "Erasure coding makes reads of a missing block cheaper than with replication",
+     "Retention, not ingest rate alone, is what turns 10 TB/day into hundreds of terabytes",
+     "Indexes never add space in a log store, so 900 TB is final"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "10 TB × 30 = 300 TB raw; × 3 = 900 TB; × 1.5 = 450 TB. Retention multiplies the daily figure, which is why asking how long data is kept matters as much as the rate. Erasure coding makes reconstructing a missing block more expensive (read several surviving blocks and decode), not cheaper. Log stores usually do keep indexes (time, offsets, sometimes full-text), so 900 TB is not final."
+   }
+  },
+  {
+   "title": "Numbers for one machine",
+   "body": "<p>Turning load into machine count needs rough per-machine limits. Treat these as order-of-magnitude anchors for current commodity servers, not specs:</p><table><tr><th>Resource</th><th>Rough figure</th></tr><tr><td>Cores / RAM</td><td>32 to 128 cores, 256 GB to 1 TB+ RAM</td></tr><tr><td>NIC</td><td>10 to 100 Gbps (25 Gbps common); 10 Gbps ≈ 1.25 GB/s</td></tr><tr><td>HDD</td><td>~100 to 250 MB/s sequential, only ~100 to 200 random IOPS</td></tr><tr><td>NVMe SSD</td><td>several GB/s, hundreds of thousands of random IOPS</td></tr><tr><td>Stateless API server</td><td>~1 K to 10 K simple requests/s, depending on work per request</td></tr><tr><td>Redis instance</td><td>~100 K simple ops/s per instance (largely single-threaded command execution)</td></tr><tr><td>Relational primary</td><td>a few thousand to ~10 K+ simple writes/s, highly workload dependent</td></tr></table><p>Watch the units: networks are quoted in <b>bits</b>, disks and memory in <b>bytes</b>. Mixing them is an 8× error.</p>",
+   "check": {
+    "q": "A design needs 50,000 random 4 KB reads per second from cold storage. Which statement is correct?",
+    "options": [
+     "About 250 to 500 HDDs would be needed for IOPS alone, so SSDs or a cache are the sensible choice",
+     "One HDD can do it, because 50,000 × 4 KB is only 200 MB/s",
+     "The NIC is the bottleneck: 200 MB/s exceeds 10 Gbps",
+     "Bandwidth and IOPS are the same limit for an HDD"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "Random reads on an HDD are limited by seeks, about 100 to 200 IOPS per drive, so 50 K IOPS needs hundreds of spindles even though 200 MB/s of throughput looks small. That gap between throughput and IOPS is exactly why the one-HDD option is wrong and why the two limits are not the same. 200 MB/s is 1.6 Gbps, well under a 10 Gbps NIC."
+   }
+  },
+  {
+   "title": "How real systems do it: capacity limits you can quote",
+   "body": "<p>Real systems publish limits that turn estimates into designs. Interviewers love it when you size against one.</p><ul><li><b>HDFS NameNode</b>: all namespace metadata lives in the NameNode heap. The widely used rule of thumb is about 150 bytes per file, directory or block object. 100 M single-block files is about 200 M objects, so roughly 30 GB of heap, before GC headroom. That is why HDFS hates small files, and why federation and other designs (MapR-FS spreads metadata across the cluster instead of one NameNode, Ozone separates the namespace) exist.</li><li><b>Kafka</b>: throughput is planned per partition. You measure what one partition sustains for your producer and consumer, then partitions ≥ target throughput / per-partition throughput, for both sides.</li><li><b>DynamoDB</b>: a single partition supports up to about 3,000 read units and 1,000 write units per second and about 10 GB; a hot key cannot exceed one partition's limit, so estimates must include per-key peaks, not just totals.</li><li><b>Google SRE practice</b>: provision N+2 (survive a planned and an unplanned outage at once) and validate estimates with load tests, because the estimate is a hypothesis.</li></ul>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  E[\"estimate: totals and per-key peak\"] --> L[\"compare against a published limit\"]\n  L -->|\"HDFS ~150 B/object heap\"| NN[\"NameNode heap size\"]\n  L -->|\"DynamoDB ~1K WCU/partition\"| HK[\"hot-key risk\"]\n  L -->|\"Kafka MB/s per partition\"| P[\"partition count\"]\n  NN --> V[\"validate with a load test\"]\n  HK --> V\n  P --> V"
+   },
+   "check": {
+    "q": "Which estimates follow correctly from the limits above?",
+    "options": [
+     "500 M small files on one HDFS NameNode need roughly 150 GB of heap, which signals a small-files problem",
+     "A single DynamoDB key written 5,000 times per second (1 KB items) will be throttled no matter how many partitions the table has",
+     "If one Kafka partition sustains 10 MB/s for your consumer and you need 200 MB/s, you need at least 20 partitions",
+     "N+2 means you buy twice the servers you need"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "500 M files with one block each is about 1 billion objects × 150 B ≈ 150 GB of heap, far past comfortable JVM sizes. A single key lives in one partition, which tops out near 1,000 writes per second for 1 KB items, so extra partitions do not help a hot key. 200 / 10 = 20 partitions. N+2 means two machines (or units) more than the N you need, not 2N."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "1. Requirements: ask for the numbers",
+   "prompt": "<p>Prompt: <b>\"Design the storage and serving tier for a photo-sharing app.\"</b> Before estimating anything, list the questions you would ask the interviewer, and the default you would assume if they say \"you decide\".</p>",
+   "hints": [
+    "Which quantities enter the multiplication chains in step 2?",
+    "Users, actions per user split into reads and writes, size per object, retention, peak factor, latency target, regions."
+   ],
+   "reference": "<p>Ask: DAU (assume 100 M); uploads per user per day (assume 0.2, so 20 M photos/day); views per user per day (assume 50, so 5 B views/day); average original photo size (2 MB) plus generated thumbnails (about 200 KB total); retention (forever, so estimate per year); peak-to-average ratio (3×); read latency target (p99 under 200 ms for a thumbnail); single or multi-region (multi-region read, single home region for writes). State the read:write ratio out loud: 5 B / 20 M = 250:1, so this is read-heavy and caching and CDN will dominate.</p>",
+   "rubric": [
+    "asks for DAU and per-user actions separately for reads and writes",
+    "asks for object size and retention",
+    "asks for or assumes a peak factor",
+    "states read:write ratio and its consequence"
+   ]
+  },
+  {
+   "title": "2. Traffic estimate (show the arithmetic)",
+   "prompt": "<p>Using the assumptions from stage 1, compute average and peak QPS for uploads and for views. Say each result's consequence.</p>",
+   "hints": [
+    "1 M/day ≈ 12/s.",
+    "20 M uploads/day → 20 × 12; 5 B views/day → 5,000 × 12."
+   ],
+   "reference": "<p>Uploads: 2 × 10<sup>7</sup> / 86,400 ≈ 231/s average, ~700/s peak at 3×. Easily handled by a few upload servers; the hard part is moving the bytes, not the request count.</p><p>Views: 5 × 10<sup>9</sup> / 86,400 ≈ 58 K/s average, ~175 K/s peak. No single database or server takes that: metadata reads need a cache, and image bytes must come from a CDN plus an object store, not from app servers.</p>",
+   "rubric": [
+    "upload average ≈ 230/s and peak ≈ 700/s",
+    "view average ≈ 58 K/s and peak ≈ 175 K/s",
+    "states that views force cache/CDN",
+    "shows the division, not just the answer"
+   ]
+  },
+  {
+   "title": "3. Storage estimate",
+   "prompt": "<p>Estimate yearly storage for photo bytes and for metadata. Compare 3× replication with Reed-Solomon 6+3 erasure coding, and say where metadata should live.</p>",
+   "hints": [
+    "Bytes per upload ≈ 2.2 MB including thumbnails.",
+    "Metadata row: ids, owner, timestamps, caption, location: about 1 KB."
+   ],
+   "reference": "<p>Bytes: 2 × 10<sup>7</sup> × 2.2 MB = 44 TB/day; × 365 ≈ 16 PB/year raw. With 3× replication about 48 PB/year; with RS 6+3 about 24 PB/year, so an object store with erasure coding (as S3, HDFS 3 and Ceph offer) halves the disk bill compared with triple replication, at the cost of more expensive reconstruction.</p><p>Metadata: 2 × 10<sup>7</sup> × 1 KB = 20 GB/day ≈ 7.3 TB/year, about 22 TB/year with 3 replicas. That fits a sharded database or a wide-column store comfortably; it does not belong in the blob store.</p>",
+   "rubric": [
+    "44 TB/day and ~16 PB/year raw",
+    "applies replication or EC factor explicitly",
+    "separates metadata (~7 TB/year) from blob bytes",
+    "names a storage type for each"
+   ]
+  },
+  {
+   "title": "4. Bandwidth and the CDN decision",
+   "prompt": "<p>Estimate egress bandwidth for views and ingress for uploads. Convert to Gbps. What does the number force?</p>",
+   "hints": [
+    "Most views fetch a feed-size thumbnail, say 100 KB, not the original.",
+    "Multiply bytes/s by 8 for bits/s."
+   ],
+   "reference": "<p>Egress: 58 K/s × 100 KB ≈ 5.8 GB/s average ≈ 46 Gbps; peak about 140 Gbps. Serving that from origin would need many 25 Gbps NICs and huge cross-region transfer cost, so a CDN with a high hit ratio is required; origin then serves only misses (at a 95% hit ratio, about 7 Gbps at peak).</p><p>Ingress: 231/s × 2 MB ≈ 460 MB/s ≈ 3.7 Gbps average, about 11 Gbps at peak: manageable over a few upload frontends, ideally with direct-to-object-store pre-signed uploads so app servers do not proxy the bytes.</p>",
+   "rubric": [
+    "egress tens of Gbps average, ~140 Gbps peak",
+    "converts bytes to bits correctly",
+    "concludes CDN with hit-ratio reasoning",
+    "suggests uploads bypass app servers"
+   ]
+  },
+  {
+   "title": "5. Servers and cache memory",
+   "prompt": "<p>Size the metadata API fleet and the metadata cache. Assume each API server handles 2 K requests/s flat out, you load to 70%, and the hot set is 20% of a day's viewed items.</p>",
+   "hints": [
+    "Peak views 175 K/s; usable per server 1,400/s.",
+    "Unique items viewed per day is much smaller than 5 B views; assume 200 M distinct photos viewed, 1 KB metadata each."
+   ],
+   "reference": "<p>API: 175,000 / 1,400 = 125 servers, plus spare (N+2) ≈ 127 per serving region; if a region must absorb another's traffic, size each for the full load.</p><p>Cache: 20% of 200 M distinct items × 1 KB ≈ 40 GB of hot metadata; with object overhead in Redis (often 2× raw for small values) about 80 GB. Shard over several cache nodes (for example 4 × 32 GB) for throughput and failure isolation rather than one big box: at ~100 K ops/s per Redis instance, 175 K/s peak needs at least 2, and more to keep hit latency flat.</p>",
+   "rubric": [
+    "divides by usable (not raw) capacity",
+    "adds spare capacity",
+    "sizes cache by hot set, not total data",
+    "accounts for per-object overhead and per-node ops/s"
+   ]
+  },
+  {
+   "title": "6. Failure handling and sanity checks",
+   "prompt": "<p>Your estimate is a hypothesis. How do you make the numbers survive failures and surprises, and how do you sanity-check them in the interview?</p>",
+   "hints": [
+    "What happens to the survivors when a zone or region goes down?",
+    "What happens if the real peak is 10× the average?"
+   ],
+   "reference": "<p>Failure: provision N+2 within a region; with active-active regions size each to absorb a failed peer; keep utilisation targets so a failover does not push survivors past the knee of their latency curve. Surprises: rate limits and load shedding for spikes beyond plan, autoscaling for stateless tiers (with warm-up time in mind), and pre-scaling for known events.</p><p>Sanity: cross-check one number two ways (per-day ÷ 10<sup>5</sup> vs × 12 per million), compare with a known system (\"58 K/s is in the range large web services serve from caches\"), and check the result's consequence makes sense. Finally, say you would replace the estimate with load-test and production metrics.</p>",
+   "rubric": [
+    "sizes for a zone/region failure explicitly",
+    "mentions load shedding or rate limiting for spikes",
+    "cross-checks a number two ways",
+    "says estimates are validated by load tests/metrics"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why do interviewers care more about the order of magnitude than about the exact number?",
+   "rubric": [
+    "design choices change at powers of ten (one box vs sharded, cache vs no cache)",
+    "inputs like DAU are themselves guesses",
+    "speed and stated assumptions matter more than precision"
+   ],
+   "model": "<p>Architecture changes in steps: 500 QPS fits one database, 50 K needs a cache, 5 M needs sharding and multiple layers. Being off by 20% rarely changes the design, being off by 10× always does. The inputs (DAU, actions) are guesses anyway, so precision beyond one significant figure is false confidence. What the interviewer grades is that you state assumptions, compute quickly, and draw the consequence.</p>"
+  },
+  {
+   "q": "What breaks if you size a fleet for the average QPS at 100% utilisation?",
+   "rubric": [
+    "peaks exceed average and overload servers",
+    "latency rises sharply near saturation (queueing)",
+    "no slack for a failed machine or zone",
+    "cascading failure as load shifts to survivors"
+   ],
+   "model": "<p>Daily peaks alone exceed the average by 2 to 3×, so servers saturate every evening. Queueing theory says latency climbs steeply as utilisation approaches 100%, so p99 explodes before throughput is even reached. With no slack, a single failure moves its load to already-full neighbours, they fail in turn, and you get a cascading outage. Hence peak × target utilisation × spare.</p>"
+  },
+  {
+   "q": "When would you not trust the 80/20 hot-set assumption for cache sizing?",
+   "rubric": [
+    "uniform access patterns (scans, analytics, random IDs)",
+    "long-tail workloads like search or recommendations",
+    "write-heavy or read-once data",
+    "measure the real hit-ratio curve instead"
+   ],
+   "model": "<p>80/20 is a starting guess for skewed consumer traffic. It fails when access is close to uniform (batch scans, analytics, random-key lookups), when the tail is long and fat (search results, recommendations, ad-hoc queries), or when data is read once (logs, backups) so caching adds nothing. In those cases measure the miss-ratio curve from traces or use a shadow cache, and size by the hit ratio you need.</p>"
+  }
+ ],
+ "test": [
+  {
+   "q": "About how many requests per second is 1 billion requests per day, on average?",
+   "options": [
+    "1.2 K/s",
+    "12 K/s",
+    "120 K/s",
+    "1.2 M/s"
+   ],
+   "answer": 1,
+   "why": "10<sup>9</sup> / 86,400 ≈ 11.6 K. The other options are off by powers of ten, the most common slip."
+  },
+  {
+   "q": "Peak traffic is about 3× average. Average is 6,945 QPS; each server does 1,000 QPS flat out and you load to 70%, plus one spare. How many servers?",
+   "options": [
+    "21",
+    "30",
+    "31",
+    "10"
+   ],
+   "answer": 2,
+   "why": "6,945 × 3 = 20,835; / 700 = 29.8 → 30; + 1 spare = 31. 21 ignores the utilisation target and the spare; 30 forgets the spare; 10 sizes for the average."
+  },
+  {
+   "q": "A 25 Gbps NIC can move roughly how many bytes per second?",
+   "options": [
+    "3 GB/s",
+    "25 GB/s",
+    "300 MB/s",
+    "200 GB/s"
+   ],
+   "answer": 0,
+   "why": "Divide bits by 8: 25 / 8 ≈ 3.1 GB/s. Treating bits as bytes overstates it 8×."
+  },
+  {
+   "q": "Which multiplier turns 10 TB/day of raw writes into the disk you must buy?",
+   "options": [
+    "Only retention days",
+    "Only replication factor",
+    "Peak factor × replication",
+    "Retention × replication or EC factor × index/headroom overhead"
+   ],
+   "answer": 3,
+   "why": "Disk = daily raw × days kept × copies (3× or about 1.5× with EC) plus index and compaction headroom. Peak factor affects throughput sizing, not how many bytes are kept."
+  },
+  {
+   "q": "Using the ~150 bytes per object rule, how much NameNode heap do 200 M files of one block each need, roughly?",
+   "options": [
+    "3 GB",
+    "30 GB",
+    "60 GB",
+    "300 GB"
+   ],
+   "answer": 2,
+   "why": "200 M files + 200 M blocks = 400 M objects × 150 B = 60 GB. 30 GB counts only files or only blocks."
+  },
+  {
+   "q": "Why can a single hot key in DynamoDB be throttled even though the table has plenty of total capacity?",
+   "options": [
+    "DynamoDB rate limits by user account only",
+    "Hot keys are moved to HDD storage",
+    "Total capacity is divided by the number of indexes",
+    "A key lives in one partition, which has its own per-second limit"
+   ],
+   "answer": 3,
+   "why": "Capacity is enforced per partition, and one key cannot be split across partitions (adaptive capacity and split-for-heat help with uneven load across keys, not with one key beyond a partition's limit)."
+  },
+  {
+   "q": "50,000 random 4 KB reads per second must be served from disk. What is the right conclusion?",
+   "options": [
+    "HDD IOPS (~100 to 200 each) make this hundreds of spindles; use SSD or cache",
+    "One HDD suffices: it is only 200 MB/s",
+    "The NIC is the limit",
+    "RAID-0 on 2 HDDs solves it"
+   ],
+   "answer": 0,
+   "why": "Random reads are bounded by seeks, not by sequential bandwidth; 50 K IOPS needs SSDs or a cache. Two disks in RAID-0 give at most about 400 IOPS."
+  },
+  {
+   "q": "With two active-active regions that must each survive the other's loss, peak global load is 100 K QPS. What should each region be sized for?",
+   "options": [
+    "50 K QPS",
+    "200 K QPS",
+    "100 K QPS",
+    "25 K QPS"
+   ],
+   "answer": 2,
+   "why": "After a failover the survivor carries the full 100 K. Sizing each at 50 K only works while both are up; 200 K is double counting."
+  },
+  {
+   "q": "Which estimate is most likely to change the high-level architecture?",
+   "options": [
+    "Read:write ratio of 250:1",
+    "Average JSON response is 1.2 KB instead of 1.0 KB",
+    "DAU is 105 M instead of 100 M",
+    "Timestamps are 8 bytes"
+   ],
+   "answer": 0,
+   "why": "A strongly read-heavy ratio drives caching, read replicas and CDN design. 20% changes in size or DAU rarely change the design."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Seconds per day, and the shortcut for per-day to per-second?",
+   "a": "<p>86,400 ≈ 10<sup>5</sup>. 1 M/day ≈ 12/s; 1 B/day ≈ 12 K/s.</p>"
+  },
+  {
+   "q": "Formula for servers needed?",
+   "a": "<p>ceil(peak QPS / (per-server QPS × target utilisation)) + spare (N+1 or N+2).</p>"
+  },
+  {
+   "q": "Formula for storage to buy?",
+   "a": "<p>writes/day × bytes × days retained × replication (3×) or EC (~1.5× for RS 6+3) + index and compaction headroom.</p>"
+  },
+  {
+   "q": "Bits vs bytes on a 10 Gbps link?",
+   "a": "<p>10 Gbps ≈ 1.25 GB/s. Networks quote bits, disks and RAM quote bytes.</p>"
+  },
+  {
+   "q": "HDD vs NVMe random IOPS?",
+   "a": "<p>HDD ~100 to 200 IOPS (seek bound); NVMe hundreds of thousands.</p>"
+  },
+  {
+   "q": "HDFS NameNode heap rule of thumb?",
+   "a": "<p>~150 bytes per file, directory or block object, so small files exhaust NameNode heap.</p>"
+  },
+  {
+   "q": "What do you size cache RAM by?",
+   "a": "<p>The hot working set (start with 20% of items read in a day, then measure), plus per-object overhead.</p>"
+  },
+  {
+   "q": "Why provision for peak at under 100% utilisation?",
+   "a": "<p>Latency rises steeply near saturation, and survivors must absorb a failed peer's load.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Write the estimator you would do in your head, so the arithmetic habits become code: average and peak QPS (rounded up), storage with replication and <b>overflow detection</b>, bandwidth, server count with target utilisation and one spare, and a decimal-unit formatter. Everything is in <code>Estimator</code>; tests are in <code>main</code>. Needs Java 17+.</p>",
+  "filename": "BackOfEnvelope.java",
+  "run": "java BackOfEnvelope.java",
+  "rubric": [
+   "avgQps rounds up using integer arithmetic",
+   "storageBytes uses Math.multiplyExact so overflow throws",
+   "serversNeeded divides by usable capacity, rounds up, floors at 1 and adds a spare",
+   "human() uses decimal units with one decimal place",
+   "zero inputs handled"
+  ],
+  "starter": "import java.util.*;\nimport java.util.function.Supplier;\n\npublic class BackOfEnvelope {\n\n    public static void main(String[] args) {\n        // Twitter-like numbers used in the lesson: 300M DAU, 2 posts per user per day.\n        check(\"avg QPS rounds up\", () -> Estimator.avgQps(300_000_000L, 2), 6_945L);\n        check(\"avg QPS of zero users\", () -> Estimator.avgQps(0, 50), 0L);\n        check(\"one action a day is still 1 QPS (ceil)\", () -> Estimator.avgQps(1, 1), 1L);\n        check(\"exactly one day of seconds\", () -> Estimator.avgQps(86_400L, 1), 1L);\n        check(\"peak = avg x factor, rounded up\", () -> Estimator.peakQps(6_945L, 3.0), 20_835L);\n        check(\"peak with fractional factor\", () -> Estimator.peakQps(101L, 1.5), 152L);\n        check(\"storage: 600M posts x 300 B x 5 years x 3 replicas\",\n              () -> Estimator.storageBytes(600_000_000L, 300, 5, 3), 985_500_000_000_000L);\n        check(\"storage of nothing\", () -> Estimator.storageBytes(0, 1_000, 10, 3), 0L);\n        check(\"storage overflow is detected, not wrapped\",\n              () -> { try { Estimator.storageBytes(Long.MAX_VALUE / 2, 1_000, 1, 3); return \"no exception\"; }\n                      catch (ArithmeticException e) { return \"overflow\"; } }, \"overflow\");\n        check(\"bandwidth bytes/s\", () -> Estimator.bandwidth(20_835L, 1_000), 20_835_000L);\n        check(\"servers at 70% target utilisation, N+1\", () -> Estimator.serversNeeded(20_835L, 1_000, 0.7), 31L);\n        check(\"servers when load fits exactly\", () -> Estimator.serversNeeded(700L, 1_000, 0.7), 2L);\n        check(\"servers with zero load is still 2 (one can fail)\", () -> Estimator.serversNeeded(0L, 1_000, 0.7), 2L);\n        check(\"human 0\", () -> Estimator.human(0), \"0 B\");\n        check(\"human 999\", () -> Estimator.human(999), \"999 B\");\n        check(\"human 1000\", () -> Estimator.human(1_000), \"1.0 KB\");\n        check(\"human 1.5 GB\", () -> Estimator.human(1_500_000_000L), \"1.5 GB\");\n        check(\"human storage result\", () -> Estimator.human(985_500_000_000_000L), \"985.5 TB\");\n        check(\"human Long.MAX\", () -> Estimator.human(Long.MAX_VALUE), \"9.2 EB\");\n        // A full chain: 1B DAU, 10 reads a day each, peak x2, 200 B per read.\n        check(\"full chain: servers for 1B DAU x 10 reads\", () -> {\n            long avg = Estimator.avgQps(1_000_000_000L, 10);\n            long peak = Estimator.peakQps(avg, 2.0);\n            return Estimator.serversNeeded(peak, 5_000, 0.6) + \" servers, \" + Estimator.human(Estimator.bandwidth(peak, 200)) + \"/s\";\n        }, \"79 servers, 46.3 MB/s\");\n        if (failed > 0) { System.out.println(failed + \" test(s) failed\"); System.exit(1); }\n        System.out.println(\"all tests passed\");\n    }\n\n    static int failed = 0;\n\n    static void check(String name, Supplier<Object> actual, Object expected) {\n        Object got;\n        try { got = actual.get(); }\n        catch (RuntimeException e) { got = \"threw \" + e.getClass().getSimpleName(); }\n        if (Objects.equals(got, expected)) System.out.println(\"PASS \" + name);\n        else { failed++; System.out.println(\"FAIL \" + name + \": expected \" + expected + \", got \" + got); }\n    }\n}\n\nclass Estimator {\n    static final long SECONDS_PER_DAY = 86_400L;\n    static final String[] UNITS = {\"B\", \"KB\", \"MB\", \"GB\", \"TB\", \"PB\", \"EB\"};\n\n    /** Average requests per second, rounded UP: dau * actionsPerUser / 86,400. */\n    static long avgQps(long dau, long actionsPerUser) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** Peak QPS = ceil(avg * factor). */\n    static long peakQps(long avgQps, double peakFactor) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** Raw bytes stored after `years` (365-day years), times the replication factor.\n     *  Must throw ArithmeticException on overflow instead of silently wrapping. */\n    static long storageBytes(long itemsPerDay, long bytesPerItem, int years, int replication) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** Bytes per second leaving (or entering) the service. */\n    static long bandwidth(long qps, long bytesPerRequest) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** Servers to run `peakQps` when each server can do `qpsPerServer` flat out but we only\n     *  load it to `targetUtil` (e.g. 0.7). Round up, never below 1, then add one spare (N+1). */\n    static long serversNeeded(long peakQps, long qpsPerServer, double targetUtil) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** Decimal (power of 10) units, one decimal place: 999 -> \"999 B\", 1500 -> \"1.5 KB\". */\n    static String human(long bytes) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.Supplier;\n\npublic class BackOfEnvelope {\n\n    public static void main(String[] args) {\n        // Twitter-like numbers used in the lesson: 300M DAU, 2 posts per user per day.\n        check(\"avg QPS rounds up\", () -> Estimator.avgQps(300_000_000L, 2), 6_945L);\n        check(\"avg QPS of zero users\", () -> Estimator.avgQps(0, 50), 0L);\n        check(\"one action a day is still 1 QPS (ceil)\", () -> Estimator.avgQps(1, 1), 1L);\n        check(\"exactly one day of seconds\", () -> Estimator.avgQps(86_400L, 1), 1L);\n        check(\"peak = avg x factor, rounded up\", () -> Estimator.peakQps(6_945L, 3.0), 20_835L);\n        check(\"peak with fractional factor\", () -> Estimator.peakQps(101L, 1.5), 152L);\n        check(\"storage: 600M posts x 300 B x 5 years x 3 replicas\",\n              () -> Estimator.storageBytes(600_000_000L, 300, 5, 3), 985_500_000_000_000L);\n        check(\"storage of nothing\", () -> Estimator.storageBytes(0, 1_000, 10, 3), 0L);\n        check(\"storage overflow is detected, not wrapped\",\n              () -> { try { Estimator.storageBytes(Long.MAX_VALUE / 2, 1_000, 1, 3); return \"no exception\"; }\n                      catch (ArithmeticException e) { return \"overflow\"; } }, \"overflow\");\n        check(\"bandwidth bytes/s\", () -> Estimator.bandwidth(20_835L, 1_000), 20_835_000L);\n        check(\"servers at 70% target utilisation, N+1\", () -> Estimator.serversNeeded(20_835L, 1_000, 0.7), 31L);\n        check(\"servers when load fits exactly\", () -> Estimator.serversNeeded(700L, 1_000, 0.7), 2L);\n        check(\"servers with zero load is still 2 (one can fail)\", () -> Estimator.serversNeeded(0L, 1_000, 0.7), 2L);\n        check(\"human 0\", () -> Estimator.human(0), \"0 B\");\n        check(\"human 999\", () -> Estimator.human(999), \"999 B\");\n        check(\"human 1000\", () -> Estimator.human(1_000), \"1.0 KB\");\n        check(\"human 1.5 GB\", () -> Estimator.human(1_500_000_000L), \"1.5 GB\");\n        check(\"human storage result\", () -> Estimator.human(985_500_000_000_000L), \"985.5 TB\");\n        check(\"human Long.MAX\", () -> Estimator.human(Long.MAX_VALUE), \"9.2 EB\");\n        // A full chain: 1B DAU, 10 reads a day each, peak x2, 200 B per read.\n        check(\"full chain: servers for 1B DAU x 10 reads\", () -> {\n            long avg = Estimator.avgQps(1_000_000_000L, 10);\n            long peak = Estimator.peakQps(avg, 2.0);\n            return Estimator.serversNeeded(peak, 5_000, 0.6) + \" servers, \" + Estimator.human(Estimator.bandwidth(peak, 200)) + \"/s\";\n        }, \"79 servers, 46.3 MB/s\");\n        if (failed > 0) { System.out.println(failed + \" test(s) failed\"); System.exit(1); }\n        System.out.println(\"all tests passed\");\n    }\n\n    static int failed = 0;\n\n    static void check(String name, Supplier<Object> actual, Object expected) {\n        Object got;\n        try { got = actual.get(); }\n        catch (RuntimeException e) { got = \"threw \" + e.getClass().getSimpleName(); }\n        if (Objects.equals(got, expected)) System.out.println(\"PASS \" + name);\n        else { failed++; System.out.println(\"FAIL \" + name + \": expected \" + expected + \", got \" + got); }\n    }\n}\n\nclass Estimator {\n    static final long SECONDS_PER_DAY = 86_400L;\n    static final String[] UNITS = {\"B\", \"KB\", \"MB\", \"GB\", \"TB\", \"PB\", \"EB\"};\n\n    /** Average requests per second, rounded UP: dau * actionsPerUser / 86,400. */\n    static long avgQps(long dau, long actionsPerUser) {\n        long perDay = Math.multiplyExact(dau, actionsPerUser);\n        return (perDay + SECONDS_PER_DAY - 1) / SECONDS_PER_DAY;\n    }\n\n    /** Peak QPS = ceil(avg * factor). */\n    static long peakQps(long avgQps, double peakFactor) {\n        return (long) Math.ceil(avgQps * peakFactor);\n    }\n\n    /** Raw bytes stored after `years` (365-day years), times the replication factor.\n     *  Must throw ArithmeticException on overflow instead of silently wrapping. */\n    static long storageBytes(long itemsPerDay, long bytesPerItem, int years, int replication) {\n        long perDay = Math.multiplyExact(itemsPerDay, bytesPerItem);\n        long total = Math.multiplyExact(perDay, 365L * years);\n        return Math.multiplyExact(total, (long) replication);\n    }\n\n    /** Bytes per second leaving (or entering) the service. */\n    static long bandwidth(long qps, long bytesPerRequest) {\n        return Math.multiplyExact(qps, bytesPerRequest);\n    }\n\n    /** Servers to run `peakQps` when each server can do `qpsPerServer` flat out but we only\n     *  load it to `targetUtil` (e.g. 0.7). Round up, never below 1, then add one spare (N+1). */\n    static long serversNeeded(long peakQps, long qpsPerServer, double targetUtil) {\n        double usable = qpsPerServer * targetUtil;\n        long n = (long) Math.ceil(peakQps / usable - 1e-9); // tolerate 700/700.0000001\n        return Math.max(n, 1) + 1;\n    }\n\n    /** Decimal (power of 10) units, one decimal place: 999 -> \"999 B\", 1500 -> \"1.5 KB\". */\n    static String human(long bytes) {\n        if (bytes < 1_000) return bytes + \" B\";\n        double v = bytes;\n        int i = 0;\n        while (v >= 1_000 && i < UNITS.length - 1) { v /= 1_000; i++; }\n        return String.format(Locale.ROOT, \"%.1f %s\", v, UNITS[i]);\n    }\n}\n"
+ }
+}

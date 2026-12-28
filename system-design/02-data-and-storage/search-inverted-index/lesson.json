@@ -1,0 +1,548 @@
+{
+ "id": "sd-search-inverted-index-v1",
+ "title": "Search: inverted indexes, BM25 and sharding a Lucene-style index",
+ "kind": "system-design",
+ "level": "medium",
+ "category": "02-data-and-storage",
+ "minutes": 60,
+ "learner": "cloud engineer on a MapR team, strong in distributed systems, LSM trees and file systems, codes Java; angle: build full-text search from the postings list up, then see how Lucene segments mirror an LSM tree and how Elasticsearch shards and merges results",
+ "why": "<p>\"Find every post that mentions <i>kafka</i> and <i>rebalance</i>, best matches first\" over 2 billion documents. Scanning means reading terabytes per query; even at 10 GB/s that is minutes, and you have 200 ms.</p><p>Full-text search inverts the problem: do the expensive work once at write time by building a map from <b>each term to the sorted list of documents containing it</b>. A query then reads a few short lists instead of every document. The rest of the design (analysis, compression, ranking, segments, sharding) exists to keep that map correct, small, fresh and fast at scale.</p>",
+ "analogy": "<p>The index at the back of a textbook. You look up \"paging\", it says pages 112, 340, 341, and you jump straight there instead of reading the book. For \"paging AND TLB\" you compare two page lists and keep the pages in both.</p><p>Where it breaks: a book index is written once, by hand, and never ranks. A search index changes every second, must decide which of 40,000 matching pages is <i>best</i>, and is too large for one machine, so it is split into shards that each hold an index of part of the book.</p>",
+ "steps": [
+  {
+   "title": "From scanning to an inverted index",
+   "body": "<p>A <b>forward index</b> is what you store anyway: doc → its words. Answering \"which docs contain <i>lucene</i>?\" from it means scanning every doc.</p><p>An <b>inverted index</b> flips it: term → <b>postings list</b>, the sorted docIds that contain the term, usually with the term frequency (tf) in each doc and optionally the positions. Next to it sits a <b>term dictionary</b> (term → where its postings start, plus its document frequency df).</p><pre>doc 1: \"Apache Lucene: a search library\"\ndoc 2: \"Elasticsearch is built on Lucene\"\ndoc 4: \"Solr is built on Apache Lucene\"\n\napache  -> [1, 4]\nlucene  -> [1, 2, 4]\nbuilt   -> [2, 4]\nsearch  -> [1]</pre><p>Predict: what does this structure make cheap, and what does it make expensive?</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n subgraph Docs\n D1[\"doc 1: apache lucene search library\"]\n D2[\"doc 2: elasticsearch built lucene\"]\n D4[\"doc 4: solr built apache lucene\"]\n end\n subgraph Dictionary\n T1[\"apache df=2\"]\n T2[\"lucene df=3\"]\n T3[\"built df=2\"]\n end\n T1 --> P1[\"1, 4\"]\n T2 --> P2[\"1, 2, 4\"]\n T3 --> P3[\"2, 4\"]\n D1 -. indexing .-> T1\n D2 -. indexing .-> T2\n D4 -. indexing .-> T3"
+   },
+   "check": {
+    "q": "Which statements about an inverted index are true?",
+    "options": [
+     "Finding all docs that contain a term costs time proportional to that term's postings, not to the corpus size",
+     "Updating one word in a document only touches one postings entry",
+     "A rare term has a short postings list, so queries with rare terms are cheap to evaluate",
+     "Showing the original text of a hit still needs a stored copy of the document",
+     "Because terms are hashed, it cannot answer prefix queries like luc*"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "Lookup reads the dictionary entry and that term's postings, so cost tracks list length, and rare terms are cheap. The index holds terms, not the original text, so search engines keep stored fields (Lucene) or _source (Elasticsearch) to display hits. Changing a word changes the doc's tokens, so the doc is removed from old terms' lists and added to new ones; in practice the whole document is re-indexed. The term dictionary is sorted (Lucene uses an FST), so prefix queries walk a range of terms; it is not a hash table."
+   }
+  },
+  {
+   "title": "Analysis: what counts as a term",
+   "body": "<p>Before anything is indexed, text goes through an <b>analyzer</b>:</p><ol><li><b>Character filters</b>: strip HTML, normalise Unicode.</li><li><b>Tokenizer</b>: split into tokens. Whitespace is not enough: \"quick-brown\", \"C++\", emails, and languages without spaces (Chinese, Japanese) need rules or dictionaries.</li><li><b>Token filters</b>: lowercase, drop stopwords, stem (\"running\" → \"run\"), add synonyms, fold accents.</li></ol><p>The same analysis must run at <b>index time and query time</b>, or the query asks for terms that were never written. Every choice is a precision/recall trade: stemming finds \"run\" for \"running\" but also conflates \"university\" with \"universe\" (Porter stems both to \"univers\").</p><p>For phrase queries (\"apache lucene\") the postings also store <b>positions</b>; a phrase matches when positions are adjacent. Positions often make the index 2 to 3 times larger, which is why you only enable them on fields that need phrases.</p>",
+   "check": {
+    "q": "The index-time analyzer stems and lowercases, but a bug makes the query-time analyzer only lowercase. Which outcomes follow?",
+    "options": [
+     "A search for \"running\" can miss documents that contained \"running\"",
+     "A search for \"Lucene\" still finds documents containing \"lucene\"",
+     "Every query now returns zero results",
+     "Results for words that are already stems, like \"run\", are unaffected",
+     "Phrase queries become faster because positions are skipped"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "The index holds \"run\" for those docs, but the query asks for \"running\", so they are missed. Lowercasing still matches on both sides, so \"Lucene\" works, and words that stemming leaves unchanged still match. Not every query fails, only those whose stemmed and unstemmed forms differ. Analysis mismatches do not change how positions are stored or read."
+   }
+  },
+  {
+   "title": "Postings on disk and fast AND",
+   "body": "<p>Postings are sorted by docId, so they compress well: store <b>gaps</b> (deltas) instead of ids, and pack each block of gaps with just enough bits for its largest value. <code>[100, 103, 110, 111]</code> becomes <code>[100, 3, 7, 1]</code>; the last three fit in 3 bits each. Lucene packs blocks of 128 docIds this way and keeps <b>skip data</b> so a reader can jump over whole blocks.</p><p><b>AND</b> is a merge of sorted lists. Start from the <b>shortest</b> list (the rarest term) and, for each candidate, advance the other list's pointer to the first id ≥ candidate. Cost is about O(m + n), or O(m log(n/m)) with skipping/galloping when one list is much shorter. <b>OR</b> is a union, and ranking it is where cost grows.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       2,
+       5,
+       9,
+       14,
+       20
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "i": 0
+      },
+      "state": "A (rare)   = [2, 5, 9, 14, 20]\nB (common) = [1, 2, 3, 5, 8, 13, 14, 21]\nj -> B[0] = 1\nresult = []",
+      "note": "Walk the shorter list A; for each candidate, advance B to the first id >= candidate."
+     },
+     {
+      "cells": [
+       2,
+       5,
+       9,
+       14,
+       20
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "i": 0
+      },
+      "state": "candidate 2: advance B 1 -> 2, match\nresult = [2]",
+      "note": "Equal ids: emit and move both pointers."
+     },
+     {
+      "cells": [
+       2,
+       5,
+       9,
+       14,
+       20
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "i": 1
+      },
+      "state": "candidate 5: advance B 3 -> 5, match\nresult = [2, 5]",
+      "note": "B's 3 is skipped without ever being compared to anything else."
+     },
+     {
+      "cells": [
+       2,
+       5,
+       9,
+       14,
+       20
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "i": 2
+      },
+      "state": "candidate 9: advance B 8 -> 13, 13 > 9\nresult = [2, 5]",
+      "note": "No 9 in B. Keep B at 13 and move on in A."
+     },
+     {
+      "cells": [
+       2,
+       5,
+       9,
+       14,
+       20
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "i": 3
+      },
+      "state": "candidate 14: advance B 13 -> 14, match\nresult = [2, 5, 14]",
+      "note": "Match."
+     },
+     {
+      "cells": [
+       2,
+       5,
+       9,
+       14,
+       20
+      ],
+      "hot": [
+       4
+      ],
+      "pointers": {
+       "i": 4
+      },
+      "state": "candidate 20: advance B 14 -> 21, 21 > 20\nresult = [2, 5, 14]",
+      "note": "Done. With skip data, \"advance B\" can jump a whole 128-doc block at a time."
+     }
+    ]
+   },
+   "check": {
+    "q": "A query ANDs \"the\" (in 90% of 100M docs) with \"zookeeper\" (in 2,000 docs), with stopword removal turned off. Which statements are true?",
+    "options": [
+     "Driving the merge from the zookeeper list and skipping through the other is far cheaper than walking the \"the\" list",
+     "The result can contain at most 2,000 docs",
+     "Delta-encoding the \"the\" list compresses badly because its ids are close together",
+     "Without skip data, a plain two-pointer merge may step through most of the 90M-entry list",
+     "The order in which you intersect lists changes which docs are returned"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "An AND result is a subset of the shortest list, so at most 2,000 docs, and driving from it with skips touches only about 2,000 positions in the long list. A plain merge advances one entry at a time and can walk most of the 90M-entry list. Dense lists have tiny gaps (often 1), which compress best, not worst. Intersection is commutative: the order changes cost, never the result."
+   }
+  },
+  {
+   "title": "Ranking: from TF-IDF to BM25",
+   "body": "<p>Matching gives a set; users want an order. Two intuitions: a term that appears <b>more often in a doc</b> suggests relevance (tf), and a term that appears in <b>few docs</b> is more informative (idf). TF-IDF multiplies them. Its flaws: tf grows without limit (a page repeating \"kafka\" 500 times wins), and long documents win by being long.</p><p><b>BM25</b> fixes both:</p><pre>score(q, d) = Σ over terms t in q:\n   idf(t) × tf·(k1+1) / (tf + k1·(1 − b + b·|d|/avgdl))\nidf(t) = ln(1 + (N − df + 0.5) / (df + 0.5))</pre><ul><li><b>k1</b> (about 1.2) controls <b>saturation</b>: the tf part approaches k1+1, so the 10th occurrence adds little.</li><li><b>b</b> (about 0.75) controls <b>length normalisation</b>: matching in a short doc counts more than the same tf in a long doc.</li></ul><p>BM25 is the default similarity in Lucene since 6.0, and so in Elasticsearch and Solr. Since Lucene 8 the constant (k1+1) factor is dropped from the numerator because it does not change the order. Production ranking then layers on more signals (freshness, popularity, learned-to-rank models, vector similarity), usually re-ranking the top few hundred BM25 hits.</p>",
+   "check": {
+    "q": "Under BM25 with k1 = 1.2 and b = 0.75, which change would raise a document's score for the query \"raft\" the most?",
+    "options": [
+     "Raising raft's tf in that document from 20 to 40",
+     "Adding 5,000 unrelated words to the document",
+     "Shortening the document from 2,000 words to 200 words while keeping tf = 3",
+     "Adding more documents that contain \"raft\" to the corpus",
+     "Repeating the query term: searching \"raft raft raft\" in an engine that counts query terms once"
+    ],
+    "answer": [
+     2
+    ],
+    "why": "With b = 0.75, cutting |d| far below avgdl shrinks the denominator a lot, so the same tf scores much higher. Going from tf 20 to 40 barely moves a saturated term (both are close to k1+1). Adding unrelated words lengthens the doc and lowers its score. More docs with raft raise df and lower idf. Repeating a query term changes nothing when terms are de-duplicated. Only one option is right."
+   }
+  },
+  {
+   "title": "How real systems do it: Lucene segments are an LSM tree",
+   "body": "<p>Updating a compressed, sorted postings list in place is as painful as updating a sorted SSTable in place. Lucene's answer will look familiar from Bigtable, Cassandra and RocksDB:</p><ul><li>New docs go to an <b>in-memory buffer</b>. A <b>refresh</b> writes the buffer out as a new, <b>immutable segment</b>: a complete mini-index with its own term dictionary (an FST), postings, stored fields and doc values. Elasticsearch refreshes every 1 s by default, so new docs become searchable within about a second: <b>near-real-time</b>, not instant.</li><li>A search runs over <b>every segment</b> and merges the results, like an LSM read checking every level.</li><li><b>Deletes</b> do not touch the segment. Each segment has a <b>live-docs bitmap</b>; a delete clears a bit (a tombstone). An update is delete + add.</li><li>A background <b>merge policy</b> (TieredMergePolicy by default) merges small segments into larger ones and drops deleted docs, which is compaction. Statistics such as df still count deleted docs until their segment is merged.</li><li><b>Durability</b>: a refresh does not fsync. Elasticsearch appends every operation to a per-shard <b>translog</b> (a WAL) and periodically performs a Lucene <b>commit</b> (fsync segments, then trim the translog). After a crash, it replays the translog from the last commit.</li></ul><p>Other designs: Twitter's Earlybird kept the newest tweets in an in-memory index tuned for appends; Google's web search partitions its index by document across many machines, with replicas for throughput.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n W[\"index / update / delete\"] --> T[\"translog (WAL, fsync)\"]\n W --> B[\"in-memory buffer\"]\n B -- \"refresh every 1 s\" --> S1[\"segment 7 (immutable)\"]\n S1 --> M[\"merge policy\"]\n S2[\"segment 5\"] --> M\n S3[\"segment 6\"] --> M\n M --> S4[\"segment 8: merged, deletes dropped\"]\n C[\"commit: fsync segments, trim translog\"] -.-> T\n Q[\"search\"] --> S1\n Q --> S2\n Q --> S3"
+   },
+   "check": {
+    "q": "An Elasticsearch shard runs with refresh_interval 1 s. Which statements are true?",
+    "options": [
+     "A document indexed now is typically searchable within about a second, not instantly",
+     "Deleting a document immediately shrinks its segment on disk",
+     "If the node crashes after a refresh but before a commit, acknowledged writes are recovered from the translog",
+     "Setting the refresh interval to 50 ms creates many tiny segments, raising merge work and per-search overhead",
+     "Updating one field of a document rewrites only that field inside the existing segment"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "Docs become visible at the next refresh, so searchable within about a second. Acknowledged operations are in the translog, which is replayed on restart. Frequent refreshes mean many small segments, each searched separately and later merged, which costs CPU and I/O. Segments are immutable: deletes only flip a live-docs bit, and space returns when a merge rewrites the segment. An update is delete plus re-index of the whole document."
+   }
+  },
+  {
+   "title": "Sharding the index",
+   "body": "<p>One machine cannot hold 4 TB of index and serve thousands of queries per second. Two ways to split:</p><ul><li><b>Document-partitioned</b> (what Elasticsearch, Solr and web-search engines do): each shard is a full inverted index over a subset of documents. Writes touch one shard. Every query goes to every shard (<b>scatter-gather</b>); each returns its local top k, and a coordinator merges them into a global top k, then fetches the documents.</li><li><b>Term-partitioned</b>: each shard owns some terms' complete postings. A one-term query hits one shard, but a multi-term AND has to ship postings between shards, a document's write touches many shards, and a hot term melts one shard. Rarely used for general search.</li></ul><p>Consequences of doc partitioning:</p><ul><li><b>Fan-out tail latency</b>: the query is as slow as the slowest of S shards. Fewer, larger shards, replicas with adaptive replica selection, and timeouts with partial results help.</li><li><b>Local idf</b>: each shard scores with its own df and N, so a term that is rare on one shard looks important there. Usually fine with large random shards; Elasticsearch's <code>dfs_query_then_fetch</code> gathers global stats first at the cost of an extra round trip.</li><li><b>Routing</b>: Elasticsearch picks the shard as hash(_routing) mod the number of primary shards (by default _routing is the doc id), so the primary count is fixed at creation; changing it means the split/shrink APIs or a reindex. Routing by tenant id lets a tenant's query hit one shard instead of all.</li><li><b>Replicas</b> add both availability and query throughput: each query uses one copy of each shard.</li></ul>",
+   "check": {
+    "q": "An index has 20 primary shards, each with 2 replicas (3 copies), document-partitioned. Which statements are true?",
+    "options": [
+     "A normal query is sent to 20 shard copies, one per shard",
+     "A query is sent to all 60 copies so every replica can vote on the score",
+     "The query's latency is set by the slowest of the shards it waits for",
+     "To get the global top 10, each shard must return its own top 10",
+     "Adding a fourth copy of every shard raises query throughput but does not reduce the fan-out per query"
+    ],
+    "answer": [
+     0,
+     2,
+     3,
+     4
+    ],
+    "why": "Each query needs every shard but only one copy of each, so 20 requests, and the slowest one sets the latency. Any document in the global top 10 is in its own shard's top 10, so 10 per shard is enough (more if you paginate deep). Extra replicas spread queries across more machines, but each query still touches all 20 shards. Replicas do not vote; they are interchangeable copies."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "1. Requirements",
+   "prompt": "<p>Interview prompt: <b>\"Design full-text search for a social platform's posts.\"</b> State functional and non-functional requirements and what is out of scope.</p>",
+   "hints": [
+    "Functional: what query types? Keywords, phrases, filters (author, time), sort by relevance or time?",
+    "Non-functional: freshness (how soon is a new post searchable?), latency, scale.",
+    "Is search the source of truth, or a derived view?"
+   ],
+   "reference": "<p><b>Functional:</b> keyword search with AND/OR, phrase search, filters (author, language, date range), sort by relevance or recency, pagination, highlight snippets; deletes and edits reflected.</p><p><b>Non-functional:</b> p99 &lt; 200 ms; new posts searchable within a few seconds; 2 billion posts growing 50 million/day; 5,000 queries/s peak; highly available reads; search is a <b>derived index</b> rebuilt from the primary store, so it may lag but must converge.</p><p><b>Out of scope:</b> personalised ranking models, typo correction, autocomplete (mention as extensions).</p>",
+   "rubric": [
+    "lists keyword, phrase and filter queries",
+    "states a freshness target",
+    "states latency and QPS",
+    "says the index is derived from a source of truth",
+    "states something out of scope"
+   ]
+  },
+  {
+   "title": "2. Capacity estimate",
+   "prompt": "<p>2 billion posts, about 2 KB of text each (≈150 distinct terms per post), 5,000 queries/s, 50 million new posts/day. Estimate index size, shard count and replicas. Show the arithmetic.</p>",
+   "hints": [
+    "Postings entries = docs × distinct terms per doc. Guess bytes per entry after compression.",
+    "Positions and stored fields add a lot. Count them.",
+    "Pick a target shard size (tens of GB), then think about how many queries each shard copy can take."
+   ],
+   "reference": "<p><b>Postings:</b> 2×10<sup>9</sup> × 150 = 3×10<sup>11</sup> entries × ~2.5 B (delta docId + tf) ≈ <b>750 GB</b>. Positions ≈ 2× more → ~2.2 TB of inverted data.</p><p><b>Stored source:</b> 2×10<sup>9</sup> × 2 KB = 4 TB, ~2 TB compressed. Total ≈ <b>4 TB</b> per copy.</p><p><b>Shards:</b> at ~40 GB per shard, 4,000 / 40 = <b>100 primaries</b>. Every query fans out to 100 shards → 5,000 × 100 = 500,000 shard-queries/s. If one copy sustains ~1,000 shard-queries/s, each shard needs 5,000 / 1,000 = <b>5 copies</b> → 500 shard copies, 20 TB, on ~100 nodes with 5 copies each.</p><p><b>Ingest:</b> 5×10<sup>7</sup> / 86,400 ≈ 580 docs/s average, ~2,000/s peak: easy for indexing. Queries, not writes, drive the cluster size, and fan-out is the multiplier.</p>",
+   "rubric": [
+    "computes postings entries as docs × terms",
+    "includes positions and stored fields",
+    "derives a primary shard count from a target shard size",
+    "multiplies QPS by fan-out to size replicas",
+    "notes ingest rate is small relative to query load"
+   ]
+  },
+  {
+   "title": "3. API and data model",
+   "prompt": "<p>Define the search API and the index mapping (fields and how each is indexed). Which fields are analyzed, which are exact, and why?</p>",
+   "hints": [
+    "Full-text fields vs keyword fields vs numeric/date fields.",
+    "What does a filter need that a full-text match does not?",
+    "How does pagination work across shards?"
+   ],
+   "reference": "<pre>GET /search?q=kafka+rebalance&amp;author=42&amp;from=2026-01-01&amp;sort=relevance&amp;cursor=...\n-> { hits: [{postId, score, snippet}], nextCursor }</pre><p><b>Mapping:</b> <code>text</code>: analyzed (tokenize, lowercase, stem), with positions for phrases; <code>author_id</code>, <code>lang</code>: keyword (exact, not analyzed) for filters; <code>created_at</code>: date with doc values (columnar) for range filters and sorting; <code>likes</code>: numeric doc values for boosting. Store <code>_source</code> for snippets.</p><p><b>Filters</b> are yes/no and cacheable as bitsets; they do not affect score. <b>Pagination:</b> deep from/size is costly (each shard returns from+size hits), so use a cursor (search_after on sort values). <b>Rejected:</b> analyzing IDs, which would split \"user-42\" into tokens and break exact filters.</p>",
+   "rubric": [
+    "separates analyzed text from exact keyword fields",
+    "uses positions only where phrases are needed",
+    "uses columnar doc values for sort and range filters",
+    "explains why deep from/size paging is expensive and offers a cursor",
+    "names a rejected mapping choice"
+   ]
+  },
+  {
+   "title": "4. High-level design",
+   "prompt": "<p>Draw the write path from the posts database to searchable shards, and the query path. Name what you reject.</p>",
+   "hints": [
+    "How do changes get from the primary DB to the indexers without dual writes?",
+    "Who receives a query, and who merges shard results?",
+    "Query then fetch: why two phases?"
+   ],
+   "reference": "<p><b>Write path:</b> posts DB → change data capture → <b>Kafka</b> topic (partitioned by post id, so edits to one post stay ordered) → indexer workers (analyze, build docs) → bulk requests to the search cluster → primary shard (translog + buffer) → replicas. <b>Rejected:</b> the app writing to DB and index in one request (dual write): a crash between them leaves them out of sync with nothing to replay.</p><p><b>Query path:</b> API → coordinator node → <b>query phase</b>: send to one copy of each of the 100 shards, each returns top-k (ids + scores) → merge → <b>fetch phase</b>: get _source and highlights only for the final 10 → respond. Two phases avoid shipping full documents for hits that will be discarded.</p><p><b>Rebuild:</b> because the index is derived, a new mapping or analyzer means building a new index from a DB snapshot + Kafka replay and switching an alias.</p>",
+   "rubric": [
+    "uses CDC or a log rather than dual writes",
+    "keeps per-document order through partitioning",
+    "describes scatter-gather with a coordinator",
+    "explains query-then-fetch",
+    "describes reindexing via alias switch"
+   ]
+  },
+  {
+   "title": "5. Deep dive: freshness versus query speed",
+   "prompt": "<p>Product wants new posts searchable in 1 second; the search team says query latency rises when refresh is frequent. Explain the mechanism and the knobs.</p>",
+   "hints": [
+    "What does each refresh create?",
+    "Searches visit every segment. What happens to cost as segments multiply?",
+    "Which knobs change segment count, and what do merges cost?"
+   ],
+   "reference": "<p>Each refresh turns the buffer into a new immutable segment. More frequent refreshes mean more, smaller segments; each search visits every segment, so per-query overhead (term lookups, per-segment iterators) rises, and caches keyed by segment are invalidated more often. Merges then rewrite those segments, consuming disk I/O and CPU that competes with queries.</p><p><b>Knobs:</b> refresh interval (1 s for the hot index, 30 s for bulk backfills); time-based indices (today's index is small and hot, older ones are force-merged to few segments and become read-only); merge-policy limits (segments per tier, max merged segment size); merge I/O throttling; separate ingest and query capacity. Also hybrid: serve the last minutes from a small in-memory index (Earlybird style) and the rest from the large one.</p>",
+   "rubric": [
+    "links refresh to segment creation",
+    "explains per-segment search overhead",
+    "mentions merge cost competing with queries",
+    "proposes time-based indices or force-merge of cold data",
+    "offers at least two concrete knobs"
+   ]
+  },
+  {
+   "title": "6. Failure handling",
+   "prompt": "<p>A data node dies; the indexer falls behind by 2 hours; one shard is slow; the mapping must change on a live index. Handle each.</p>",
+   "hints": [
+    "What do replicas give you, and how are they rebuilt?",
+    "Where does the indexer resume from?",
+    "Should one slow shard fail the query?"
+   ],
+   "reference": "<ul><li><b>Node dies:</b> replicas of its shards are promoted to primary; the master allocates new replicas elsewhere and copies segments (peer recovery), using translog/sequence numbers to replay only missing operations. Spread copies across racks/zones (allocation awareness).</li><li><b>Indexer lag:</b> consumers resume from committed Kafka offsets; indexing is idempotent by post id (version = DB update sequence, so stale updates are rejected); scale indexers to catch up; surface staleness in metrics.</li><li><b>Slow shard:</b> adaptive replica selection routes to faster copies; per-shard timeouts return partial results flagged as such rather than failing the whole query.</li><li><b>Mapping change:</b> build a new index in the background from the source of truth, dual-feed from Kafka, then switch the alias atomically.</li><li><b>Split brain:</b> master election needs a quorum of master-eligible nodes.</li></ul>",
+   "rubric": [
+    "promotes replicas and re-replicates with recovery",
+    "resumes indexing from durable offsets idempotently",
+    "uses versions to reject out-of-order updates",
+    "handles slow shards with replica selection or partial results",
+    "changes mappings via reindex and alias swap"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why does Lucene write immutable segments and merge them, instead of updating one big index in place?",
+   "rubric": [
+    "compressed sorted postings are expensive to update in place",
+    "immutable files are lock-free to read and cache-friendly",
+    "deletes become a bitmap, reclaimed at merge",
+    "same trade-off as an LSM tree: cheap writes, more read and compaction work"
+   ],
+   "model": "<p>Postings are delta-encoded and block-packed; inserting one docId in the middle means re-encoding the block and shifting everything after it. Immutable segments let writers append whole new segments, readers search without locks, and the OS page cache hold stable files. Deletes are a live-docs bitmap, and merges reclaim space later. It is the LSM trade: writes and freshness become cheap, reads must consult several segments, and compaction (merging) costs background I/O.</p>"
+  },
+  {
+   "q": "Why do nearly all large search systems partition by document rather than by term?",
+   "rubric": [
+    "doc partitioning: a write touches one shard",
+    "term partitioning: multi-term queries must ship postings between shards",
+    "hot terms overload one term shard",
+    "doc partitioning pays scatter-gather but balances load naturally"
+   ],
+   "model": "<p>With doc partitioning, a document lives on one shard, so indexing is local and every shard is a complete small search engine; load balances because documents are spread randomly. The cost is that each query fans out to all shards. Term partitioning makes single-term queries cheap, but an AND of terms on different shards must move whole postings lists across the network, each document write touches as many shards as it has terms, and popular terms create hot shards. Fan-out is the easier problem to engineer around.</p>"
+  },
+  {
+   "q": "What breaks if each shard scores with its own document frequencies, and when does it matter?",
+   "rubric": [
+    "idf differs between shards for the same term",
+    "a doc on a shard where the term is rare gets an inflated score",
+    "matters with small or skewed shards (routing by tenant)",
+    "fix with global stats (dfs_query_then_fetch) at an extra round trip"
+   ],
+   "model": "<p>BM25's idf uses N and df. Each shard only knows its own, so the same term can look rare on one shard and common on another, and documents on the \"rare\" shard get higher scores for equal content. With large shards filled by random document ids, the statistics converge and it rarely matters. With small shards, or routing that clusters similar documents (all of one tenant on one shard), ranking skews. Elasticsearch's dfs_query_then_fetch first collects global term statistics, costing one extra round trip.</p>"
+  },
+  {
+   "q": "When would you not build an inverted index?",
+   "rubric": [
+    "exact-key or range lookups served by a B-tree or KV store",
+    "small data where a scan is fast enough",
+    "semantic similarity where vector indexes fit better",
+    "write-heavy data rarely searched by text"
+   ],
+   "model": "<p>When queries are exact-key or range lookups (a B-tree or KV store is simpler and consistent); when data is small enough that a scan with a regex is fast enough; when meaning matters more than words (vector embeddings with an ANN index such as HNSW, often combined with BM25 in hybrid search); and for write-heavy logs rarely searched by free text, where columnar storage with filters, or a cheaper scheme like indexing only labels (as Loki does), wins on cost.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build the core of a search engine shard in Java 21: an inverted index with a tokenizer, postings sorted by docId with term frequencies, an <b>AND query</b> that intersects postings shortest-first, Lucene-style <b>tombstone deletes</b>, and <b>BM25</b> ranked OR search.</p><p>docIds must arrive in increasing order (as Lucene assigns them), so appending keeps every postings list sorted for free. Statistics (N, df, average length) keep counting deleted docs, as Lucene does until a merge.</p><p>Run <code>java InvertedIndexLab.java</code>. The starter compiles and fails; fill in the TODOs.</p>",
+  "filename": "InvertedIndexLab.java",
+  "run": "java InvertedIndexLab.java",
+  "starter": "import java.util.*;\nimport java.util.function.BooleanSupplier;\n\npublic class InvertedIndexLab {\n    static int failures = 0;\n\n    static void test(String name, BooleanSupplier t) {\n        boolean ok;\n        try { ok = t.getAsBoolean(); }\n        catch (RuntimeException e) { ok = false; name += \" (threw \" + e + \")\"; }\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        if (!ok) failures++;\n    }\n\n    static InvertedIndex sample() {\n        InvertedIndex ix = new InvertedIndex();\n        ix.add(1, \"Apache Lucene: a search library\");\n        ix.add(2, \"Elasticsearch is built on Lucene\");\n        ix.add(4, \"Solr is built on Apache Lucene\");\n        ix.add(7, \"Redis search module\");\n        return ix;\n    }\n\n    static List<Integer> ids(List<InvertedIndex.Hit> hits) {\n        List<Integer> out = new ArrayList<>();\n        for (InvertedIndex.Hit h : hits) out.add(h.docId());\n        return out;\n    }\n\n    public static void main(String[] args) {\n        test(\"tokenize: lowercase, split on non-alphanumerics, drop stopwords\", () ->\n            InvertedIndex.tokenize(\"Hello, World! The quick-brown fox of 2026\")\n                .equals(List.of(\"hello\", \"world\", \"quick\", \"brown\", \"fox\", \"2026\"))\n            && InvertedIndex.tokenize(\"  ...  \").isEmpty());\n        test(\"empty index: AND and ranked search return nothing\", () -> {\n            InvertedIndex ix = new InvertedIndex();\n            return ix.and(\"lucene\").isEmpty() && ix.search(\"lucene\", 5).isEmpty();\n        });\n        test(\"AND query intersects postings (docIds with gaps)\", () -> {\n            InvertedIndex ix = sample();\n            return ix.and(\"apache lucene\").equals(List.of(1, 4))\n                && ix.and(\"Lucene BUILT\").equals(List.of(2, 4))\n                && ix.and(\"search\").equals(List.of(1, 7));\n        });\n        test(\"AND with an unknown term, an empty query, or only stopwords is empty\", () -> {\n            InvertedIndex ix = sample();\n            return ix.and(\"lucene kafka\").isEmpty() && ix.and(\"\").isEmpty() && ix.and(\"the of\").isEmpty();\n        });\n        test(\"repeated query terms do not change the AND result\", () ->\n            sample().and(\"lucene lucene apache\").equals(List.of(1, 4)));\n        test(\"docIds must strictly increase (like Lucene's internal ids)\", () -> {\n            InvertedIndex ix = sample();\n            try { ix.add(7, \"dup\"); return false; } catch (IllegalArgumentException e) { /* expected */ }\n            try { ix.add(3, \"late\"); return false; } catch (IllegalArgumentException e) { return true; }\n        });\n        test(\"term frequency is counted per document\", () -> {\n            InvertedIndex ix = new InvertedIndex();\n            ix.add(1, \"fox fox fox dog\");\n            return ix.termFreq(\"fox\", 1) == 3 && ix.termFreq(\"dog\", 1) == 1 && ix.termFreq(\"cat\", 1) == 0\n                && ix.docFreq(\"fox\") == 1 && ix.docFreq(\"cat\") == 0;\n        });\n        test(\"deleted docs vanish from AND and search (tombstone, postings untouched)\", () -> {\n            InvertedIndex ix = sample();\n            ix.delete(4);\n            return ix.and(\"apache lucene\").equals(List.of(1)) && !ids(ix.search(\"solr lucene\", 10)).contains(4)\n                && ix.docFreq(\"solr\") == 1; // like Lucene, stats keep counting it until a merge\n        });\n        test(\"BM25 score matches the formula (k1 = 1.2, b = 0.75)\", () -> {\n            InvertedIndex ix = new InvertedIndex();\n            ix.add(1, \"fox fox fox dog\");\n            ix.add(2, \"fox dog cat bird mouse horse cow\");\n            ix.add(3, \"cat dog\");\n            List<InvertedIndex.Hit> h = ix.search(\"fox\", 10);\n            // N = 3, df = 2, avgdl = 13/3; doc 1: tf = 3, dl = 4\n            double idf = Math.log(1 + (3 - 2 + 0.5) / (2 + 0.5));\n            double want = idf * 3 * 2.2 / (3 + 1.2 * (1 - 0.75 + 0.75 * 4 / (13.0 / 3)));\n            return ids(h).equals(List.of(1, 2)) && Math.abs(h.get(0).score() - want) < 1e-9;\n        });\n        test(\"rare terms outweigh common ones; shorter docs win on equal tf\", () -> {\n            InvertedIndex ix = new InvertedIndex();\n            ix.add(1, \"fox fox fox dog\");\n            ix.add(2, \"fox dog cat bird mouse horse cow\");\n            ix.add(3, \"cat dog\");\n            return ids(ix.search(\"dog bird\", 10)).equals(List.of(2, 3, 1));\n        });\n        test(\"ties break by smaller docId; topK caps the result\", () -> {\n            InvertedIndex ix = new InvertedIndex();\n            ix.add(5, \"kafka log\");\n            ix.add(6, \"kafka log\");\n            ix.add(9, \"raft log\");\n            return ids(ix.search(\"kafka\", 10)).equals(List.of(5, 6))\n                && ids(ix.search(\"log\", 2)).equals(List.of(5, 6))\n                && ix.search(\"log\", 0).isEmpty();\n        });\n        test(\"large: 200,000 docs, AND of three terms equals brute force\", () -> {\n            InvertedIndex ix = new InvertedIndex();\n            for (int i = 0; i < 200_000; i++) {\n                StringBuilder sb = new StringBuilder(\"doc\");\n                if (i % 3 == 0) sb.append(\" t3\");\n                if (i % 5 == 0) sb.append(\" t5\");\n                if (i % 7 == 0) sb.append(\" t7\");\n                ix.add(i, sb.toString());\n            }\n            List<Integer> want = new ArrayList<>();\n            for (int i = 0; i < 200_000; i += 105) want.add(i);\n            // docs with both t5 and t7 score highest; those without t3 are shorter, so they beat doc 0\n            List<InvertedIndex.Hit> top = ix.search(\"t7 t5\", 3);\n            return ix.and(\"t7 t3 t5\").equals(want) && ix.and(\"doc t7\").size() == 28_572\n                && ids(top).equals(List.of(35, 70, 140));\n        });\n\n        System.out.println(failures == 0 ? \"ALL PASSED\" : failures + \" FAILED\");\n        System.exit(failures == 0 ? 0 : 1);\n    }\n}\n\nclass InvertedIndex {\n    record Posting(int docId, int tf) {}\n    record Hit(int docId, double score) {}\n\n    static final Set<String> STOPWORDS = Set.of(\"a\", \"an\", \"the\", \"and\", \"or\", \"of\", \"to\", \"in\", \"is\", \"on\");\n    static final double K1 = 1.2, B = 0.75;\n\n    private final Map<String, List<Posting>> postings = new HashMap<>(); // term -> postings sorted by docId\n    private final Map<Integer, Integer> docLen = new HashMap<>();\n    private final Set<Integer> deleted = new HashSet<>();\n    private long totalLen = 0;\n    private int lastId = Integer.MIN_VALUE;\n\n    /** Lowercase, split on anything that is not a-z or 0-9, drop empty tokens and STOPWORDS. */\n    static List<String> tokenize(String text) {\n        List<String> out = new ArrayList<>();\n        for (String t : text.toLowerCase(Locale.ROOT).split(\"[^a-z0-9]+\"))\n            if (!t.isEmpty() && !STOPWORDS.contains(t)) out.add(t);\n        return out;\n    }\n\n    /** Index a document. docId must be greater than every earlier docId, else IllegalArgumentException. */\n    void add(int docId, String text) {\n        // TODO: enforce increasing ids; count term frequencies; append one Posting per distinct term; track lengths.\n    }\n\n    /** Tombstone: hide the doc from results. Postings and statistics are left as they are (Lucene does the same until a merge). */\n    void delete(int docId) {\n        deleted.add(docId);\n    }\n\n    int docFreq(String term) {\n        List<Posting> p = postings.get(term);\n        return p == null ? 0 : p.size();\n    }\n\n    int termFreq(String term, int docId) {\n        // TODO: binary-search the term's postings for docId; 0 if absent.\n        return -1;\n    }\n\n    /** Docs (ascending ids, not deleted) containing every query term. Empty query -> empty list. */\n    List<Integer> and(String query) {\n        // TODO: distinct terms; any missing -> empty; intersect lists shortest-first with two pointers; skip deleted.\n        return new ArrayList<>();\n    }\n\n    /**\n     * OR query ranked by BM25, top k, score descending then docId ascending. Deleted docs are skipped.\n     * N = number of docs ever added, avgdl = totalLen / N, idf = ln(1 + (N - df + 0.5) / (df + 0.5)),\n     * term score = idf * tf * (K1 + 1) / (tf + K1 * (1 - B + B * dl / avgdl)). Repeated query terms count once.\n     */\n    List<Hit> search(String query, int k) {\n        // TODO: accumulate per-doc scores over distinct query terms, then sort and cut to k.\n        return new ArrayList<>();\n    }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.BooleanSupplier;\n\npublic class InvertedIndexLab {\n    static int failures = 0;\n\n    static void test(String name, BooleanSupplier t) {\n        boolean ok;\n        try { ok = t.getAsBoolean(); }\n        catch (RuntimeException e) { ok = false; name += \" (threw \" + e + \")\"; }\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        if (!ok) failures++;\n    }\n\n    static InvertedIndex sample() {\n        InvertedIndex ix = new InvertedIndex();\n        ix.add(1, \"Apache Lucene: a search library\");\n        ix.add(2, \"Elasticsearch is built on Lucene\");\n        ix.add(4, \"Solr is built on Apache Lucene\");\n        ix.add(7, \"Redis search module\");\n        return ix;\n    }\n\n    static List<Integer> ids(List<InvertedIndex.Hit> hits) {\n        List<Integer> out = new ArrayList<>();\n        for (InvertedIndex.Hit h : hits) out.add(h.docId());\n        return out;\n    }\n\n    public static void main(String[] args) {\n        test(\"tokenize: lowercase, split on non-alphanumerics, drop stopwords\", () ->\n            InvertedIndex.tokenize(\"Hello, World! The quick-brown fox of 2026\")\n                .equals(List.of(\"hello\", \"world\", \"quick\", \"brown\", \"fox\", \"2026\"))\n            && InvertedIndex.tokenize(\"  ...  \").isEmpty());\n        test(\"empty index: AND and ranked search return nothing\", () -> {\n            InvertedIndex ix = new InvertedIndex();\n            return ix.and(\"lucene\").isEmpty() && ix.search(\"lucene\", 5).isEmpty();\n        });\n        test(\"AND query intersects postings (docIds with gaps)\", () -> {\n            InvertedIndex ix = sample();\n            return ix.and(\"apache lucene\").equals(List.of(1, 4))\n                && ix.and(\"Lucene BUILT\").equals(List.of(2, 4))\n                && ix.and(\"search\").equals(List.of(1, 7));\n        });\n        test(\"AND with an unknown term, an empty query, or only stopwords is empty\", () -> {\n            InvertedIndex ix = sample();\n            return ix.and(\"lucene kafka\").isEmpty() && ix.and(\"\").isEmpty() && ix.and(\"the of\").isEmpty();\n        });\n        test(\"repeated query terms do not change the AND result\", () ->\n            sample().and(\"lucene lucene apache\").equals(List.of(1, 4)));\n        test(\"docIds must strictly increase (like Lucene's internal ids)\", () -> {\n            InvertedIndex ix = sample();\n            try { ix.add(7, \"dup\"); return false; } catch (IllegalArgumentException e) { /* expected */ }\n            try { ix.add(3, \"late\"); return false; } catch (IllegalArgumentException e) { return true; }\n        });\n        test(\"term frequency is counted per document\", () -> {\n            InvertedIndex ix = new InvertedIndex();\n            ix.add(1, \"fox fox fox dog\");\n            return ix.termFreq(\"fox\", 1) == 3 && ix.termFreq(\"dog\", 1) == 1 && ix.termFreq(\"cat\", 1) == 0\n                && ix.docFreq(\"fox\") == 1 && ix.docFreq(\"cat\") == 0;\n        });\n        test(\"deleted docs vanish from AND and search (tombstone, postings untouched)\", () -> {\n            InvertedIndex ix = sample();\n            ix.delete(4);\n            return ix.and(\"apache lucene\").equals(List.of(1)) && !ids(ix.search(\"solr lucene\", 10)).contains(4)\n                && ix.docFreq(\"solr\") == 1; // like Lucene, stats keep counting it until a merge\n        });\n        test(\"BM25 score matches the formula (k1 = 1.2, b = 0.75)\", () -> {\n            InvertedIndex ix = new InvertedIndex();\n            ix.add(1, \"fox fox fox dog\");\n            ix.add(2, \"fox dog cat bird mouse horse cow\");\n            ix.add(3, \"cat dog\");\n            List<InvertedIndex.Hit> h = ix.search(\"fox\", 10);\n            // N = 3, df = 2, avgdl = 13/3; doc 1: tf = 3, dl = 4\n            double idf = Math.log(1 + (3 - 2 + 0.5) / (2 + 0.5));\n            double want = idf * 3 * 2.2 / (3 + 1.2 * (1 - 0.75 + 0.75 * 4 / (13.0 / 3)));\n            return ids(h).equals(List.of(1, 2)) && Math.abs(h.get(0).score() - want) < 1e-9;\n        });\n        test(\"rare terms outweigh common ones; shorter docs win on equal tf\", () -> {\n            InvertedIndex ix = new InvertedIndex();\n            ix.add(1, \"fox fox fox dog\");\n            ix.add(2, \"fox dog cat bird mouse horse cow\");\n            ix.add(3, \"cat dog\");\n            return ids(ix.search(\"dog bird\", 10)).equals(List.of(2, 3, 1));\n        });\n        test(\"ties break by smaller docId; topK caps the result\", () -> {\n            InvertedIndex ix = new InvertedIndex();\n            ix.add(5, \"kafka log\");\n            ix.add(6, \"kafka log\");\n            ix.add(9, \"raft log\");\n            return ids(ix.search(\"kafka\", 10)).equals(List.of(5, 6))\n                && ids(ix.search(\"log\", 2)).equals(List.of(5, 6))\n                && ix.search(\"log\", 0).isEmpty();\n        });\n        test(\"large: 200,000 docs, AND of three terms equals brute force\", () -> {\n            InvertedIndex ix = new InvertedIndex();\n            for (int i = 0; i < 200_000; i++) {\n                StringBuilder sb = new StringBuilder(\"doc\");\n                if (i % 3 == 0) sb.append(\" t3\");\n                if (i % 5 == 0) sb.append(\" t5\");\n                if (i % 7 == 0) sb.append(\" t7\");\n                ix.add(i, sb.toString());\n            }\n            List<Integer> want = new ArrayList<>();\n            for (int i = 0; i < 200_000; i += 105) want.add(i);\n            // docs with both t5 and t7 score highest; those without t3 are shorter, so they beat doc 0\n            List<InvertedIndex.Hit> top = ix.search(\"t7 t5\", 3);\n            return ix.and(\"t7 t3 t5\").equals(want) && ix.and(\"doc t7\").size() == 28_572\n                && ids(top).equals(List.of(35, 70, 140));\n        });\n\n        System.out.println(failures == 0 ? \"ALL PASSED\" : failures + \" FAILED\");\n        System.exit(failures == 0 ? 0 : 1);\n    }\n}\n\nclass InvertedIndex {\n    record Posting(int docId, int tf) {}\n    record Hit(int docId, double score) {}\n\n    static final Set<String> STOPWORDS = Set.of(\"a\", \"an\", \"the\", \"and\", \"or\", \"of\", \"to\", \"in\", \"is\", \"on\");\n    static final double K1 = 1.2, B = 0.75;\n\n    private final Map<String, List<Posting>> postings = new HashMap<>(); // term -> postings sorted by docId\n    private final Map<Integer, Integer> docLen = new HashMap<>();\n    private final Set<Integer> deleted = new HashSet<>();\n    private long totalLen = 0;\n    private int lastId = Integer.MIN_VALUE;\n\n    /** Lowercase, split on anything that is not a-z or 0-9, drop empty tokens and STOPWORDS. */\n    static List<String> tokenize(String text) {\n        List<String> out = new ArrayList<>();\n        for (String t : text.toLowerCase(Locale.ROOT).split(\"[^a-z0-9]+\"))\n            if (!t.isEmpty() && !STOPWORDS.contains(t)) out.add(t);\n        return out;\n    }\n\n    /** Index a document. docId must be greater than every earlier docId, else IllegalArgumentException. */\n    void add(int docId, String text) {\n        if (docId <= lastId) throw new IllegalArgumentException(\"docIds must increase\");\n        lastId = docId;\n        List<String> toks = tokenize(text);\n        Map<String, Integer> tf = new LinkedHashMap<>();\n        for (String t : toks) tf.merge(t, 1, Integer::sum);\n        for (Map.Entry<String, Integer> e : tf.entrySet())\n            postings.computeIfAbsent(e.getKey(), k -> new ArrayList<>()).add(new Posting(docId, e.getValue()));\n        docLen.put(docId, toks.size());\n        totalLen += toks.size();\n    }\n\n    /** Tombstone: hide the doc from results. Postings and statistics are left as they are (Lucene does the same until a merge). */\n    void delete(int docId) {\n        deleted.add(docId);\n    }\n\n    int docFreq(String term) {\n        List<Posting> p = postings.get(term);\n        return p == null ? 0 : p.size();\n    }\n\n    int termFreq(String term, int docId) {\n        List<Posting> p = postings.get(term);\n        if (p == null) return 0;\n        int lo = 0, hi = p.size() - 1;\n        while (lo <= hi) {\n            int mid = (lo + hi) >>> 1;\n            int d = p.get(mid).docId();\n            if (d == docId) return p.get(mid).tf();\n            if (d < docId) lo = mid + 1; else hi = mid - 1;\n        }\n        return 0;\n    }\n\n    /** Docs (ascending ids, not deleted) containing every query term. Empty query -> empty list. */\n    List<Integer> and(String query) {\n        Set<String> terms = new LinkedHashSet<>(tokenize(query));\n        if (terms.isEmpty()) return new ArrayList<>();\n        List<List<Posting>> lists = new ArrayList<>();\n        for (String t : terms) {\n            List<Posting> p = postings.get(t);\n            if (p == null) return new ArrayList<>();\n            lists.add(p);\n        }\n        lists.sort(Comparator.comparingInt(List::size));\n        List<Integer> acc = new ArrayList<>();\n        for (Posting p : lists.get(0)) acc.add(p.docId());\n        for (int l = 1; l < lists.size() && !acc.isEmpty(); l++) {\n            List<Posting> other = lists.get(l);\n            List<Integer> next = new ArrayList<>();\n            int i = 0, j = 0;\n            while (i < acc.size() && j < other.size()) {\n                int a = acc.get(i), b = other.get(j).docId();\n                if (a == b) { next.add(a); i++; j++; }\n                else if (a < b) i++;\n                else j++;\n            }\n            acc = next;\n        }\n        acc.removeIf(deleted::contains);\n        return acc;\n    }\n\n    /**\n     * OR query ranked by BM25, top k, score descending then docId ascending. Deleted docs are skipped.\n     * N = number of docs ever added, avgdl = totalLen / N, idf = ln(1 + (N - df + 0.5) / (df + 0.5)),\n     * term score = idf * tf * (K1 + 1) / (tf + K1 * (1 - B + B * dl / avgdl)). Repeated query terms count once.\n     */\n    List<Hit> search(String query, int k) {\n        Map<Integer, Double> scores = new HashMap<>();\n        int n = docLen.size();\n        if (n == 0 || k <= 0) return new ArrayList<>();\n        double avgdl = (double) totalLen / n;\n        for (String t : new LinkedHashSet<>(tokenize(query))) {\n            List<Posting> p = postings.get(t);\n            if (p == null) continue;\n            double idf = Math.log(1 + (n - p.size() + 0.5) / (p.size() + 0.5));\n            for (Posting post : p) {\n                if (deleted.contains(post.docId())) continue;\n                double dl = docLen.get(post.docId());\n                double s = idf * post.tf() * (K1 + 1) / (post.tf() + K1 * (1 - B + B * dl / avgdl));\n                scores.merge(post.docId(), s, Double::sum);\n            }\n        }\n        List<Hit> hits = new ArrayList<>();\n        for (Map.Entry<Integer, Double> e : scores.entrySet()) hits.add(new Hit(e.getKey(), e.getValue()));\n        hits.sort((x, y) -> x.score() != y.score() ? Double.compare(y.score(), x.score()) : Integer.compare(x.docId(), y.docId()));\n        return hits.size() > k ? new ArrayList<>(hits.subList(0, k)) : hits;\n    }\n}\n",
+  "rubric": [
+   "rejects non-increasing docIds",
+   "stores one posting per distinct term per doc with its tf",
+   "termFreq uses binary search on sorted postings",
+   "AND de-duplicates terms, returns empty on a missing term, intersects shortest list first",
+   "deleted docs are filtered from AND and search results",
+   "BM25 uses the given idf, k1, b and avgdl",
+   "results sorted by score then docId, capped at k"
+  ]
+ },
+ "test": [
+  {
+   "q": "Postings for \"kafka\" are [3, 7, 8, 20]. What is stored after delta encoding?",
+   "options": [
+    "[3, 4, 1, 12]",
+    "[3, 7, 8, 20]",
+    "[0, 4, 5, 17]",
+    "[4, 1, 12]"
+   ],
+   "answer": 0,
+   "why": "Keep the first id, then each gap: 7−3 = 4, 8−7 = 1, 20−8 = 12."
+  },
+  {
+   "q": "BM25's k1 parameter mainly controls:",
+   "options": [
+    "How strongly long documents are penalised",
+    "How quickly repeated occurrences of a term stop adding score",
+    "How many shards a query visits",
+    "The weight of rare terms relative to common ones"
+   ],
+   "answer": 1,
+   "why": "k1 sets tf saturation. b controls length normalisation, and idf handles rare versus common terms."
+  },
+  {
+   "q": "In Elasticsearch, what makes a just-indexed document searchable?",
+   "options": [
+    "The translog fsync",
+    "A Lucene commit",
+    "A merge",
+    "A refresh, which opens a new segment for search"
+   ],
+   "answer": 3,
+   "why": "Refresh writes the buffer to a new segment and opens it for search. The translog gives durability, a commit fsyncs segments, and merges compact."
+  },
+  {
+   "q": "You AND three terms with postings lengths 5,000,000, 40, and 900,000. The best evaluation order starts with:",
+   "options": [
+    "The 5,000,000 list, to finish the biggest work first",
+    "The 900,000 list",
+    "The 40 list, then skip through the others",
+    "Any order; cost is the same"
+   ],
+   "answer": 2,
+   "why": "The result is a subset of the 40-entry list; driving from it with skipping touches only about 40 positions in each longer list."
+  },
+  {
+   "q": "Why does Elasticsearch fix the number of primary shards at index creation?",
+   "options": [
+    "Lucene limits each index to a fixed number of segments",
+    "Routing is hash(_routing) mod the number of primaries, so changing it would move most documents",
+    "Replicas need the count to vote",
+    "The translog format stores the shard count"
+   ],
+   "answer": 1,
+   "why": "Same problem as hash mod N in consistent hashing: changing N remaps almost every document, so it needs split/shrink (by integer factors) or a reindex."
+  },
+  {
+   "q": "A deleted document still affects BM25 scores for a while. Why?",
+   "options": [
+    "Deletes are only a live-docs bit; term statistics include the doc until its segment is merged",
+    "The translog replays deletes as inserts",
+    "BM25 ignores deletes by design forever",
+    "Replicas never receive deletes"
+   ],
+   "answer": 0,
+   "why": "The segment is immutable; df and doc counts are rewritten only when a merge drops the deleted docs."
+  },
+  {
+   "q": "Each of 50 shards returns its local top 10 for a query. What does the coordinator do next?",
+   "options": [
+    "Returns shard 0's results",
+    "Merges the 500 candidates by score, keeps the global top 10, then fetches only those documents",
+    "Asks every shard for all matching documents",
+    "Averages the scores of identical docIds across shards"
+   ],
+   "answer": 1,
+   "why": "Query-then-fetch: merge local top-k lists to a global top-k, then fetch stored fields only for the winners. A doc lives on exactly one shard, so there is nothing to average."
+  },
+  {
+   "q": "Which statements about analysis are true? Select all that apply.",
+   "options": [
+    "Index-time and query-time analysis must produce compatible terms",
+    "Storing positions is needed for phrase queries",
+    "Stemming always improves precision",
+    "Exact-match ID fields should not be run through a full-text analyzer"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Mismatched analysis misses matches, phrases need positions, and tokenizing IDs breaks exact filters. Stemming usually improves recall at some cost to precision (universe/university)."
+  },
+  {
+   "q": "A query to a 100-shard index has p99 of 900 ms though each shard's p99 is 120 ms. The most likely cause:",
+   "options": [
+    "BM25 is too expensive",
+    "Fan-out: the query waits for the slowest of 100 shards, so per-shard tail latency is hit on almost every query",
+    "The translog is too large",
+    "Delta encoding is slow"
+   ],
+   "answer": 1,
+   "why": "With 100 parallel calls, the chance that at least one hits its own p99 is 1 − 0.99^100 ≈ 63%, so the query's p99 is governed by rare per-shard stalls (GC, merges, slow disk). Fixes: fewer shards, replica selection, hedged requests, timeouts with partial results."
+  }
+ ],
+ "recall": [
+  {
+   "q": "What is a postings list?",
+   "a": "<p>For one term: the sorted docIds that contain it, with tf (and optionally positions).</p>"
+  },
+  {
+   "q": "How do you AND postings lists fast?",
+   "a": "<p>Merge sorted lists starting from the shortest, skipping ahead in the longer ones (skip data / galloping).</p>"
+  },
+  {
+   "q": "Two fixes BM25 makes over TF-IDF?",
+   "a": "<p>tf saturation (k1) and document-length normalisation (b).</p>"
+  },
+  {
+   "q": "Lucene segment lifecycle?",
+   "a": "<p>Buffer → refresh → immutable segment → merged with others; deletes are live-docs bits reclaimed at merge.</p>"
+  },
+  {
+   "q": "What gives Elasticsearch durability between commits?",
+   "a": "<p>The per-shard translog (WAL), replayed after a crash.</p>"
+  },
+  {
+   "q": "Doc-partitioned vs term-partitioned?",
+   "a": "<p>Doc: local writes, scatter-gather queries (common). Term: one-term queries hit one shard, but multi-term queries ship postings and hot terms overload shards.</p>"
+  },
+  {
+   "q": "Why is search an index derived from a source of truth?",
+   "a": "<p>So it can lag, be rebuilt and be re-mapped (new index + alias swap) without risking primary data; fed by CDC/Kafka, not dual writes.</p>"
+  },
+  {
+   "q": "Why query-then-fetch?",
+   "a": "<p>Ship only ids and scores from every shard, then fetch full documents for the final top k.</p>"
+  }
+ ]
+}

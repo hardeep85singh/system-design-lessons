@@ -1,0 +1,513 @@
+{
+ "id": "sd-rate-limiter-service-v1",
+ "title": "Design a distributed rate limiter service",
+ "kind": "system-design",
+ "level": "basic",
+ "category": "07-design-problems",
+ "minutes": 60,
+ "learner": "cloud engineer strong in distributed systems, codes Java, preparing for L5/SD3 and building internals knowledge; angle: rate limiting as a shared service, with the shared-state, atomicity, header contract and failure-mode decisions that Stripe, GitHub, Cloudflare and Envoy made",
+ "why": "<p>One API is served by 200 stateless nodes behind a load balancer. A customer is allowed 1,000 requests per minute <i>in total</i>. No single node sees all of that customer's traffic, so no single node can enforce the limit alone. And the check sits on the hot path of every request, so it must add about a millisecond, not ten, and must not take the API down with it when it breaks.</p><p>The algorithm (token bucket, sliding window) is the easy part, covered in its own lesson. This lesson is about making it a <b>service</b>: where the state lives, how updates stay atomic across nodes, what clients are told, and what happens when the limiter itself fails.</p>",
+ "analogy": "<p>A shared quota on a multi-user file system: every write from any client host is charged against one user's quota, kept by the server, not by each client. It breaks down on latency: a file system can check quota during a write that takes milliseconds anyway, while a rate limiter adds its round trip to requests that may take only a few milliseconds in total. That is what pushes real designs toward local caching and approximate counts.</p>",
+ "steps": [
+  {
+   "title": "What is limited, by whom, and where",
+   "body": "<p>A rule has three parts: a <b>key</b> (API key, user id, tenant, IP, or a combination such as tenant + endpoint), a <b>limit</b> (1,000 per minute, burst 100), and an <b>action</b> (reject with 429, queue, or just log in shadow mode).</p><p>Real systems layer several rules: per-IP at the edge against floods, per-API-key for fairness, per-endpoint for expensive calls, and a global load shedder that protects the service when total traffic is too high, whoever sends it.</p><p>Where the check runs:</p><ul><li><b>In the API gateway / edge proxy</b> (Envoy, NGINX, a cloud gateway): one place for all services, rejects before work is done.</li><li><b>As a sidecar or library in each service</b>: can use application context (plan tier, cost of this query).</li><li><b>As a separate rate-limit service</b> the gateway calls over gRPC: central rules, shared counters. This lesson designs that.</li></ul>",
+   "check": {
+    "q": "Which statements are true?",
+    "options": [
+     "Limiting by IP alone is unfair for many users behind one corporate NAT",
+     "A per-endpoint rule lets an expensive search endpoint have a lower limit than a cheap read",
+     "Shadow mode (count but do not reject) is a safe way to roll out a new rule and see who it would block",
+     "Rate limiting replaces the need for load shedding, because each client is already capped",
+     "A limit enforced only inside one backend service protects the gateway in front of it"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "Thousands of users can share one NAT address, so IP-only limits punish them together. Per-endpoint rules match cost. Shadow mode shows impact before enforcement. Per-client caps do not bound the total: 10,000 clients each within their limit can still overload the service, which is why Stripe runs load shedders next to per-user limiters. A limit inside a backend runs after the gateway has already accepted and forwarded the request, so it cannot protect the gateway."
+   }
+  },
+  {
+   "title": "The shared-state problem",
+   "body": "<p>If each of N nodes keeps its own counter and enforces the full limit, a client spread over all nodes gets N times its limit. If each enforces limit/N, uneven load balancing (sticky connections, a few long-lived HTTP/2 connections) blocks clients that are under their real limit.</p><p>Options:</p><ul><li><b>Central store</b> (Redis): every check is one round trip to a shared counter. Exact, about 0.5 to 1 ms added within a zone, and the store is on the hot path.</li><li><b>Local only</b>: no network, but only approximate, and wrong under uneven balancing.</li><li><b>Hybrid</b>: each node keeps local counters and syncs with the store every few hundred milliseconds, or leases a batch of tokens from the central bucket and spends them locally. Much less load on the store, at the cost of briefly overshooting by up to one sync interval of traffic.</li></ul>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n C[\"client: key K, 1000/min\"] --> LB[\"load balancer\"]\n LB --> G1[\"gateway 1\"]\n LB --> G2[\"gateway 2\"]\n LB --> G3[\"gateway 3\"]\n G1 -->|\"check(K, 1)\"| RL[\"rate-limit service\"]\n G2 -->|\"check(K, 1)\"| RL\n G3 -->|\"check(K, 1)\"| RL\n RL -->|\"atomic script\"| R[\"Redis shard owning K\"]\n G1 --> API[\"backend API\"]\n G2 --> API\n G3 --> API"
+   },
+   "check": {
+    "q": "200 gateway nodes, a limit of 1,000/min per key, and each node counts locally and enforces 1,000/min on its own. What is the worst case for one key?",
+    "options": [
+     "1,000 requests per minute, because the limit is the same everywhere",
+     "Up to 200,000 requests per minute if the client's traffic reaches every node",
+     "5 requests per minute, because the limit is divided by the node count",
+     "Exactly 1,000/min as long as the load balancer is round-robin",
+     "It depends on Redis latency"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "Each node knows only its own share, so a client spread across 200 nodes can send 1,000 to each: 200,000 in total. Dividing (1,000 / 200 = 5 per node) is a different design and was not what the nodes do here. Round-robin spreads traffic, which makes the overshoot worse, not better. There is no Redis in a purely local design."
+   }
+  },
+  {
+   "title": "Atomic updates: why a Lua script, not GET then SET",
+   "body": "<p>A token bucket update is read-modify-write: read tokens and last refill time, add refill, subtract cost, write back. If two gateways do this at the same time with separate GET and SET commands, both read the same value and both admit. Under load this is not rare: it is the common case for a busy key.</p><p>Redis runs a Lua script (<code>EVAL</code>/<code>EVALSHA</code>, or a Redis Function) to completion before serving any other command, so the whole read-refill-decide-write is atomic and costs <b>one</b> network round trip. A simpler fixed-window counter can use <code>INCR</code> (atomic by itself) plus <code>EXPIRE</code> on the first hit, but those two must also be combined (in a script or <code>MULTI</code>), or a crash between them leaves a counter that never expires.</p><p>Step through two gateways racing on a key with 1 token left, without atomicity.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "-",
+       "-",
+       1
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {},
+      "state": "cells: [A's view, B's view, Redis tokens]",
+      "note": "Key K has exactly one token left. Two requests for K arrive at gateways A and B at the same moment."
+     },
+     {
+      "cells": [
+       1,
+       "-",
+       1
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "A": 0
+      },
+      "state": "A: GET -> 1",
+      "note": "A reads 1 token."
+     },
+     {
+      "cells": [
+       1,
+       1,
+       1
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "B": 1
+      },
+      "state": "B: GET -> 1",
+      "note": "B reads before A writes, and also sees 1 token."
+     },
+     {
+      "cells": [
+       0,
+       1,
+       0
+      ],
+      "hot": [
+       0,
+       2
+      ],
+      "pointers": {
+       "A": 0
+      },
+      "state": "A: 1 >= 1, admit; SET 0",
+      "note": "A admits its request and writes 0."
+     },
+     {
+      "cells": [
+       0,
+       0,
+       0
+      ],
+      "hot": [
+       1,
+       2
+      ],
+      "pointers": {
+       "B": 1
+      },
+      "state": "B: 1 >= 1, admit; SET 0",
+      "note": "B decided from a stale read: a second request is admitted with no token. With 50 gateways racing, a limit of 1 can let through dozens."
+     },
+     {
+      "cells": [
+       0,
+       "-",
+       0
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {},
+      "state": "with EVAL: script(A) then script(B)",
+      "note": "Inside a script, B's read happens after A's write: B sees 0 and is denied. One round trip each, no lost update."
+     }
+    ]
+   },
+   "check": {
+    "q": "Which ways of updating a shared counter in Redis are safe against this lost update?",
+    "options": [
+     "A Lua script that reads, computes and writes the bucket state",
+     "INCR on a fixed-window key, comparing the returned value with the limit",
+     "GET, compute in the app, then SET",
+     "WATCH the key, then MULTI/EXEC the update, retrying if EXEC aborts",
+     "GET from a replica, then SET on the primary"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "A script runs atomically on the server. INCR is atomic and returns the new count, so each caller sees a distinct value and the one above the limit is rejected. WATCH/MULTI/EXEC is optimistic concurrency: EXEC fails if the key changed, and you retry, which is correct but costs extra round trips under contention. Plain GET then SET is the race in the trace. Reading from a replica adds staleness to the same race."
+   }
+  },
+  {
+   "title": "The contract with clients: 429 and headers",
+   "body": "<p>A rejected request gets <b>429 Too Many Requests</b> (RFC 6585), cheap to produce and with no side effects. Tell the client what to do:</p><ul><li><code>Retry-After: 2</code> (seconds, or an HTTP date): when to try again.</li><li>Quota headers, so well-behaved clients slow down <i>before</i> hitting the wall. The widespread convention is <code>X-RateLimit-Limit</code>, <code>X-RateLimit-Remaining</code>, <code>X-RateLimit-Reset</code> (GitHub sends reset as a UTC epoch second). An IETF HTTPAPI draft standardises <code>RateLimit</code> and <code>RateLimit-Policy</code> fields; it is still a draft, and its field format changed between versions.</li></ul><p>Clients should back off with jitter and honour <code>Retry-After</code>; retrying immediately in a loop turns a limit into a self-inflicted flood. Requests that change state should carry an idempotency key so a retry after a timeout is safe.</p><p>Choose 429 versus 503 deliberately: 429 says <i>you</i> are over your quota; 503 with <code>Retry-After</code> says <i>the service</i> is overloaded (load shedding), whoever you are.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n participant C as Client\n participant G as Gateway\n participant L as Rate-limit service\n participant R as Redis\n C->>G: GET /v1/orders (key K)\n G->>L: ShouldRateLimit(K, hits=1)\n L->>R: EVALSHA token_bucket K\n R-->>L: allowed, remaining 0\n L-->>G: OK, remaining 0, reset 1s\n G-->>C: 200 + RateLimit headers (remaining 0)\n C->>G: GET /v1/orders (key K)\n G->>L: ShouldRateLimit(K, hits=1)\n L->>R: EVALSHA token_bucket K\n R-->>L: denied, retry 1000 ms\n L-->>G: OVER_LIMIT\n G-->>C: 429, Retry-After: 1"
+   },
+   "check": {
+    "q": "Which statements about the response contract are true?",
+    "options": [
+     "Retry-After lets clients wait the right amount instead of guessing",
+     "Returning 500 for rate-limited requests is fine because clients retry anyway",
+     "Remaining-quota headers on successful responses let clients slow down before being rejected",
+     "429 means the client exceeded its quota; 503 means the service as a whole is shedding load",
+     "Clients should retry a 429 immediately to keep latency low"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "Retry-After and remaining-quota headers let clients pace themselves. 429 and 503 tell the client whose problem it is. A 500 says the server failed, which confuses clients, alerts and dashboards, and may trigger aggressive retries. Immediate retry of a 429 just burns more quota and load; back off and honour Retry-After."
+   }
+  },
+  {
+   "title": "Scaling the store, and when the limiter fails",
+   "body": "<ul><li><b>Sharding</b>: one Redis instance handles on the order of 100,000 small script calls a second. Shard by rate-limit key (Redis Cluster's hash slots, or client-side sharding); all state for one key lives on one shard, so the script stays single-key and atomic.</li><li><b>Hot keys</b>: one huge tenant can saturate one shard. Fix with local token leasing (a gateway takes 50 tokens at once and spends them locally) or local pre-aggregation with periodic sync. You give up exactness for that key.</li><li><b>Replicas</b>: do not decide from a replica. It lags the primary, so it can show quota that is already spent (GitHub hit exactly this: rejections that showed full remaining quota).</li><li><b>Clocks</b>: buckets depend on time. Take time from one source per decision (the app passes now, or the script calls Redis <code>TIME</code>) and keep NTP healthy; never mix clocks within one calculation.</li><li><b>Store down or slow</b>: decide <b>fail-open</b> (allow, protects availability, used for most API limits) or <b>fail-closed</b> (deny, protects a fragile or costly resource, e.g. SMS sending or login attempts). Bound the call with a tight timeout (a few ms) and a circuit breaker; fall back to a local, per-node limiter rather than none.</li></ul>",
+   "check": {
+    "q": "Which designs are sound?",
+    "options": [
+     "Fail-open for a general read API, with a local per-node limiter as a backstop while Redis is down",
+     "Fail-closed for login attempts, because unlimited password guessing is worse than a short outage of logins",
+     "Read the bucket from a replica to spread load, then write the decision to the primary",
+     "Put a tenant's per-endpoint buckets in one hash tag so they land on the same Redis Cluster slot when one script must update several of them",
+     "Wait up to 2 seconds for Redis on every request so no decision is ever made without it"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Fail-open with a local backstop keeps the API up and still bounds abuse. For login, denying briefly is safer than allowing brute force. Redis Cluster requires all keys a script touches to be in one slot; a hash tag such as {tenant42} forces that. Reading a lagging replica gives stale decisions (GitHub's bug). A 2-second wait turns a Redis hiccup into an outage of the whole API."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<ul><li><b>Stripe</b> (2017 blog post): four limiters in production. A per-user request rate limiter (token bucket in Redis), a concurrent-requests limiter, and two load shedders: one that reserves fleet capacity for critical requests, and one that sheds lower-priority traffic when workers are saturated. The point: per-user limits and load shedding solve different problems.</li><li><b>GitHub</b> (2021 blog post): moved API rate limiting from Memcached, where cache eviction could reset a client's window early, to sharded Redis (client-side sharding, one primary per cluster plus read replicas). Counting and window setup run in Lua scripts. Two bugs are worth knowing: <code>X-RateLimit-Reset</code> wobbled by a second because it was computed from a Redis TTL plus the app's clock, so they store the reset time explicitly; and replica reads showed stale windows, so the app stopped trusting replica data for decisions and uses TTL only as cleanup.</li><li><b>Cloudflare</b> (2017 blog post): a sliding window approximated from two fixed-window counters (the previous window's count weighted by how much of it still overlaps). Counters live in each data centre's memcached, not in one global store, which is enough because an attacker's traffic for one site mostly arrives at the same nearby data centres. They reported the approximation was wrong for only a tiny fraction of requests in their analysis.</li><li><b>Envoy</b>: a local rate limit filter (token bucket per proxy, no network) and a global mode that calls an external Rate Limit Service over gRPC with <i>descriptors</i> (key-value pairs like <code>remote_address</code> or a header value). The reference service (envoyproxy/ratelimit, in Go) matches descriptors to configured limits and keeps fixed-window counters in Redis.</li></ul>",
+   "check": {
+    "q": "Which statements about these systems are true?",
+    "options": [
+     "Cloudflare's design accepts per-data-centre counts instead of a global count",
+     "GitHub moved off Memcached partly because eviction under memory pressure could wipe active rate-limit state",
+     "Envoy's global rate limiting decides inside the proxy without any network call",
+     "Stripe's load shedders reject traffic based on overall system health, independently of any single user's quota",
+     "Envoy's reference Rate Limit Service keeps its counters in Redis"
+    ],
+    "answer": [
+     0,
+     1,
+     3,
+     4
+    ],
+    "why": "Cloudflare counts per data centre, trading global exactness for no cross-site coordination. GitHub's post names eviction of rate-limit data in a shared Memcached as a problem. Stripe's shedders look at fleet and worker capacity, not per-user counts. The reference Rate Limit Service (envoyproxy/ratelimit) stores its counters in Redis. Envoy's local filter needs no call, but its global mode does call that external service over gRPC, so the third statement is false."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements",
+   "prompt": "<p>Design a rate-limit service used by the API gateway of a large public API. List functional and non-functional requirements, and state the accuracy you will promise.</p>",
+   "hints": [
+    "What keys and rule types must be supported?",
+    "What latency can the limiter add to each request?",
+    "What happens to the API if the limiter is down?"
+   ],
+   "reference": "<p><b>Functional</b>: rules by API key, user, IP, tenant and endpoint, combinable; limits per second/minute/hour with burst; weighted cost per request; shadow mode; dynamic rule updates without deploys; quota headers and Retry-After on responses.</p><p><b>Non-functional</b>: added latency p99 ≤ 2 ms; 1M checks/s at peak; limiter outage must not take the API down (fail-open by default, fail-closed per rule); accuracy: within ~1% for normal keys, may overshoot briefly for very hot keys; rules propagate within 30 s.</p>",
+   "rubric": [
+    "supports multiple key types and weighted cost",
+    "states a latency budget for the check",
+    "chooses fail-open or fail-closed per rule",
+    "states an explicit accuracy promise",
+    "includes shadow mode and dynamic rules"
+   ]
+  },
+  {
+   "title": "Capacity estimate (show the arithmetic)",
+   "prompt": "<p>1M API requests/s at peak, each checked against 2 rules on average; 10M distinct active keys. Size the Redis tier (ops/s, shards, memory) and the network.</p>",
+   "hints": [
+    "Checks per second = requests × rules (or one script call that handles both).",
+    "Assume ~100k script calls/s per Redis primary, and keep 50% headroom.",
+    "State per key: two numbers plus key name and overhead."
+   ],
+   "reference": "<ul><li>Checks: 1M × 2 = <b>2M rule evaluations/s</b>. Batching both rules into one script call (same hash-tagged slot) keeps it at <b>1M calls/s</b>.</li><li>Shards: 1M / 100k = 10 primaries at full load; with 50% headroom → <b>20 primaries</b> (+ replicas for failover only).</li><li>Memory: 10M keys × 2 rules × ~100 B (hash with tokens + timestamp, key name, overhead) ≈ <b>2 GB</b>. Tiny; Redis is CPU-bound here, not memory-bound.</li><li>Network: 1M calls × ~200 B request+response ≈ 200 MB/s across the tier, 10 MB/s per shard.</li><li>Latency: one in-zone round trip ~0.3 to 1 ms, within the 2 ms budget.</li></ul>",
+   "rubric": [
+    "computes checks per second including rule count",
+    "derives shard count with headroom",
+    "estimates memory and notes CPU is the bottleneck",
+    "checks the latency budget"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the service's API, the rule configuration format, and the Redis key and value layout.</p>",
+   "hints": [
+    "Envoy's ShouldRateLimit with descriptors is a good model.",
+    "How do you name keys so one tenant's rules share a slot?",
+    "Token bucket state: what two numbers?"
+   ],
+   "reference": "<ul><li>RPC: <code>ShouldRateLimit(domain, descriptors[], hits) → {code: OK | OVER_LIMIT, statuses[] {limit, remaining, resetSeconds}, retryAfterMs}</code>. The gateway turns it into 429 and headers.</li><li>Rules (YAML, versioned, pushed to all limiter nodes): <code>{domain: api, match: {api_key: *, endpoint: /search}, limit: 100/min, burst: 20, mode: enforce|shadow, failure: open|closed}</code>.</li><li>Redis: key <code>rl:{apikey123}:search</code> (hash tag in braces so all of one key's rules share a slot) → hash <code>{tokens, ts}</code>, with a TTL a bit longer than the time to refill fully, so idle keys disappear.</li></ul><p>Rejected: storing a log of request timestamps per key (sliding log). Exact, but memory grows with traffic: a key at 1,000/min holds 1,000 entries.</p>",
+   "rubric": [
+    "defines a check RPC returning decision, remaining and reset",
+    "rules are configuration with mode and failure policy",
+    "Redis key uses a hash tag to colocate one client's rules",
+    "bucket state is tokens plus timestamp with TTL for cleanup"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Draw the path of one request and of a rule change. Where does the decision happen, and where are rules cached?</p>",
+   "hints": [
+    "Rate-limit service nodes are stateless; Redis holds counters.",
+    "Rules are read far more than changed.",
+    "Could the gateway skip the network for some rules?"
+   ],
+   "reference": "<p>Client → edge (per-IP local limits in each proxy, no network) → gateway → gRPC to a stateless rate-limit service pool (rules cached in memory, refreshed from a config store such as etcd or a Git-backed config service) → one Lua script call to the Redis shard owning the key → decision → gateway returns 429 or forwards to the backend.</p><p>Rule change: commit to config repo → config service → limiter nodes watch and reload (versioned, so all nodes converge within seconds).</p><p>Rejected: embedding the Redis client in every gateway. It works (and is simpler), but spreads rule logic and connection load across hundreds of gateways; a small limiter pool keeps connections to Redis few and rules in one place. Both are valid; say which you pick and why.</p>",
+   "rubric": [
+    "layers cheap local edge limits before the global check",
+    "keeps limiter nodes stateless with rules cached locally",
+    "one atomic script call per decision",
+    "describes how rule changes propagate"
+   ]
+  },
+  {
+   "title": "Deep dive: hot keys and token leasing",
+   "prompt": "<p>One enterprise tenant sends 300,000 requests/s under one key, all landing on one Redis shard that can do ~100k calls/s. Design a fix and state the accuracy you lose.</p>",
+   "hints": [
+    "Can each gateway take many tokens at once?",
+    "How big should a lease be, and what happens to unused tokens?",
+    "Bound the overshoot."
+   ],
+   "reference": "<p><b>Token leasing</b>: each limiter node asks Redis for a batch (say 100 tokens) in one script call and spends them locally; it asks again when the batch runs low. 300k/s ÷ 100 per call = 3,000 calls/s to the shard. </p><p><b>Accuracy</b>: tokens leased but not used by a node are stranded until the lease expires (give leases a short TTL, e.g. 1 s, and return unused tokens on expiry if cheap). Worst-case under-admission is about (nodes × batch) tokens; overshoot is zero because every token still comes from the central bucket.</p><p><b>Adaptive batch</b>: lease size proportional to the node's recent rate for that key, so quiet nodes do not hoard. Apply leasing only to keys above a rate threshold; normal keys keep exact per-request checks.</p><p>Alternative: local counters with periodic sync (Cloudflare-style approximate): simpler, but can overshoot by one sync interval of traffic.</p>",
+   "rubric": [
+    "leases batches of tokens to cut store calls",
+    "computes the reduced call rate",
+    "bounds stranded or overshoot tokens",
+    "applies leasing only to hot keys",
+    "compares with periodic-sync approximation"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>Cover: a Redis shard fails over, Redis is slow, the limiter service is down, clocks skew between limiter nodes, and a bad rule is pushed that blocks a major customer.</p>",
+   "hints": [
+    "What state is lost on failover, and does it matter?",
+    "Timeouts and circuit breakers on the hot path.",
+    "Rule rollout safety: shadow mode and versioning."
+   ],
+   "reference": "<ul><li><b>Failover</b>: async replication can lose the last few updates, giving some keys a little extra quota for one window. Acceptable for rate limiting; not acceptable for billing, which must not rely on these counters.</li><li><b>Redis slow</b>: client timeout of a few ms; circuit breaker opens; fall back to a per-node local token bucket at limit / expected-node-count; apply each rule's fail-open/closed policy.</li><li><b>Limiter service down</b>: the gateway treats it like Redis down (local fallback). The limiter must never be a hard dependency for fail-open rules.</li><li><b>Clock skew</b>: compute refill from one clock per decision (pass now from the limiter node, or use Redis TIME inside the script); clamp negative elapsed time to 0 so a lagging node never removes tokens or gets a huge refill.</li><li><b>Bad rule</b>: rules ship in shadow mode first, with dashboards of would-be rejections per key; versioned config allows instant rollback; alert when a top customer's 429 rate jumps.</li></ul>",
+   "rubric": [
+    "accepts small state loss on failover and says why",
+    "tight timeout, circuit breaker and local fallback",
+    "per-rule fail-open/closed policy",
+    "single time source and clamped elapsed time",
+    "shadow mode and rollback for rule changes"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why is it acceptable for a rate limiter to lose a few seconds of counter state on a Redis failover, when it would not be for a payment ledger?",
+   "rubric": [
+    "rate limits are a protective approximation, not a record of value",
+    "the effect is a brief over-admission, bounded by one window",
+    "ledgers need durable, exact state; limiter counters are cheap to rebuild"
+   ],
+   "model": "<p>A rate limit protects capacity and fairness; letting a client through a few extra requests once in a while harms nobody. The counters are also self-healing: within one window they reflect reality again. A ledger records value, and any lost write is lost money. So the limiter can use async replication, in-memory state and fail-open behaviour, all of which would be wrong for a ledger. This is also why billing must never be derived from rate-limit counters.</p>"
+  },
+  {
+   "q": "What breaks if the gateway calls the rate limiter with a 500 ms timeout and fail-closed for all rules?",
+   "rubric": [
+    "any Redis slowness adds up to 500 ms to every request",
+    "fail-closed turns a limiter outage into a full API outage",
+    "threads or connections pile up during the slowness"
+   ],
+   "model": "<p>A Redis hiccup now adds up to half a second to every request, gateway threads and connections pile up waiting, and if Redis is down, fail-closed rejects every request: the limiter, meant to protect the API, becomes its single point of failure. Use a timeout of a few ms, a circuit breaker, a local fallback limiter, and fail-closed only for the few rules where letting traffic through is dangerous.</p>"
+  },
+  {
+   "q": "When would you not use a central Redis-backed limiter at all?",
+   "rubric": [
+    "edge or DDoS limits where per-node or per-PoP counts suffice",
+    "latency budget too small for a network hop",
+    "limits that are naturally local, such as per-connection or concurrency limits"
+   ],
+   "model": "<p>At the edge against floods, per-proxy or per-data-centre counters (Cloudflare's approach) are enough and need no global store. When the latency budget is sub-millisecond, a local token bucket in the proxy (Envoy's local filter) avoids the hop. Concurrency limits for one node's resources (threads, DB connections) are local by nature. A central store earns its cost when the limit is a business promise per customer across the whole fleet.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Implement the decision path of a rate-limit service node. The <code>Store</code> stands in for Redis: <code>eval(key, script)</code> runs a function on one key's state atomically, like a Lua script, and counts round trips. Implement <code>Limiter.check(key, cost)</code>:</p><ul><li>One atomic <code>eval</code> per request holding a token bucket <code>{tokens, lastRefillMillis}</code>: new keys start full; refill by elapsed time, capped at capacity; take <code>cost</code> only if available (denied requests consume nothing).</li><li>Return remaining tokens, <code>retryAfterMillis</code> when denied, and headers <code>RateLimit-Limit</code>, <code>RateLimit-Remaining</code>, <code>RateLimit-Reset</code>, plus <code>Retry-After</code> (seconds, rounded up) on denial.</li><li>When the store throws, apply the node's policy: fail-open allows, fail-closed denies; both mark the decision degraded.</li></ul><p>Tests run three limiter nodes against one store to show the limit holds globally, and include a small demonstration of the lost update a non-atomic read-modify-write causes.</p>",
+  "filename": "RateLimitService.java",
+  "run": "java RateLimitService.java",
+  "starter": "import java.util.*;\nimport java.util.function.Function;\nimport java.util.function.LongSupplier;\n\npublic class RateLimitService {\n\n    public static void main(String[] args) {\n        int failed = 0;\n\n        failed += check(\"first request allowed, headers set\", () -> {\n            Env e = new Env(5, 1.0);\n            Decision d = e.node().check(\"user:1\", 1);\n            return d.allowed() && d.remaining() == 4\n                && d.headers().get(\"RateLimit-Limit\").equals(\"5\")\n                && d.headers().get(\"RateLimit-Remaining\").equals(\"4\")\n                && !d.headers().containsKey(\"Retry-After\");\n        });\n        failed += check(\"burst up to capacity, then 429 with Retry-After\", () -> {\n            Env e = new Env(5, 1.0);\n            Limiter n = e.node();\n            for (int i = 0; i < 5; i++) if (!n.check(\"k\", 1).allowed()) return false;\n            Decision d = n.check(\"k\", 1);\n            return !d.allowed() && d.remaining() == 0 && d.retryAfterMillis() == 1000\n                && d.headers().get(\"Retry-After\").equals(\"1\");\n        });\n        failed += check(\"refill over time (2.5 s at 1/s)\", () -> {\n            Env e = new Env(5, 1.0);\n            Limiter n = e.node();\n            for (int i = 0; i < 5; i++) n.check(\"k\", 1);\n            e.now += 2500;\n            boolean a = n.check(\"k\", 1).allowed(), b = n.check(\"k\", 1).allowed();\n            Decision c = n.check(\"k\", 1);\n            return a && b && !c.allowed() && c.retryAfterMillis() == 500 && c.headers().get(\"Retry-After\").equals(\"1\");\n        });\n        failed += check(\"idle bucket never exceeds capacity\", () -> {\n            Env e = new Env(5, 1.0);\n            Limiter n = e.node();\n            n.check(\"k\", 1);\n            e.now += 1_000_000;\n            int ok = 0;\n            for (int i = 0; i < 10; i++) if (n.check(\"k\", 1).allowed()) ok++;\n            return ok == 5;\n        });\n        failed += check(\"keys are independent\", () -> {\n            Env e = new Env(1, 1.0);\n            Limiter n = e.node();\n            return n.check(\"a\", 1).allowed() && !n.check(\"a\", 1).allowed() && n.check(\"b\", 1).allowed();\n        });\n        failed += check(\"weighted cost; cost above capacity rejected\", () -> {\n            Env e = new Env(10, 1.0);\n            Limiter n = e.node();\n            boolean a = n.check(\"k\", 7).allowed();\n            Decision b = n.check(\"k\", 7);             // 3 left, needs 4 more -> 4 s\n            boolean bad = false;\n            try { n.check(\"k\", 11); } catch (IllegalArgumentException x) { bad = true; }\n            return a && !b.allowed() && b.retryAfterMillis() == 4000 && b.remaining() == 3 && bad;\n        });\n        failed += check(\"denied request does not consume tokens\", () -> {\n            Env e = new Env(2, 1.0);\n            Limiter n = e.node();\n            n.check(\"k\", 2);\n            for (int i = 0; i < 5; i++) n.check(\"k\", 1);   // all denied\n            e.now += 1000;\n            return n.check(\"k\", 1).allowed();\n        });\n        failed += check(\"three nodes sharing the store admit exactly capacity\", () -> {\n            Env e = new Env(10, 1.0);\n            Limiter[] nodes = {e.node(), e.node(), e.node()};\n            int ok = 0;\n            for (int i = 0; i < 30; i++) if (nodes[i % 3].check(\"tenant:9\", 1).allowed()) ok++;\n            return ok == 10;\n        });\n        failed += check(\"demo: non-atomic read-modify-write over-admits\", () -> {\n            // Two nodes both read tokens = 1, both decide 'allow', both write 0. Two admitted, one allowed.\n            Map<String, double[]> kv = new HashMap<>();\n            kv.put(\"k\", new double[]{1, 0});\n            double r1 = kv.get(\"k\")[0], r2 = kv.get(\"k\")[0];\n            boolean a1 = r1 >= 1, a2 = r2 >= 1;\n            kv.put(\"k\", new double[]{r1 - 1, 0}); kv.put(\"k\", new double[]{r2 - 1, 0});\n            return a1 && a2;   // this is the bug the atomic eval prevents\n        });\n        failed += check(\"store down: fail-open allows, fail-closed denies\", () -> {\n            Env e = new Env(5, 1.0);\n            e.store.down = true;\n            Decision open = new Limiter(e.store, () -> e.now, 5, 1.0, true).check(\"k\", 1);\n            Decision closed = new Limiter(e.store, () -> e.now, 5, 1.0, false).check(\"k\", 1);\n            return open.allowed() && open.degraded() && !closed.allowed() && closed.degraded();\n        });\n        failed += check(\"one store round trip per check\", () -> {\n            Env e = new Env(5, 1.0);\n            Limiter n = e.node();\n            for (int i = 0; i < 8; i++) n.check(\"k\", 1);\n            return e.store.calls == 8;\n        });\n        failed += check(\"large: 10,000 requests over 10 s from 3 nodes at 100/s\", () -> {\n            Env e = new Env(100, 100.0);\n            Limiter[] nodes = {e.node(), e.node(), e.node()};\n            int ok = 0;\n            for (int t = 0; t < 10_000; t++) {\n                e.now = t;\n                if (nodes[t % 3].check(\"api\", 1).allowed()) ok++;\n            }\n            return ok >= 1098 && ok <= 1100;   // 100 burst + ~999.9 refilled\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static class Env {\n        long now = 0;\n        final Store store = new Store();\n        final long capacity; final double rate;\n        Env(long capacity, double rate) { this.capacity = capacity; this.rate = rate; }\n        Limiter node() { return new Limiter(store, () -> now, capacity, rate, true); }\n    }\n\n    interface Case { boolean run(); }\n\n    static int check(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n\n    // ---------------------------------------------------------------\n    // Stand-in for Redis: eval() runs a function on one key's state atomically, like a Lua script\n    // (Redis runs a script to completion before serving any other command).\n    static class Store {\n        final Map<String, double[]> data = new HashMap<>();   // key -> {tokens, lastRefillMillis}\n        boolean down;\n        int calls;\n\n        synchronized <T> T eval(String key, Function<double[], T> script) {\n            calls++;\n            if (down) throw new IllegalStateException(\"store unavailable\");\n            double[] s = data.computeIfAbsent(key, k -> new double[]{Double.NaN, 0});   // NaN = no bucket yet\n            return script.apply(s);\n        }\n    }\n\n    record Decision(boolean allowed, long remaining, long retryAfterMillis, boolean degraded,\n                    Map<String, String> headers) {}\n\n    // ---------------------------------------------------------------\n    // Token bucket per key, state in the shared store, updated in one atomic eval per request.\n    static class Limiter {\n        final Store store;\n        final LongSupplier clock;\n        final long capacity;\n        final double ratePerSec;\n        final boolean failOpen;\n\n        Limiter(Store store, LongSupplier clock, long capacity, double ratePerSec, boolean failOpen) {\n            this.store = store; this.clock = clock; this.capacity = capacity;\n            this.ratePerSec = ratePerSec; this.failOpen = failOpen;\n        }\n\n        Decision check(String key, long cost) {\n            if (cost < 1 || cost > capacity) throw new IllegalArgumentException(\"cost out of range\");\n            // TODO 1: one atomic store.eval(key, s -> ...) per request. State s = {tokens, lastRefillMillis};\n            //         s[0] is NaN for a new key (start full). Refill by elapsed * ratePerSec / 1000, cap at\n            //         capacity, take `cost` if available, write both fields back, return {allowed ? 1 : 0, tokens}.\n            // TODO 2: if the store throws IllegalStateException (down): failOpen -> allow, else deny;\n            //         mark the decision degraded.\n            // TODO 3: remaining = floor(tokens); retryAfterMillis = ceil((cost - tokens) / rate * 1000) when denied;\n            //         headers RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset (s until full) and,\n            //         when denied, Retry-After in whole seconds (rounded up).\n            return new Decision(false, 0, 0, false, new LinkedHashMap<>());\n        }\n    }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.Function;\nimport java.util.function.LongSupplier;\n\npublic class RateLimitService {\n\n    public static void main(String[] args) {\n        int failed = 0;\n\n        failed += check(\"first request allowed, headers set\", () -> {\n            Env e = new Env(5, 1.0);\n            Decision d = e.node().check(\"user:1\", 1);\n            return d.allowed() && d.remaining() == 4\n                && d.headers().get(\"RateLimit-Limit\").equals(\"5\")\n                && d.headers().get(\"RateLimit-Remaining\").equals(\"4\")\n                && !d.headers().containsKey(\"Retry-After\");\n        });\n        failed += check(\"burst up to capacity, then 429 with Retry-After\", () -> {\n            Env e = new Env(5, 1.0);\n            Limiter n = e.node();\n            for (int i = 0; i < 5; i++) if (!n.check(\"k\", 1).allowed()) return false;\n            Decision d = n.check(\"k\", 1);\n            return !d.allowed() && d.remaining() == 0 && d.retryAfterMillis() == 1000\n                && d.headers().get(\"Retry-After\").equals(\"1\");\n        });\n        failed += check(\"refill over time (2.5 s at 1/s)\", () -> {\n            Env e = new Env(5, 1.0);\n            Limiter n = e.node();\n            for (int i = 0; i < 5; i++) n.check(\"k\", 1);\n            e.now += 2500;\n            boolean a = n.check(\"k\", 1).allowed(), b = n.check(\"k\", 1).allowed();\n            Decision c = n.check(\"k\", 1);\n            return a && b && !c.allowed() && c.retryAfterMillis() == 500 && c.headers().get(\"Retry-After\").equals(\"1\");\n        });\n        failed += check(\"idle bucket never exceeds capacity\", () -> {\n            Env e = new Env(5, 1.0);\n            Limiter n = e.node();\n            n.check(\"k\", 1);\n            e.now += 1_000_000;\n            int ok = 0;\n            for (int i = 0; i < 10; i++) if (n.check(\"k\", 1).allowed()) ok++;\n            return ok == 5;\n        });\n        failed += check(\"keys are independent\", () -> {\n            Env e = new Env(1, 1.0);\n            Limiter n = e.node();\n            return n.check(\"a\", 1).allowed() && !n.check(\"a\", 1).allowed() && n.check(\"b\", 1).allowed();\n        });\n        failed += check(\"weighted cost; cost above capacity rejected\", () -> {\n            Env e = new Env(10, 1.0);\n            Limiter n = e.node();\n            boolean a = n.check(\"k\", 7).allowed();\n            Decision b = n.check(\"k\", 7);             // 3 left, needs 4 more -> 4 s\n            boolean bad = false;\n            try { n.check(\"k\", 11); } catch (IllegalArgumentException x) { bad = true; }\n            return a && !b.allowed() && b.retryAfterMillis() == 4000 && b.remaining() == 3 && bad;\n        });\n        failed += check(\"denied request does not consume tokens\", () -> {\n            Env e = new Env(2, 1.0);\n            Limiter n = e.node();\n            n.check(\"k\", 2);\n            for (int i = 0; i < 5; i++) n.check(\"k\", 1);   // all denied\n            e.now += 1000;\n            return n.check(\"k\", 1).allowed();\n        });\n        failed += check(\"three nodes sharing the store admit exactly capacity\", () -> {\n            Env e = new Env(10, 1.0);\n            Limiter[] nodes = {e.node(), e.node(), e.node()};\n            int ok = 0;\n            for (int i = 0; i < 30; i++) if (nodes[i % 3].check(\"tenant:9\", 1).allowed()) ok++;\n            return ok == 10;\n        });\n        failed += check(\"demo: non-atomic read-modify-write over-admits\", () -> {\n            // Two nodes both read tokens = 1, both decide 'allow', both write 0. Two admitted, one allowed.\n            Map<String, double[]> kv = new HashMap<>();\n            kv.put(\"k\", new double[]{1, 0});\n            double r1 = kv.get(\"k\")[0], r2 = kv.get(\"k\")[0];\n            boolean a1 = r1 >= 1, a2 = r2 >= 1;\n            kv.put(\"k\", new double[]{r1 - 1, 0}); kv.put(\"k\", new double[]{r2 - 1, 0});\n            return a1 && a2;   // this is the bug the atomic eval prevents\n        });\n        failed += check(\"store down: fail-open allows, fail-closed denies\", () -> {\n            Env e = new Env(5, 1.0);\n            e.store.down = true;\n            Decision open = new Limiter(e.store, () -> e.now, 5, 1.0, true).check(\"k\", 1);\n            Decision closed = new Limiter(e.store, () -> e.now, 5, 1.0, false).check(\"k\", 1);\n            return open.allowed() && open.degraded() && !closed.allowed() && closed.degraded();\n        });\n        failed += check(\"one store round trip per check\", () -> {\n            Env e = new Env(5, 1.0);\n            Limiter n = e.node();\n            for (int i = 0; i < 8; i++) n.check(\"k\", 1);\n            return e.store.calls == 8;\n        });\n        failed += check(\"large: 10,000 requests over 10 s from 3 nodes at 100/s\", () -> {\n            Env e = new Env(100, 100.0);\n            Limiter[] nodes = {e.node(), e.node(), e.node()};\n            int ok = 0;\n            for (int t = 0; t < 10_000; t++) {\n                e.now = t;\n                if (nodes[t % 3].check(\"api\", 1).allowed()) ok++;\n            }\n            return ok >= 1098 && ok <= 1100;   // 100 burst + ~999.9 refilled\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static class Env {\n        long now = 0;\n        final Store store = new Store();\n        final long capacity; final double rate;\n        Env(long capacity, double rate) { this.capacity = capacity; this.rate = rate; }\n        Limiter node() { return new Limiter(store, () -> now, capacity, rate, true); }\n    }\n\n    interface Case { boolean run(); }\n\n    static int check(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n\n    // ---------------------------------------------------------------\n    // Stand-in for Redis: eval() runs a function on one key's state atomically, like a Lua script\n    // (Redis runs a script to completion before serving any other command).\n    static class Store {\n        final Map<String, double[]> data = new HashMap<>();   // key -> {tokens, lastRefillMillis}\n        boolean down;\n        int calls;\n\n        synchronized <T> T eval(String key, Function<double[], T> script) {\n            calls++;\n            if (down) throw new IllegalStateException(\"store unavailable\");\n            double[] s = data.computeIfAbsent(key, k -> new double[]{Double.NaN, 0});   // NaN = no bucket yet\n            return script.apply(s);\n        }\n    }\n\n    record Decision(boolean allowed, long remaining, long retryAfterMillis, boolean degraded,\n                    Map<String, String> headers) {}\n\n    // ---------------------------------------------------------------\n    // Token bucket per key, state in the shared store, updated in one atomic eval per request.\n    static class Limiter {\n        final Store store;\n        final LongSupplier clock;\n        final long capacity;\n        final double ratePerSec;\n        final boolean failOpen;\n\n        Limiter(Store store, LongSupplier clock, long capacity, double ratePerSec, boolean failOpen) {\n            this.store = store; this.clock = clock; this.capacity = capacity;\n            this.ratePerSec = ratePerSec; this.failOpen = failOpen;\n        }\n\n        Decision check(String key, long cost) {\n            if (cost < 1 || cost > capacity) throw new IllegalArgumentException(\"cost out of range\");\n            long now = clock.getAsLong();\n            double[] result;\n            try {\n                // The whole read-refill-decide-write runs inside one atomic eval.\n                result = store.eval(key, s -> {\n                    double tokens = Double.isNaN(s[0]) ? capacity : s[0];\n                    double elapsed = Math.max(0, now - s[1]);\n                    if (!Double.isNaN(s[0])) tokens = Math.min(capacity, tokens + elapsed * ratePerSec / 1000.0);\n                    boolean ok = tokens >= cost;\n                    if (ok) tokens -= cost;\n                    s[0] = tokens;\n                    s[1] = now;\n                    return new double[]{ok ? 1 : 0, tokens};\n                });\n            } catch (IllegalStateException down) {\n                Map<String, String> h = new LinkedHashMap<>();\n                h.put(\"RateLimit-Limit\", String.valueOf(capacity));\n                if (!failOpen) h.put(\"Retry-After\", \"1\");\n                return new Decision(failOpen, failOpen ? capacity : 0, failOpen ? 0 : 1000, true, h);\n            }\n            boolean ok = result[0] == 1;\n            double tokens = result[1];\n            long remaining = (long) Math.floor(tokens);\n            long retry = ok ? 0 : (long) Math.ceil((cost - tokens) / ratePerSec * 1000.0);\n            long resetSec = (long) Math.ceil((capacity - tokens) / ratePerSec);   // until full again\n\n            Map<String, String> h = new LinkedHashMap<>();\n            h.put(\"RateLimit-Limit\", String.valueOf(capacity));\n            h.put(\"RateLimit-Remaining\", String.valueOf(remaining));\n            h.put(\"RateLimit-Reset\", String.valueOf(resetSec));\n            if (!ok) h.put(\"Retry-After\", String.valueOf((retry + 999) / 1000));\n            return new Decision(ok, remaining, retry, false, h);\n        }\n    }\n}\n",
+  "rubric": [
+   "exactly one atomic store call per check",
+   "new keys start with a full bucket and idle buckets cap at capacity",
+   "denied requests do not consume tokens",
+   "Retry-After computed from the token deficit and rounded up to seconds",
+   "global limit holds across multiple nodes sharing the store",
+   "fail-open and fail-closed both supported and flagged as degraded"
+  ]
+ },
+ "test": [
+  {
+   "q": "50 gateways each enforce a 600/min limit locally for the same API key. A client spreads requests evenly. What can it reach?",
+   "options": [
+    "600/min",
+    "12/min",
+    "30,000/min",
+    "It depends on the token bucket size only"
+   ],
+   "answer": 2,
+   "why": "Each gateway allows 600 independently: 50 × 600 = 30,000/min."
+  },
+  {
+   "q": "Why run the token bucket update as a Redis Lua script?",
+   "options": [
+    "Lua is faster than Java",
+    "The script runs atomically on the server, so read-refill-decide-write cannot interleave with another client, in one round trip",
+    "Scripts are replicated synchronously",
+    "Scripts bypass memory limits"
+   ],
+   "answer": 1,
+   "why": "Redis executes the script to completion before other commands, preventing lost updates, and it costs one round trip."
+  },
+  {
+   "q": "Bucket capacity 10, refill 2 tokens/s, currently 0.5 tokens. A request with cost 3 arrives. What Retry-After (seconds) should be sent?",
+   "options": [
+    "1",
+    "2",
+    "3",
+    "5"
+   ],
+   "answer": 1,
+   "why": "Deficit 2.5 tokens ÷ 2 per second = 1.25 s, rounded up to 2 s."
+  },
+  {
+   "q": "Which policy fits a rule limiting SMS verification codes sent per phone number, when Redis is unreachable?",
+   "options": [
+    "Fail-open: availability first",
+    "Fail-closed: each SMS costs money and can be abused",
+    "Ignore the rule permanently",
+    "Retry Redis for 30 s on each request"
+   ],
+   "answer": 1,
+   "why": "Letting unlimited SMS through costs money and enables abuse; a short denial is the lesser harm."
+  },
+  {
+   "q": "Why should a limiter not make decisions from a Redis read replica?",
+   "options": [
+    "Replicas cannot run scripts at all",
+    "Replicas lag the primary, so they can show quota that was already spent",
+    "Replicas use a different hash function",
+    "Replicas are slower than primaries"
+   ],
+   "answer": 1,
+   "why": "Asynchronous replication means a replica can be behind; GitHub saw rejected responses that still showed full remaining quota for this reason."
+  },
+  {
+   "q": "Which status code tells a client it exceeded its own quota?",
+   "options": [
+    "503",
+    "429",
+    "403",
+    "500"
+   ],
+   "answer": 1,
+   "why": "429 Too Many Requests (RFC 6585). 503 signals the service itself is overloaded."
+  },
+  {
+   "q": "In Redis Cluster, a script must update a tenant's per-minute and per-hour buckets together. What makes that possible?",
+   "options": [
+    "Nothing; scripts can touch keys on any node",
+    "Put a hash tag such as {tenant42} in both key names so they map to one slot",
+    "Use MULTI across nodes",
+    "Store both on replicas"
+   ],
+   "answer": 1,
+   "why": "Cluster scripts may only touch keys in one hash slot; a shared hash tag forces both keys into the same slot."
+  },
+  {
+   "q": "Which statements about token leasing for a hot key are true? Select all that apply.",
+   "options": [
+    "It cuts store calls by about the lease size",
+    "Tokens leased by a node but unused are stranded until the lease ends",
+    "It can admit more than the global limit, since tokens are created locally",
+    "It suits keys whose rate is too high for one shard"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Each lease call grants many tokens, so calls drop roughly by the batch size; unused tokens are stranded, causing slight under-admission. Every token still comes from the central bucket, so leasing does not create extra tokens."
+  },
+  {
+   "q": "Cloudflare's 2017 rate limiter approximates a sliding window. What does it store per key?",
+   "options": [
+    "Every request timestamp",
+    "Two counters: the current and the previous fixed window",
+    "A token bucket",
+    "Nothing; it samples requests"
+   ],
+   "answer": 1,
+   "why": "It weights the previous window's count by its remaining overlap and adds the current count, which needs only two counters."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Why can't each node enforce the full limit locally?",
+   "a": "<p>Each node sees only its share; a client spread over N nodes gets up to N × the limit.</p>"
+  },
+  {
+   "q": "How do you make the bucket update atomic in Redis?",
+   "a": "<p>A Lua script (EVAL/EVALSHA) or Redis Function: read, refill, decide and write in one atomic server-side step and one round trip. INCR alone works for fixed windows.</p>"
+  },
+  {
+   "q": "Which headers go with a 429?",
+   "a": "<p>Retry-After, plus quota headers (X-RateLimit-Limit/Remaining/Reset by convention; IETF draft RateLimit and RateLimit-Policy).</p>"
+  },
+  {
+   "q": "Fail-open vs fail-closed?",
+   "a": "<p>Open: allow when the limiter is down (availability; most API limits). Closed: deny (costly or dangerous actions like SMS, logins).</p>"
+  },
+  {
+   "q": "How do you handle a hot key that saturates one shard?",
+   "a": "<p>Token leasing (batches spent locally) or local counting with periodic sync, accepting small inaccuracy.</p>"
+  },
+  {
+   "q": "Two GitHub lessons from moving its rate limiter to Redis?",
+   "a": "<p>Store the reset time explicitly instead of deriving it from TTL plus the app clock; do not trust replica reads for decisions.</p>"
+  },
+  {
+   "q": "Envoy's two rate-limit modes?",
+   "a": "<p>Local token bucket in each proxy (no network) and global via an external Rate Limit Service over gRPC with descriptors, backed by Redis.</p>"
+  }
+ ]
+}

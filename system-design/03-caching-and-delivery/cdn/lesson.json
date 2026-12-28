@@ -1,0 +1,456 @@
+{
+ "id": "sd-cdn-v1",
+ "title": "CDNs: edge caching, cache keys, purge and anycast",
+ "kind": "system-design",
+ "level": "basic",
+ "category": "03-caching-and-delivery",
+ "minutes": 50,
+ "learner": "cloud engineer on a MapR team, strong in distributed storage and networking basics, codes Java; angle: a CDN as a geographically distributed, read-mostly cache hierarchy, and how Cloudflare, Akamai, Fastly and Netflix Open Connect route, key, fill and purge it",
+ "why": "<p>Light in fiber covers about 200 km per millisecond. A user in Sydney fetching from a server in Virginia (about 16,000 km) pays at least 80 ms one way (160 ms round trip) before any queueing. The TCP handshake, the TLS 1.3 handshake and the request itself take three round trips: roughly half a second before the first byte. A page with 100 objects multiplies that. Meanwhile every byte leaves your origin, so a viral video or a sale-day homepage saturates your uplink and your servers.</p><p>A CDN puts caches close to users so most requests end at a nearby edge: lower latency, less origin load, and absorption of traffic spikes and DDoS. The design questions are the same as any cache (what to key on, how long to keep, how to invalidate) plus one new one: <b>how does a user reach the right edge?</b></p>",
+ "analogy": "<p>A CDN is like the read path of a distributed file system with client-side caching, spread across the planet: the origin is the file server, the edges are client caches, and the origin shield is a regional caching gateway. It breaks down in two places: edges serve millions of unrelated users rather than one client, so a cache key must capture everything that changes the response (encoding, language, device); and there is no callback when the origin changes, so freshness comes from TTLs and explicit purges.</p>",
+ "steps": [
+  {
+   "title": "The path of a CDN request",
+   "body": "<p>The user's DNS lookup for <code>static.shop.com</code> resolves (often via a CNAME to the CDN) to an edge address. The edge checks its cache; on a miss it asks a parent tier or an <b>origin shield</b>, and only on a miss there does it go to the origin. The response flows back and is stored at each tier it passes, subject to its <code>Cache-Control</code> headers.</p><p>Why tiers? An object requested once in each of 300 edge locations would cause 300 origin fetches without a shield, and 1 with it. The shield turns many edge misses into one origin miss and is a natural place to collapse concurrent requests for the same object.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  U1[User Sydney] --> E1[Edge SYD]\n  U2[User Tokyo] --> E2[Edge NRT]\n  U3[User Paris] --> E3[Edge CDG]\n  E1 -- miss --> S[\"Origin shield (tier 2)\"]\n  E2 -- miss --> S\n  E3 -- miss --> S\n  S -- miss --> O[(Origin)]"
+   },
+   "check": {
+    "q": "An image is requested for the first time from 200 edge locations within one minute. Which are true with an origin shield that collapses concurrent requests?",
+    "options": [
+     "The origin serves the image about once",
+     "Each edge still has one miss",
+     "The origin serves it 200 times, but faster",
+     "Users at all 200 edges get it at edge latency even on their first request",
+     "Adding the shield adds one extra hop to every miss at the edge"
+    ],
+    "answer": [
+     0,
+     1,
+     4
+    ],
+    "why": "Each edge misses once (option 1) and goes to the shield, which fetches from the origin once and serves the rest (option 0). The shield is an extra hop on an edge miss (option 4), a cost worth paying for the hit ratio. Option 2 describes no shield. First requests still pay the miss path, so option 3 is false."
+   }
+  },
+  {
+   "title": "Getting the user to a nearby edge: DNS steering and anycast",
+   "body": "<p><b>DNS-based steering</b> (Akamai's classic mapping system, and Route 53-style latency routing): the CDN's authoritative DNS answers with the IP of a good edge for the requester. It sees the recursive resolver's address, not the user's, which is why the EDNS Client Subnet extension exists. Steering is precise and can account for load, but answers are cached for the DNS TTL, so shifting traffic takes that long.</p><p><b>Anycast</b> (Cloudflare announces the same IP prefixes from every data center; many DNS root servers do too): BGP delivers packets to the topologically nearest announcement. Failover is fast (withdraw the route) and a DDoS is spread over every location. The catch: BGP's \"nearest\" is about AS paths and policy, not latency, so a user can land on a distant site; and if routes change mid-connection, TCP packets can arrive at a site with no state for that connection. In practice flows are short and routes are stable, and operators add load-balancing and connection-forwarding layers.</p>",
+   "check": {
+    "q": "Which statements about anycast-based CDNs are true?",
+    "options": [
+     "All locations announce the same IP prefix, and BGP picks the route",
+     "BGP always delivers to the lowest-latency location",
+     "A volumetric DDoS is naturally spread across many locations",
+     "Taking a location offline is done by withdrawing its route announcement",
+     "Anycast needs the user's IP in a DNS extension to work"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "Same prefix everywhere (option 0), attack traffic lands at whichever site each source routes to (option 2), and withdrawal drains a site (option 3). BGP optimizes policy and AS-path length, not measured latency (option 1). EDNS Client Subnet is a DNS-steering concern; anycast routing happens in the network (option 4)."
+   }
+  },
+  {
+   "title": "The cache key decides your hit ratio",
+   "body": "<p>By default the key is roughly the host plus the full URL. Every irrelevant difference splits the cache: <code>?utm_source=mail</code> versus <code>?utm_source=ad</code>, or <code>?a=1&amp;b=2</code> versus <code>?b=2&amp;a=1</code>, become separate objects, each needing its own origin fetch. Normalize: lowercase the host, sort query parameters, drop tracking parameters.</p><p>The opposite error is worse: leaving out something that changes the response. If the origin returns gzip or brotli depending on <code>Accept-Encoding</code> and the key ignores it, a client that cannot decode brotli receives it. The origin declares such dependencies with the <code>Vary</code> header, and the cache adds those request headers to the key. <code>Vary: User-Agent</code> is the classic mistake: there are thousands of distinct user-agent strings, so the hit ratio collapses. Normalize instead (map user agents to a device class, encodings to br, gzip or identity) and vary on the normalized value.</p><p>Trace the key built by this lesson's lab:</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "https://WWW.Shop.com",
+       "/Img/A.png",
+       "b=2&utm_source=x&a=1"
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "host": 0
+      },
+      "state": "key = www.shop.com",
+      "note": "Host names are case-insensitive: lowercase. The scheme is dropped here (assume the CDN serves one scheme)."
+     },
+     {
+      "cells": [
+       "https://WWW.Shop.com",
+       "/Img/A.png",
+       "b=2&utm_source=x&a=1"
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "path": 1
+      },
+      "state": "key = www.shop.com/Img/A.png",
+      "note": "Paths can be case-sensitive at the origin, so keep the case."
+     },
+     {
+      "cells": [
+       "https://WWW.Shop.com",
+       "/Img/A.png",
+       "b=2&utm_source=x&a=1"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "query": 2
+      },
+      "state": "params = [b=2, a=1] after dropping utm_source\nsorted = [a=1, b=2]",
+      "note": "Drop tracking parameters that do not change the response; sort the rest."
+     },
+     {
+      "cells": [
+       "https://WWW.Shop.com",
+       "/Img/A.png",
+       "a=1&b=2"
+      ],
+      "hot": [
+       0,
+       1,
+       2
+      ],
+      "pointers": {},
+      "state": "key = www.shop.com/Img/A.png?a=1&b=2|accept-encoding=br",
+      "note": "Append the normalized value of each Vary header. Two requests that differ only in tracking or parameter order now share one object."
+     }
+    ]
+   },
+   "check": {
+    "q": "An origin serves HTML that differs by logged-in user (a greeting with the name) and sends Cache-Control: max-age=300 with no Vary. What happens at a shared CDN?",
+    "options": [
+     "Users may see another user's name: the first user's page is cached for everyone",
+     "The CDN automatically keys by cookie, so it is safe",
+     "The response should be marked private (or no-store) so shared caches do not keep it",
+     "Adding Vary: Cookie is a fix that keeps the hit ratio high",
+     "A common fix is to cache the shared page shell and fetch personalized parts separately"
+    ],
+    "answer": [
+     0,
+     2,
+     4
+    ],
+    "why": "Without a key on identity, the first response is served to everyone (option 0): a real class of privacy incident. Mark per-user responses private (option 2) and split personalized fragments from the cacheable shell (option 4, edge-side includes or client-side fetches). CDNs do not key on cookies by default (option 1). Vary: Cookie is correct but makes every user's cookie a separate key, so the hit ratio falls to nearly zero (option 3 is false)."
+   }
+  },
+  {
+   "title": "Freshness, revalidation and purge",
+   "body": "<p><b>TTL from headers:</b> shared caches use <code>s-maxage</code> if present, else <code>max-age</code>; <code>private</code> and <code>no-store</code> forbid storing. <b>Revalidation:</b> once stale, the edge can send a conditional request (<code>If-None-Match</code> with the ETag); a <code>304 Not Modified</code> refreshes the TTL without resending the body. <b>stale-while-revalidate</b> serves the stale copy immediately while one background request refreshes it; <b>stale-if-error</b> keeps serving when the origin is down.</p><p><b>Versioned URLs</b> are the best invalidation: <code>app.3f9a1c.js</code> with a one-year TTL and <code>immutable</code>. A deploy changes the HTML to point at the new name, so nothing needs purging except the HTML, which has a short TTL.</p><p><b>Purge</b> when you cannot version: by URL, by prefix, or by <b>surrogate key</b> (Fastly's term; Cloudflare calls them cache tags). The origin tags each response, for example <code>Surrogate-Key: product-42 catalog</code>, and one API call removes every object with that tag across all locations: the product page, its JSON, its thumbnails. Purge fans out to every location, so it is fast but not atomic; for a moment some edges have the new object and some the old.</p>",
+   "check": {
+    "q": "You deploy a new JavaScript bundle. Which approach makes every user get the new code soonest, without a purge?",
+    "options": [
+     "Keep the name app.js and lower its TTL to 60 s",
+     "Rename to a content-hashed name, cache it for a year, and give the HTML that references it a short TTL",
+     "Set Cache-Control: no-store on app.js",
+     "Keep the name and send Vary: Version",
+     "Ask users to clear their browser cache"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "Content-hashed names never need invalidation: a new name is a new object, and only the short-TTL HTML must refresh. A 60 s TTL (option 0) still serves old code for up to a minute at the edge and longer in browsers that cached it earlier, and costs constant revalidation. no-store (option 2) kills caching. Vary on a header that clients never send (option 3) does nothing useful. Option 4 is not a design."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<ul><li><b>Akamai</b>: the original large CDN (late 1990s), with servers placed deep inside ISP networks and a DNS-based mapping system that picks a server for each resolver from measured network conditions and load.</li><li><b>Cloudflare</b>: anycast for both DNS and HTTP from every data center, so each location can serve any customer. Tiered Cache picks upper-tier data centers that collapse misses before the origin. Cache keys are configurable (query string handling, headers, device type).</li><li><b>Fastly</b>: started on Varnish; customers program caching logic in VCL or at the edge in WebAssembly (Compute). Surrogate-key purge was a design centrepiece: it is meant to complete globally in a very short time, which lets customers cache dynamic content such as news pages and API responses and purge on change. Shielding designates one POP as the origin's shield.</li><li><b>Netflix Open Connect</b>: a push model. Netflix places its own appliances (OCAs) in ISPs and exchange points and fills them during off-peak hours with the titles it predicts will be watched there. The steering service then directs each client to an OCA that has the file. The control plane runs in AWS; the bytes come from the appliances.</li><li><b>Large-object handling</b>: video is split into segments (HLS or DASH), each a normal cacheable object; large downloads use range requests, and CDNs cache in chunks so one partial request does not force fetching a multi-gigabyte file.</li></ul><p>Pull versus push: pull (fill on miss) is the default because it caches only what is requested. Push (pre-position) pays off when the catalog is known, objects are large and the demand peak is predictable, which is exactly Netflix's case.</p>",
+   "check": {
+    "q": "Which workloads favour push (pre-positioning) over pull?",
+    "options": [
+     "A video catalog whose evening viewing is predictable, with large files",
+     "A software update that will be requested by millions of devices at a set release time",
+     "A long tail of user-uploaded images, each viewed a few times",
+     "API responses that change every few seconds",
+     "Product photos for a shop with 50 million items and unknown demand"
+    ],
+    "answer": [
+     0,
+     1
+    ],
+    "why": "Push wins when you can predict what will be wanted and the first miss would be expensive or would cause a stampede: video catalogs and scheduled releases. For long tails and unknown demand (options 2 and 4), pushing wastes storage and bandwidth on objects never requested. Rapidly changing API responses (option 3) cannot usefully be pre-positioned."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements: a CDN layer for an e-commerce site",
+   "prompt": "<p>You are putting a CDN in front of a global shop: static assets, product images, product pages and a JSON API. List requirements and the per-content-type freshness you need.</p>",
+   "hints": [
+    "Which content is identical for all users?",
+    "How fast must a price change show?",
+    "What must never be cached at a shared cache?"
+   ],
+   "reference": "<p>Content: JS and CSS (versioned), product images (change rarely), product HTML (same for every anonymous user, price changes must show within 60 s), API JSON for catalog (cacheable briefly), cart, checkout and account (never cached at the shared layer). Users worldwide, p95 time-to-first-byte under 100 ms for cached content; survive the origin being down for static content; absorb a 10x sale-day spike; HTTPS everywhere.</p>",
+   "rubric": [
+    "separates cacheable from private content",
+    "states per-type freshness",
+    "sets a latency goal",
+    "requires behaviour during origin outage"
+   ]
+  },
+  {
+   "title": "Capacity estimate",
+   "prompt": "<p>Estimate egress bandwidth at the edge and at the origin. Show the arithmetic.</p>",
+   "hints": [
+    "Users x page views x bytes per view.",
+    "Peak is a multiple of the average.",
+    "Origin = edge x miss ratio."
+   ],
+   "reference": "<p>Assume 20M daily users, 10 page views each, 2 MB per view after browser caching: 20M x 10 x 2 MB = 400 TB/day. Average: 400 TB / 86,400 s = about 4.6 GB/s = 37 Gbps. Peak at 3x, sale day 10x: about 370 Gbps at the edge. At a 95% byte hit ratio the origin serves 5%: about 18 Gbps at sale peak, before the shield; with a shield collapsing duplicate edge misses, much less. Without a CDN the origin would need 370 Gbps of egress.</p>",
+   "rubric": [
+    "computes daily bytes",
+    "converts to bits per second",
+    "applies a peak factor",
+    "computes origin egress from the miss ratio"
+   ]
+  },
+  {
+   "title": "Cache keys and headers",
+   "prompt": "<p>Define the cache key and the Cache-Control headers for each content type.</p>",
+   "hints": [
+    "Which query params change the response?",
+    "What should Vary be on?"
+   ],
+   "reference": "<p>Key: lowercased host, path, sorted allow-listed query params (drop utm_*, fbclid), plus normalized Accept-Encoding and, for images, a device class or format (WebP or AVIF). Headers: hashed JS and CSS: <code>public, max-age=31536000, immutable</code>. Images: <code>s-maxage=86400</code> with a surrogate key per product. Product HTML: <code>s-maxage=60, stale-while-revalidate=30, stale-if-error=86400</code>, surrogate keys <code>product-ID</code> and <code>catalog</code>; browsers get <code>max-age=0</code> so they revalidate. Cart and account: <code>private, no-store</code>. Rejected: Vary: User-Agent (fragments the cache) and Vary: Cookie on product pages (personalization moves to a client-side call).</p>",
+   "rubric": [
+    "normalizes and allow-lists query params",
+    "varies only on normalized headers",
+    "uses immutable versioned assets",
+    "marks personal content private",
+    "uses s-maxage separate from browser max-age"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Draw the request path from user to origin, including routing, tiers and the purge path.</p>",
+   "hints": [
+    "Anycast or DNS?",
+    "Where does the purge come from?"
+   ],
+   "reference": "<p>User resolves static.shop.com, a CNAME to the CDN, and reaches an anycast edge. Edge, then a regional shield (one per continent, or one near the origin), then an origin load balancer and app servers. The origin also exposes an object store (S3-style) for images, with the CDN pulling from it. Purge path: the catalog service emits a product-changed event; a purger calls the CDN API to purge surrogate key product-ID. Origin protection: allow traffic only from CDN addresses or with a secret header, so attackers cannot bypass the CDN.</p>",
+   "rubric": [
+    "includes routing to the edge",
+    "includes a shield tier",
+    "purge is driven by data-change events",
+    "locks the origin to CDN traffic"
+   ]
+  },
+  {
+   "title": "Deep dive: purge and consistency",
+   "prompt": "<p>A price changes. Walk through what each user sees over the next minute, and how surrogate-key purge changes that.</p>",
+   "hints": [
+    "Purge fans out; is it atomic?",
+    "What about browser caches?"
+   ],
+   "reference": "<p>Without purge: each edge serves the old page until its <code>s-maxage</code> (60 s) runs out, then revalidates; different edges flip at different times, so two users can see different prices for up to 60 s. With purge on change: the CDN fans out the purge, typically completing in a short time, but edges process it at slightly different moments, so there is a short window of mixed versions; the shield must be purged too or edges refill from its stale copy. Browsers that cached the page are not reachable by a CDN purge, which is why browsers get <code>max-age=0</code> and revalidate. The price check at checkout is always read from the origin, so a stale page cannot cause a wrong charge.</p>",
+   "rubric": [
+    "explains per-edge TTL expiry without purge",
+    "notes purge is fast but not atomic",
+    "purges the shield tier as well",
+    "notes browser caches are outside CDN purge",
+    "authoritative checks at checkout"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>Cover: origin down; an edge location fails; a purge-all mistake; a cache-key bug that leaks private data.</p>",
+   "hints": [
+    "Which header keeps the site up?",
+    "What does a purge-all do to the origin?"
+   ],
+   "reference": "<p>Origin down: <code>stale-if-error</code> serves cached copies; static assets have long TTLs anyway. Edge location fails: anycast withdraws its route and traffic shifts to neighbours (cold caches there take some extra misses); DNS steering stops returning it after the TTL. Purge-all: every edge misses at once, the shield collapses some of it, but the origin can still see a stampede, so rate-limit purges, prefer surrogate keys, and keep origin capacity or request collapsing for this case. Private data leak: mark such responses private, test cache keys in CI, and have an emergency purge plus a rule to bypass the cache for paths with session cookies.</p>",
+   "rubric": [
+    "serves stale on origin errors",
+    "describes edge failover for anycast or DNS",
+    "recognizes purge-all as a stampede risk",
+    "guards against caching private responses"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why does adding an origin shield raise the overall hit ratio even though it adds a hop?",
+   "rubric": [
+    "many edges share one upper-tier cache",
+    "an object missed at many edges is fetched from origin once",
+    "the shield has a larger effective audience so long-tail objects stay warm",
+    "the extra hop is paid only on edge misses"
+   ],
+   "model": "<p>Each edge sees only its local traffic, so long-tail objects are often cold there. The shield sees the misses of every edge in its region, so it keeps far more of them warm and fetches each from the origin once. The extra hop only applies to edge misses, while the origin load and the origin miss latency fall.</p>"
+  },
+  {
+   "q": "What breaks if the cache key includes the full query string unnormalized?",
+   "rubric": [
+    "tracking parameters create duplicate objects",
+    "parameter order creates duplicates",
+    "hit ratio falls and origin load rises",
+    "attackers can bust the cache with random parameters"
+   ],
+   "model": "<p>Each distinct string is a separate object: marketing parameters and parameter order alone can split one page into hundreds of copies, each fetched from the origin. An attacker can add a random parameter to every request and bypass the cache entirely, sending all traffic to the origin. Normalize and allow-list parameters.</p>"
+  },
+  {
+   "q": "When would you not put content behind a CDN cache?",
+   "rubric": [
+    "per-user responses",
+    "data that must be strongly consistent such as balances or stock at checkout",
+    "write requests",
+    "very low-traffic content where hit ratio is near zero (though the CDN can still terminate TLS and absorb DDoS)"
+   ],
+   "model": "<p>Per-user and must-be-current data (cart, balance, final stock check) and writes go to the origin. Content requested too rarely to be reused gets no benefit from caching, though you may still route it through the CDN for TLS termination, connection reuse to the origin and DDoS protection without caching it.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build the core of one CDN edge node: a normalized <code>CacheKey</code> (lowercased host, sorted query params, tracking params dropped, Vary headers appended), a <code>Ttl</code> parser for <code>Cache-Control</code> (s-maxage beats max-age, private and no-store are not stored, stale-while-revalidate window), and an <code>EdgeCache</code> with HIT, STALE and MISS states and purge by URL or surrogate key. The clock is injected. Needs Java 21.</p>",
+  "filename": "EdgeCacheLab.java",
+  "run": "java EdgeCacheLab.java",
+  "starter": "import java.util.*;\nimport java.util.function.LongSupplier;\n\npublic class EdgeCacheLab {\n    public static void main(String[] args) {\n        int failed = 0;\n        // ---- cache keys ----\n        failed += t(\"key: host lowercased, query sorted, path case kept\", () ->\n            CacheKey.of(\"https://WWW.Shop.com/Img/A.png?b=2&a=1\", Map.of(), List.of())\n                .equals(\"www.shop.com/Img/A.png?a=1&b=2\"));\n        failed += t(\"key: tracking params dropped, no query left\", () ->\n            CacheKey.of(\"https://shop.com/p?utm_source=x&fbclid=y&utm_medium=z\", Map.of(), List.of())\n                .equals(\"shop.com/p\"));\n        failed += t(\"key: empty query and bare host\", () ->\n            CacheKey.of(\"http://shop.com\", Map.of(), List.of()).equals(\"shop.com/\")\n            && CacheKey.of(\"http://shop.com/x?\", Map.of(), List.of()).equals(\"shop.com/x\"));\n        failed += t(\"key: duplicate params keep their values, sorted by name then value\", () ->\n            CacheKey.of(\"https://a.com/s?tag=z&tag=b&id=7\", Map.of(), List.of()).equals(\"a.com/s?id=7&tag=b&tag=z\"));\n        failed += t(\"key: a name that is a prefix of another sorts first\", () ->\n            CacheKey.of(\"https://a.com/s?ab=1&a=2\", Map.of(), List.of()).equals(\"a.com/s?a=2&ab=1\"));\n        failed += t(\"key: Vary headers included, names case-insensitive, others ignored\", () -> {\n            Map<String, String> h1 = Map.of(\"Accept-Encoding\", \"br\", \"User-Agent\", \"curl/8\");\n            Map<String, String> h2 = Map.of(\"accept-encoding\", \"br\", \"User-Agent\", \"Firefox\");\n            Map<String, String> h3 = Map.of(\"accept-encoding\", \"gzip\");\n            List<String> vary = List.of(\"Accept-Encoding\");\n            String k1 = CacheKey.of(\"https://a.com/x\", h1, vary), k2 = CacheKey.of(\"https://a.com/x\", h2, vary);\n            return k1.equals(k2) && !k1.equals(CacheKey.of(\"https://a.com/x\", h3, vary))\n                && k1.equals(\"a.com/x|accept-encoding=br\");\n        });\n        failed += t(\"key: missing Vary header still produces a stable key\", () ->\n            CacheKey.of(\"https://a.com/x\", Map.of(), List.of(\"Accept-Language\")).equals(\"a.com/x|accept-language=\"));\n        // ---- TTL from Cache-Control ----\n        failed += t(\"ttl: max-age, s-maxage wins for shared caches\", () ->\n            Ttl.fresh(\"public, max-age=60\") == 60 && Ttl.fresh(\"max-age=60, s-maxage=600\") == 600);\n        failed += t(\"ttl: private, no-store, missing, garbage => not cacheable\", () ->\n            Ttl.fresh(\"private, max-age=600\") == 0 && Ttl.fresh(\"no-store\") == 0 && Ttl.fresh(null) == 0\n            && Ttl.fresh(\"\") == 0 && Ttl.fresh(\"max-age=abc\") == 0);\n        failed += t(\"ttl: stale-while-revalidate window parsed\", () ->\n            Ttl.swr(\"max-age=10, stale-while-revalidate=30\") == 30 && Ttl.swr(\"max-age=10\") == 0);\n        // ---- edge cache ----\n        failed += t(\"edge: miss, then hit, then stale, then miss\", () -> {\n            Clock c = new Clock();\n            EdgeCache e = new EdgeCache(c);\n            boolean m1 = e.lookup(\"k\") == State.MISS;\n            e.store(\"k\", \"body\", \"max-age=10, stale-while-revalidate=5\", List.of());\n            boolean h = e.lookup(\"k\") == State.HIT;\n            c.now = 9_999; boolean h2 = e.lookup(\"k\") == State.HIT;\n            c.now = 10_000; boolean s = e.lookup(\"k\") == State.STALE;\n            c.now = 14_999; boolean s2 = e.lookup(\"k\") == State.STALE;\n            c.now = 15_000; boolean m2 = e.lookup(\"k\") == State.MISS;\n            return m1 && h && h2 && s && s2 && m2 && e.body(\"k\").equals(\"body\");\n        });\n        failed += t(\"edge: uncacheable responses are not stored\", () -> {\n            EdgeCache e = new EdgeCache(new Clock());\n            e.store(\"k\", \"secret\", \"private, max-age=600\", List.of(\"user-1\"));\n            return e.lookup(\"k\") == State.MISS && e.size() == 0;\n        });\n        failed += t(\"edge: purge by URL key\", () -> {\n            EdgeCache e = new EdgeCache(new Clock());\n            e.store(\"a\", \"1\", \"max-age=60\", List.of());\n            e.store(\"b\", \"2\", \"max-age=60\", List.of());\n            return e.purgeKey(\"a\") && !e.purgeKey(\"a\") && e.lookup(\"a\") == State.MISS && e.lookup(\"b\") == State.HIT;\n        });\n        failed += t(\"edge: purge by surrogate key (tag) removes every tagged object\", () -> {\n            EdgeCache e = new EdgeCache(new Clock());\n            e.store(\"/p/1\", \"x\", \"max-age=60\", List.of(\"product-1\", \"catalog\"));\n            e.store(\"/p/1/img\", \"x\", \"max-age=60\", List.of(\"product-1\"));\n            e.store(\"/p/2\", \"x\", \"max-age=60\", List.of(\"product-2\", \"catalog\"));\n            int n = e.purgeTag(\"product-1\");\n            boolean ok = n == 2 && e.lookup(\"/p/1\") == State.MISS && e.lookup(\"/p/2\") == State.HIT;\n            int m = e.purgeTag(\"catalog\");\n            return ok && m == 1 && e.size() == 0 && e.purgeTag(\"nothing\") == 0;\n        });\n        failed += t(\"edge: re-store replaces old tags\", () -> {\n            EdgeCache e = new EdgeCache(new Clock());\n            e.store(\"/p\", \"v1\", \"max-age=60\", List.of(\"old\"));\n            e.store(\"/p\", \"v2\", \"max-age=60\", List.of(\"new\"));\n            return e.purgeTag(\"old\") == 0 && e.lookup(\"/p\") == State.HIT && e.body(\"/p\").equals(\"v2\")\n                && e.purgeTag(\"new\") == 1;\n        });\n        failed += t(\"edge: large tag purge\", () -> {\n            EdgeCache e = new EdgeCache(new Clock());\n            for (int i = 0; i < 50_000; i++) e.store(\"/o/\" + i, \"b\", \"s-maxage=300\", List.of(i % 2 == 0 ? \"even\" : \"odd\", \"all\"));\n            int n = e.purgeTag(\"even\");\n            return n == 25_000 && e.size() == 25_000 && e.lookup(\"/o/1\") == State.HIT && e.purgeTag(\"all\") == 25_000;\n        });\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static class Clock implements LongSupplier { long now = 0; public long getAsLong() { return now; } }\n\n    interface Case { boolean run(); }\n\n    static int t(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n}\n\n// Normalized cache key: lowercase host + path (case kept, \"/\" if empty)\n// + \"?\" + query params sorted by name then value, with utm_* and fbclid removed (omit \"?\" if none left)\n// + for each Vary header in the given order: \"|\" + lowercased name + \"=\" + request value (case-insensitive lookup, \"\" if absent).\nclass CacheKey {\n    static String of(String url, Map<String, String> headers, List<String> vary) {\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n}\n\n// Freshness for a shared (CDN) cache, in seconds. 0 means do not store.\n// private or no-store => 0. s-maxage beats max-age. Missing, empty or unparsable => 0.\nclass Ttl {\n    static long fresh(String cc) { throw new UnsupportedOperationException(\"TODO\"); }\n    // stale-while-revalidate seconds, 0 if absent or unparsable.\n    static long swr(String cc) { throw new UnsupportedOperationException(\"TODO\"); }\n}\n\nenum State { HIT, STALE, MISS }\n\n// One edge node. Times from the injected clock are in milliseconds; TTLs are in seconds.\n// HIT while now < storedAt + fresh; STALE while now < storedAt + fresh + swr; MISS otherwise.\n// store() ignores uncacheable responses and replaces any old entry (and its old tags).\n// Surrogate keys (tags) allow purging every object that depends on, say, one product.\nclass EdgeCache {\n    private final LongSupplier clock;\n\n    EdgeCache(LongSupplier clock) { this.clock = clock; }\n\n    State lookup(String key) { throw new UnsupportedOperationException(\"TODO\"); }\n    String body(String key) { throw new UnsupportedOperationException(\"TODO\"); }\n    void store(String key, String body, String cacheControl, List<String> tags) { throw new UnsupportedOperationException(\"TODO\"); }\n    // true if the key was present\n    boolean purgeKey(String key) { throw new UnsupportedOperationException(\"TODO\"); }\n    // returns how many objects were removed\n    int purgeTag(String tag) { throw new UnsupportedOperationException(\"TODO\"); }\n    int size() { throw new UnsupportedOperationException(\"TODO\"); }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.LongSupplier;\n\npublic class EdgeCacheLab {\n    public static void main(String[] args) {\n        int failed = 0;\n        // ---- cache keys ----\n        failed += t(\"key: host lowercased, query sorted, path case kept\", () ->\n            CacheKey.of(\"https://WWW.Shop.com/Img/A.png?b=2&a=1\", Map.of(), List.of())\n                .equals(\"www.shop.com/Img/A.png?a=1&b=2\"));\n        failed += t(\"key: tracking params dropped, no query left\", () ->\n            CacheKey.of(\"https://shop.com/p?utm_source=x&fbclid=y&utm_medium=z\", Map.of(), List.of())\n                .equals(\"shop.com/p\"));\n        failed += t(\"key: empty query and bare host\", () ->\n            CacheKey.of(\"http://shop.com\", Map.of(), List.of()).equals(\"shop.com/\")\n            && CacheKey.of(\"http://shop.com/x?\", Map.of(), List.of()).equals(\"shop.com/x\"));\n        failed += t(\"key: duplicate params keep their values, sorted by name then value\", () ->\n            CacheKey.of(\"https://a.com/s?tag=z&tag=b&id=7\", Map.of(), List.of()).equals(\"a.com/s?id=7&tag=b&tag=z\"));\n        failed += t(\"key: a name that is a prefix of another sorts first\", () ->\n            CacheKey.of(\"https://a.com/s?ab=1&a=2\", Map.of(), List.of()).equals(\"a.com/s?a=2&ab=1\"));\n        failed += t(\"key: Vary headers included, names case-insensitive, others ignored\", () -> {\n            Map<String, String> h1 = Map.of(\"Accept-Encoding\", \"br\", \"User-Agent\", \"curl/8\");\n            Map<String, String> h2 = Map.of(\"accept-encoding\", \"br\", \"User-Agent\", \"Firefox\");\n            Map<String, String> h3 = Map.of(\"accept-encoding\", \"gzip\");\n            List<String> vary = List.of(\"Accept-Encoding\");\n            String k1 = CacheKey.of(\"https://a.com/x\", h1, vary), k2 = CacheKey.of(\"https://a.com/x\", h2, vary);\n            return k1.equals(k2) && !k1.equals(CacheKey.of(\"https://a.com/x\", h3, vary))\n                && k1.equals(\"a.com/x|accept-encoding=br\");\n        });\n        failed += t(\"key: missing Vary header still produces a stable key\", () ->\n            CacheKey.of(\"https://a.com/x\", Map.of(), List.of(\"Accept-Language\")).equals(\"a.com/x|accept-language=\"));\n        // ---- TTL from Cache-Control ----\n        failed += t(\"ttl: max-age, s-maxage wins for shared caches\", () ->\n            Ttl.fresh(\"public, max-age=60\") == 60 && Ttl.fresh(\"max-age=60, s-maxage=600\") == 600);\n        failed += t(\"ttl: private, no-store, missing, garbage => not cacheable\", () ->\n            Ttl.fresh(\"private, max-age=600\") == 0 && Ttl.fresh(\"no-store\") == 0 && Ttl.fresh(null) == 0\n            && Ttl.fresh(\"\") == 0 && Ttl.fresh(\"max-age=abc\") == 0);\n        failed += t(\"ttl: stale-while-revalidate window parsed\", () ->\n            Ttl.swr(\"max-age=10, stale-while-revalidate=30\") == 30 && Ttl.swr(\"max-age=10\") == 0);\n        // ---- edge cache ----\n        failed += t(\"edge: miss, then hit, then stale, then miss\", () -> {\n            Clock c = new Clock();\n            EdgeCache e = new EdgeCache(c);\n            boolean m1 = e.lookup(\"k\") == State.MISS;\n            e.store(\"k\", \"body\", \"max-age=10, stale-while-revalidate=5\", List.of());\n            boolean h = e.lookup(\"k\") == State.HIT;\n            c.now = 9_999; boolean h2 = e.lookup(\"k\") == State.HIT;\n            c.now = 10_000; boolean s = e.lookup(\"k\") == State.STALE;\n            c.now = 14_999; boolean s2 = e.lookup(\"k\") == State.STALE;\n            c.now = 15_000; boolean m2 = e.lookup(\"k\") == State.MISS;\n            return m1 && h && h2 && s && s2 && m2 && e.body(\"k\").equals(\"body\");\n        });\n        failed += t(\"edge: uncacheable responses are not stored\", () -> {\n            EdgeCache e = new EdgeCache(new Clock());\n            e.store(\"k\", \"secret\", \"private, max-age=600\", List.of(\"user-1\"));\n            return e.lookup(\"k\") == State.MISS && e.size() == 0;\n        });\n        failed += t(\"edge: purge by URL key\", () -> {\n            EdgeCache e = new EdgeCache(new Clock());\n            e.store(\"a\", \"1\", \"max-age=60\", List.of());\n            e.store(\"b\", \"2\", \"max-age=60\", List.of());\n            return e.purgeKey(\"a\") && !e.purgeKey(\"a\") && e.lookup(\"a\") == State.MISS && e.lookup(\"b\") == State.HIT;\n        });\n        failed += t(\"edge: purge by surrogate key (tag) removes every tagged object\", () -> {\n            EdgeCache e = new EdgeCache(new Clock());\n            e.store(\"/p/1\", \"x\", \"max-age=60\", List.of(\"product-1\", \"catalog\"));\n            e.store(\"/p/1/img\", \"x\", \"max-age=60\", List.of(\"product-1\"));\n            e.store(\"/p/2\", \"x\", \"max-age=60\", List.of(\"product-2\", \"catalog\"));\n            int n = e.purgeTag(\"product-1\");\n            boolean ok = n == 2 && e.lookup(\"/p/1\") == State.MISS && e.lookup(\"/p/2\") == State.HIT;\n            int m = e.purgeTag(\"catalog\");\n            return ok && m == 1 && e.size() == 0 && e.purgeTag(\"nothing\") == 0;\n        });\n        failed += t(\"edge: re-store replaces old tags\", () -> {\n            EdgeCache e = new EdgeCache(new Clock());\n            e.store(\"/p\", \"v1\", \"max-age=60\", List.of(\"old\"));\n            e.store(\"/p\", \"v2\", \"max-age=60\", List.of(\"new\"));\n            return e.purgeTag(\"old\") == 0 && e.lookup(\"/p\") == State.HIT && e.body(\"/p\").equals(\"v2\")\n                && e.purgeTag(\"new\") == 1;\n        });\n        failed += t(\"edge: large tag purge\", () -> {\n            EdgeCache e = new EdgeCache(new Clock());\n            for (int i = 0; i < 50_000; i++) e.store(\"/o/\" + i, \"b\", \"s-maxage=300\", List.of(i % 2 == 0 ? \"even\" : \"odd\", \"all\"));\n            int n = e.purgeTag(\"even\");\n            return n == 25_000 && e.size() == 25_000 && e.lookup(\"/o/1\") == State.HIT && e.purgeTag(\"all\") == 25_000;\n        });\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static class Clock implements LongSupplier { long now = 0; public long getAsLong() { return now; } }\n\n    interface Case { boolean run(); }\n\n    static int t(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n}\n\n// Normalized cache key: lowercase host + path (case kept, \"/\" if empty)\n// + \"?\" + query params sorted by name then value, with utm_* and fbclid removed (omit \"?\" if none left)\n// + for each Vary header in the given order: \"|\" + lowercased name + \"=\" + request value (case-insensitive lookup, \"\" if absent).\nclass CacheKey {\n    static String of(String url, Map<String, String> headers, List<String> vary) {\n        String rest = url.substring(url.indexOf(\"://\") + 3);\n        int q = rest.indexOf('?');\n        String query = q >= 0 ? rest.substring(q + 1) : \"\";\n        String hostPath = q >= 0 ? rest.substring(0, q) : rest;\n        int slash = hostPath.indexOf('/');\n        String host = (slash >= 0 ? hostPath.substring(0, slash) : hostPath).toLowerCase();\n        String path = slash >= 0 ? hostPath.substring(slash) : \"/\";\n        List<String> params = new ArrayList<>();\n        for (String p : query.split(\"&\")) {\n            if (p.isEmpty()) continue;\n            String name = p.contains(\"=\") ? p.substring(0, p.indexOf('=')) : p;\n            if (name.startsWith(\"utm_\") || name.equals(\"fbclid\")) continue;\n            params.add(p);\n        }\n        params.sort(Comparator.comparing((String p) -> p.contains(\"=\") ? p.substring(0, p.indexOf('=')) : p)\n            .thenComparing(p -> p.contains(\"=\") ? p.substring(p.indexOf('=') + 1) : \"\"));\n        StringBuilder sb = new StringBuilder(host).append(path);\n        if (!params.isEmpty()) sb.append('?').append(String.join(\"&\", params));\n        Map<String, String> lower = new HashMap<>();\n        headers.forEach((k, v) -> lower.put(k.toLowerCase(), v));\n        for (String h : vary) {\n            String n = h.toLowerCase();\n            sb.append('|').append(n).append('=').append(lower.getOrDefault(n, \"\"));\n        }\n        return sb.toString();\n    }\n}\n\n// Freshness for a shared (CDN) cache, in seconds. 0 means do not store.\n// private or no-store => 0. s-maxage beats max-age. Missing, empty or unparsable => 0.\nclass Ttl {\n    static long fresh(String cc) {\n        Map<String, String> d = parse(cc);\n        if (d.containsKey(\"private\") || d.containsKey(\"no-store\")) return 0;\n        Long s = num(d.get(\"s-maxage\"));\n        if (s != null) return s;\n        Long m = num(d.get(\"max-age\"));\n        return m != null ? m : 0;\n    }\n\n    static long swr(String cc) {\n        Long v = num(parse(cc).get(\"stale-while-revalidate\"));\n        return v != null ? v : 0;\n    }\n\n    private static Map<String, String> parse(String cc) {\n        Map<String, String> d = new HashMap<>();\n        if (cc == null) return d;\n        for (String part : cc.split(\",\")) {\n            String p = part.trim().toLowerCase();\n            if (p.isEmpty()) continue;\n            int eq = p.indexOf('=');\n            if (eq < 0) d.put(p, \"\");\n            else d.put(p.substring(0, eq).trim(), p.substring(eq + 1).trim());\n        }\n        return d;\n    }\n\n    private static Long num(String s) {\n        if (s == null) return null;\n        try { long v = Long.parseLong(s); return v >= 0 ? v : null; } catch (NumberFormatException e) { return null; }\n    }\n}\n\nenum State { HIT, STALE, MISS }\n\n// One edge node. Times from the injected clock are in milliseconds; TTLs are in seconds.\n// HIT while now < storedAt + fresh; STALE while now < storedAt + fresh + swr; MISS otherwise.\n// Surrogate keys (tags) allow purging every object that depends on, say, one product.\nclass EdgeCache {\n    private static final class Entry {\n        final String body; final long freshUntil, staleUntil; final List<String> tags;\n        Entry(String b, long f, long s, List<String> t) { body = b; freshUntil = f; staleUntil = s; tags = t; }\n    }\n\n    private final LongSupplier clock;\n    private final Map<String, Entry> entries = new HashMap<>();\n    private final Map<String, Set<String>> byTag = new HashMap<>();\n\n    EdgeCache(LongSupplier clock) { this.clock = clock; }\n\n    State lookup(String key) {\n        Entry e = entries.get(key);\n        if (e == null) return State.MISS;\n        long now = clock.getAsLong();\n        if (now < e.freshUntil) return State.HIT;\n        if (now < e.staleUntil) return State.STALE;\n        return State.MISS;\n    }\n\n    String body(String key) { Entry e = entries.get(key); return e == null ? null : e.body; }\n\n    void store(String key, String body, String cacheControl, List<String> tags) {\n        long fresh = Ttl.fresh(cacheControl);\n        if (fresh == 0) return;\n        purgeKey(key);\n        long now = clock.getAsLong();\n        long freshUntil = now + fresh * 1000;\n        Entry e = new Entry(body, freshUntil, freshUntil + Ttl.swr(cacheControl) * 1000, List.copyOf(tags));\n        entries.put(key, e);\n        for (String t : e.tags) byTag.computeIfAbsent(t, x -> new HashSet<>()).add(key);\n    }\n\n    boolean purgeKey(String key) {\n        Entry e = entries.remove(key);\n        if (e == null) return false;\n        for (String t : e.tags) {\n            Set<String> keys = byTag.get(t);\n            if (keys != null) { keys.remove(key); if (keys.isEmpty()) byTag.remove(t); }\n        }\n        return true;\n    }\n\n    int purgeTag(String tag) {\n        Set<String> keys = byTag.get(tag);\n        if (keys == null) return 0;\n        List<String> copy = new ArrayList<>(keys);\n        for (String k : copy) purgeKey(k);\n        return copy.size();\n    }\n\n    int size() { return entries.size(); }\n}\n",
+  "rubric": [
+   "query params sorted by name then value",
+   "tracking params removed",
+   "Vary values looked up case-insensitively",
+   "private and no-store never stored",
+   "tag index stays consistent when an object is replaced or purged"
+  ]
+ },
+ "test": [
+  {
+   "q": "Which Cache-Control directive sets a TTL for shared caches only, overriding max-age there?",
+   "options": [
+    "s-maxage",
+    "private",
+    "must-revalidate",
+    "no-cache"
+   ],
+   "answer": 0,
+   "why": "s-maxage applies to shared caches such as CDNs and proxies; browsers use max-age."
+  },
+  {
+   "q": "Why is Vary: User-Agent usually a bad idea at a CDN?",
+   "options": [
+    "Browsers do not send it",
+    "There are thousands of distinct values, so the cache fragments and the hit ratio collapses",
+    "It disables compression",
+    "CDNs reject it"
+   ],
+   "answer": 1,
+   "why": "Every distinct user-agent string becomes its own cache entry. Normalize to a device class instead."
+  },
+  {
+   "q": "Which statements about surrogate-key (cache tag) purge are true?",
+   "options": [
+    "One call can invalidate every object tagged with a product id",
+    "The origin attaches the tags as a response header",
+    "It updates all edges atomically",
+    "It lets you cache content that changes unpredictably and purge on change"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Tags come from origin response headers and let one purge hit many objects, which makes caching dynamic content practical. The fan-out is fast but not atomic across locations."
+  },
+  {
+   "q": "Anycast routing sends a user's packets to which location?",
+   "options": [
+    "The one with the lowest measured latency",
+    "The one chosen by BGP for that network path",
+    "The one with the most free capacity",
+    "A random location per packet"
+   ],
+   "answer": 1,
+   "why": "BGP selects the route by policy and path, which usually but not always correlates with proximity."
+  },
+  {
+   "q": "20M users x 10 views x 2 MB per day. Average edge egress?",
+   "options": [
+    "About 4.6 Gbps",
+    "About 37 Gbps",
+    "About 370 Gbps",
+    "About 400 Gbps"
+   ],
+   "answer": 1,
+   "why": "400 TB/day / 86,400 s = about 4.6 GB/s; x 8 = about 37 Gbps."
+  },
+  {
+   "q": "An edge holds an object with max-age=10, stale-while-revalidate=20, stored at t = 0 s. At t = 25 s a request arrives. What does the edge do?",
+   "options": [
+    "Serves it as fresh",
+    "Serves the stale copy and revalidates in the background",
+    "Treats it as a miss and fetches from the parent",
+    "Returns 504"
+   ],
+   "answer": 1,
+   "why": "Fresh until 10 s, then a 20 s stale-while-revalidate window until 30 s. At 25 s it serves stale and refreshes."
+  },
+  {
+   "q": "Why does Netflix push content to Open Connect appliances rather than fill them on demand?",
+   "options": [
+    "Demand is predictable and files are huge, so filling off-peak avoids peak-hour transit and cold misses",
+    "HTTP cannot pull video",
+    "ISPs forbid pull",
+    "Push is always cheaper than pull"
+   ],
+   "answer": 0,
+   "why": "With a known catalog and predictable regional demand, pre-positioning during off-peak hours means peak viewing is served locally."
+  },
+  {
+   "q": "What is the best way to invalidate a static JS bundle on deploy?",
+   "options": [
+    "Purge all",
+    "Content-hashed filename with a long TTL",
+    "TTL of 0",
+    "Vary on a version header"
+   ],
+   "answer": 1,
+   "why": "A new name is a new object; nothing old needs removing, and the old bundle can keep serving pages that still reference it."
+  },
+  {
+   "q": "An attacker appends ?r=<random> to every request. What protects the origin?",
+   "options": [
+    "Longer TTLs",
+    "Allow-listing query parameters in the cache key and rate limiting at the edge",
+    "Vary: Accept",
+    "Disabling the origin shield"
+   ],
+   "answer": 1,
+   "why": "If unknown parameters are dropped from the key, the random value no longer creates new cache entries. TTLs do not help when every key is new."
+  }
+ ],
+ "recall": [
+  {
+   "q": "What does an origin shield do?",
+   "a": "<p>A middle cache tier that collapses misses from many edges into one origin fetch per object.</p>"
+  },
+  {
+   "q": "DNS steering versus anycast in one line each?",
+   "a": "<p>DNS steering: authoritative DNS picks an edge IP per resolver. Anycast: one IP announced everywhere; BGP picks the site.</p>"
+  },
+  {
+   "q": "Three cache-key normalizations?",
+   "a": "<p>Lowercase the host, sort query params, drop tracking params. Plus normalize headers you vary on.</p>"
+  },
+  {
+   "q": "What do s-maxage, private and no-store mean for a CDN?",
+   "a": "<p>s-maxage: shared-cache TTL. private: only the browser may store. no-store: nobody stores.</p>"
+  },
+  {
+   "q": "What is a surrogate key?",
+   "a": "<p>A tag the origin puts on responses so one purge call removes every object with that tag.</p>"
+  },
+  {
+   "q": "Best invalidation for static assets?",
+   "a": "<p>Content-hashed file names with a one-year, immutable TTL.</p>"
+  },
+  {
+   "q": "stale-while-revalidate versus stale-if-error?",
+   "a": "<p>SWR: serve stale while refreshing in the background. SIE: serve stale when the origin errors.</p>"
+  }
+ ]
+}

@@ -1,0 +1,543 @@
+{
+ "id": "sd-latency-throughput-availability-v1",
+ "title": "Latency, throughput and availability: percentiles, SLOs and nines",
+ "kind": "system-design",
+ "level": "basic",
+ "category": "01-foundations",
+ "minutes": 50,
+ "learner": "cloud engineer strong in distributed storage and OS internals, codes Java; preparing for L5/SD3 and wants the queueing, tail-latency and availability math behind SLOs, not just the vocabulary",
+ "why": "<p>\"Make it fast and highly available\" is not a requirement. Without numbers you cannot tell whether a design meets it, whether an outage broke a promise, or whether adding a dependency made things worse. Three ideas make these words measurable:</p><ul><li><b>Latency distributions</b> (percentiles, not averages), because users and fan-out services live in the tail.</li><li><b>Throughput and concurrency</b>, tied together by Little's law, because latency explodes as you approach capacity.</li><li><b>Availability math</b> (SLIs, SLOs, error budgets, nines, series and parallel composition), because every dependency you add multiplies in.</li></ul>",
+ "analogy": "<p>A supermarket checkout. Latency is how long one customer waits; throughput is customers per hour; the number of people in the queues is concurrency. Averages hide the one customer stuck behind a price check, and that customer is the one who complains. Availability is the share of opening hours with at least one till working.</p><p>Where it breaks: a shop's tills fail mostly independently, but servers share power, network, deploys and config, so they fail together. The parallel-availability formula assumes independence, and real outages are usually correlated.</p>",
+ "steps": [
+  {
+   "title": "Latency, throughput, bandwidth: three different things",
+   "body": "<p><b>Latency</b> is time for one operation. <b>Throughput</b> is operations completed per second. <b>Bandwidth</b> is the capacity of a pipe in bytes or bits per second. A satellite link can have huge bandwidth and terrible latency; a single fast CPU core can have low latency and limited throughput.</p><p>Know the order of magnitude of common operations (popularised by Jeff Dean; hardware has moved but the ratios still teach):</p><table><tr><th>Operation</th><th>Rough time</th></tr><tr><td>L1 cache reference</td><td>~1 ns</td></tr><tr><td>Main memory reference</td><td>~100 ns</td></tr><tr><td>Read 4 KB randomly from NVMe SSD</td><td>~10 to 100 µs</td></tr><tr><td>Round trip within a datacenter</td><td>~0.5 ms</td></tr><tr><td>HDD seek</td><td>~5 to 10 ms</td></tr><tr><td>Round trip US to Europe</td><td>~80 to 150 ms</td></tr></table><p>Each row is roughly 10 to 100× the one above. A design that adds one cross-ocean round trip to a request has spent its whole latency budget.</p>",
+   "check": {
+    "q": "A request today does 1 in-datacenter RPC. A redesign makes it do 3 sequential in-datacenter RPCs plus one HDD seek. Which statements are true?",
+    "options": [
+     "Added latency is in the range of roughly 6 to 11 ms",
+     "The HDD seek likely dominates the added time",
+     "Running the 3 RPCs in parallel instead would remove their latency entirely",
+     "Throughput must fall by 3× because latency went up",
+     "The change is negligible because RPCs are nanoseconds"
+    ],
+    "answer": [
+     0,
+     1
+    ],
+    "why": "Two extra RPCs add ~1 ms and a seek adds 5 to 10 ms, so ~6 to 11 ms, with the seek dominating. Parallel RPCs overlap, so they cost about one round trip, not zero: the latency shrinks but does not disappear. Latency and throughput are separate: with enough concurrency throughput need not fall at all (Little's law). Datacenter RPCs are about half a millisecond, not nanoseconds."
+   }
+  },
+  {
+   "title": "Little's law and the utilisation knee",
+   "body": "<p><b>Little's law</b>: in a stable system, the average number in flight L equals arrival rate λ times average time in system W. <code>L = λ × W</code>. It holds for any queue regardless of distribution, which makes it the most useful formula in capacity planning.</p><ul><li>2,000 requests/s at 80 ms each means about 160 requests in flight. That is your minimum thread pool, connection pool or socket count.</li><li>If latency doubles (a slow dependency), in-flight requests double, pools fill, and new requests queue: latency feeds on itself.</li></ul><p><b>The knee.</b> For a simple single-server queue (M/M/1) the average time in system is <code>1 / (μ − λ)</code>: at 50% utilisation it is 2× the service time, at 90% it is 10×, at 99% it is 100×. Real servers differ in detail but show the same shape, which is why we cap utilisation at 50 to 70%.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  A[\"arrivals λ = 2,000/s\"] --> Q[\"queue\"] --> S[\"servers: W = 80 ms\"] --> D[\"done\"]\n  S -.-> L[\"in flight L = λW = 160\"]\n  U[\"utilisation ρ = λ/μ\"] --> K[\"M/M/1 wait = service x 1/(1-ρ): 50% → 2x, 90% → 10x\"]"
+   },
+   "check": {
+    "q": "A service with a 200-thread pool handles 1,000 requests/s at 50 ms average. A database it calls slows down and average latency becomes 250 ms, at the same arrival rate. What happens?",
+    "options": [
+     "In-flight requests rise from about 50 to about 250, exceeding the 200-thread pool",
+     "Requests start queueing for threads, so observed latency grows beyond 250 ms",
+     "Nothing, because the arrival rate did not change",
+     "Throughput can no longer keep up with 1,000/s while the pool is the bottleneck",
+     "Little's law is what predicts the new in-flight count"
+    ],
+    "answer": [
+     0,
+     1,
+     3,
+     4
+    ],
+    "why": "L = 1,000 × 0.05 = 50 before, 1,000 × 0.25 = 250 after, which exceeds 200 threads. The pool caps completions at 200 / 0.25 = 800/s, so a queue builds and latency grows further. Same arrival rate is exactly why it overloads, and Little's law holds for any stable queue, so it is the tool that predicts this."
+   }
+  },
+  {
+   "title": "Percentiles and the tail",
+   "body": "<p>The mean hides the tail. If 99% of requests take 10 ms and 1% take 1 s, the mean is about 20 ms, which no request actually experienced. Report <b>p50</b> (typical), <b>p99</b> and <b>p99.9</b> (tail), and the max.</p><p>The <b>nearest-rank</b> percentile: sort, take the element at rank <code>ceil(p/100 × n)</code>. Step through it on 10 samples:</p><p><b>Tail at scale.</b> If one backend is slow 1% of the time, a request that fans out to 100 backends and waits for all of them is slow with probability <code>1 − 0.99<sup>100</sup> ≈ 63%</code>. Your p99 backend becomes your median user experience. This is why Dean and Barroso's \"The Tail at Scale\" argues for hedged requests.</p><p>Also: percentiles do not average. The mean of per-host p99s is not the fleet p99; merge histograms (HdrHistogram, t-digest, Prometheus histograms) instead.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       12,
+       9,
+       250,
+       11,
+       10,
+       9,
+       13,
+       10,
+       11,
+       980
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "n = 10, unsorted latencies in ms\nmean = 131.5 ms",
+      "note": "The mean (131.5) describes nobody: most requests are about 10 ms."
+     },
+     {
+      "cells": [
+       9,
+       9,
+       10,
+       10,
+       11,
+       11,
+       12,
+       13,
+       250,
+       980
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "sorted copy",
+      "note": "Sort a copy; never reorder the caller's data."
+     },
+     {
+      "cells": [
+       9,
+       9,
+       10,
+       10,
+       11,
+       11,
+       12,
+       13,
+       250,
+       980
+      ],
+      "hot": [
+       4
+      ],
+      "pointers": {
+       "p50": 4
+      },
+      "state": "rank = ceil(0.50 x 10) = 5 -> index 4\np50 = 11 ms",
+      "note": "Median: the typical request."
+     },
+     {
+      "cells": [
+       9,
+       9,
+       10,
+       10,
+       11,
+       11,
+       12,
+       13,
+       250,
+       980
+      ],
+      "hot": [
+       8
+      ],
+      "pointers": {
+       "p90": 8
+      },
+      "state": "rank = ceil(0.90 x 10) = 9 -> index 8\np90 = 250 ms",
+      "note": "One in ten requests is 20x slower than the median."
+     },
+     {
+      "cells": [
+       9,
+       9,
+       10,
+       10,
+       11,
+       11,
+       12,
+       13,
+       250,
+       980
+      ],
+      "hot": [
+       9
+      ],
+      "pointers": {
+       "p99": 9
+      },
+      "state": "rank = ceil(0.99 x 10) = 10 -> index 9\np99 = 980 ms",
+      "note": "With 10 samples, p99 is just the max. You need roughly 100+ samples for p99 to mean anything, 1,000+ for p99.9."
+     }
+    ]
+   },
+   "check": {
+    "q": "Host A reports p99 = 20 ms over 1,000 requests; host B reports p99 = 200 ms over 1,000 requests. What can you correctly say about the combined p99 over all 2,000 requests?",
+    "options": [
+     "It is exactly 110 ms, the mean of the two p99s",
+     "It cannot be computed from the two p99 values alone; you need the merged distributions (for example histograms)",
+     "It is always the larger of the two, 200 ms",
+     "It is always the smaller of the two, 20 ms"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "The combined p99 is the 1,980th smallest of 2,000 values and depends on how the tails are shaped, so it cannot be computed from two p99s. Averaging percentiles is a classic dashboard mistake. It need not equal either input: if B's slow 1% are all far above 200 ms and A has few slow ones, the combined p99 lies somewhere in between, which rules out both the 'always larger' and 'always smaller' claims."
+   }
+  },
+  {
+   "title": "SLI, SLO, SLA and error budgets",
+   "body": "<ul><li><b>SLI</b> (indicator): a measured ratio of good events to valid events, e.g. \"requests answered with non-5xx in under 300 ms / all valid requests\", measured at the load balancer or client.</li><li><b>SLO</b> (objective): the internal target over a window, e.g. 99.9% over 30 days.</li><li><b>SLA</b> (agreement): a contract with consequences (credits), set looser than the SLO so you breach the SLO first and have time to react.</li></ul><p>The <b>error budget</b> is 1 − SLO: at 99.9% you may fail 0.1% of requests, about 43 minutes of full outage in 30 days. Teams spend it on releases and experiments; when it is gone, they slow down and fix reliability. That turns \"reliability vs velocity\" into arithmetic.</p><p><b>Burn rate</b> = observed error rate / (1 − SLO). A burn rate of 1 spends exactly the budget in the window. The Google SRE Workbook suggests multi-window alerts, for example page when the 1-hour burn rate exceeds 14.4 (2% of a 30-day budget gone in one hour), confirmed by a short window so the alert resets quickly.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  SLI[\"SLI: good / valid requests\"] --> SLO[\"SLO: 99.9% over 30 days\"]\n  SLO --> EB[\"error budget: 0.1% ≈ 43 min/30 days\"]\n  EB --> BR[\"burn rate = error rate / 0.001\"]\n  BR -->|\"> 14.4 over 1h\"| PAGE[\"page someone\"]\n  BR -->|\"> 1 over days\"| TICKET[\"ticket, slow releases\"]\n  SLO --> SLA[\"SLA: looser, e.g. 99.5%, with credits\"]"
+   },
+   "check": {
+    "q": "SLO is 99.9% of requests over 30 days. For the last hour, 1.44% of requests failed. Which statements are true?",
+    "options": [
+     "Burn rate is 14.4",
+     "At that rate the whole 30-day budget would be gone in a little over 2 days",
+     "This hour alone used about 2% of the 30-day budget, assuming steady traffic",
+     "The SLO is already breached for the month",
+     "The SLA must be stricter than the SLO so customers are protected first"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "0.0144 / 0.001 = 14.4. 30 days / 14.4 ≈ 2.08 days. One hour is 1/720 of 30 days; × 14.4 = 2% of the budget. The SLO is breached only when the whole budget is spent over the window, not after one bad hour. SLAs are set looser than SLOs so internal alarms fire before contractual penalties."
+   }
+  },
+  {
+   "title": "Nines, and composing availability",
+   "body": "<table><tr><th>Availability</th><th>Downtime per year</th><th>per 30 days</th></tr><tr><td>99% (two nines)</td><td>3.65 days</td><td>7.2 h</td></tr><tr><td>99.9%</td><td>8.76 h</td><td>43.2 min</td></tr><tr><td>99.99%</td><td>52.6 min</td><td>4.3 min</td></tr><tr><td>99.999%</td><td>5.26 min</td><td>26 s</td></tr></table><p><b>Series</b> (all must work): multiply. Three 99.9% dependencies on the critical path give 0.999<sup>3</sup> ≈ 99.7%. Every hard dependency lowers your ceiling.</p><p><b>Parallel</b> (any one suffices): <code>1 − Π(1 − a<sub>i</sub>)</code>. Two independent 99% replicas give 99.99%. The word that matters is <b>independent</b>: shared racks, power, region, config pushes and software bugs make failures correlated and the real number much lower. That is why systems spread replicas across failure domains (racks, zones, regions) and stagger deploys.</p><p>At five nines, 26 seconds a month, a human cannot even be paged in time: only automated failover qualifies.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  subgraph series[\"series: 0.999 x 0.999 x 0.999 ≈ 0.997\"]\n    LB[\"LB 99.9%\"] --> APP[\"app 99.9%\"] --> DB[\"DB 99.9%\"]\n  end\n  subgraph parallel[\"parallel: 1 - 0.01 x 0.01 = 0.9999\"]\n    R1[\"replica A 99%\"]\n    R2[\"replica B 99%\"]\n  end"
+   },
+   "check": {
+    "q": "A service needs 99.95%. Its critical path is: load balancer pair (each 99.9%, independent), app tier (99.99%), single database (99.9%). Which statements are true?",
+    "options": [
+     "The LB pair contributes about 99.9999%",
+     "The overall availability is about 99.89%, so the target is missed",
+     "The single database is the main reason the target is missed",
+     "Adding a third load balancer would meet the target",
+     "Overall availability is higher than any single component's because there are many components"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "LB pair: 1 − 0.001² = 0.999999. Series: 0.999999 × 0.9999 × 0.999 ≈ 0.99890, under 99.95%. The database is the weak link at 99.9%, below the target by itself, so no amount of LB redundancy helps. Series composition can only lower availability below the weakest part."
+   }
+  },
+  {
+   "title": "How real systems do it: hedging, speculative retry and SLAs",
+   "body": "<ul><li><b>Hedged requests</b> (Google, \"The Tail at Scale\", 2013): send the request to one replica; if it has not answered within about the p95 latency, send a second copy to another replica and take whichever answers first. The paper reports a Bigtable benchmark where hedging after 10 ms cut the 99.9th percentile for fetching 1,000 keys from about 1,800 ms to 74 ms while sending only about 2% extra requests. <b>Tied requests</b> go further: queue at two servers and cancel the loser when one starts.</li><li><b>Cassandra speculative retry</b>: a per-table setting (default 99th percentile) under which the coordinator sends a read to an extra replica if the first is slower than that threshold.</li><li><b>Kafka</b> shows the latency-durability trade-off: <code>acks=all</code> waits for the in-sync replicas, raising produce latency to buy durability; <code>linger.ms</code> trades a few ms of latency for bigger batches and higher throughput.</li><li><b>Published availability</b>: S3 Standard is designed for 99.99% availability (SLA 99.9%) and 11 nines of durability. Spanner multi-region and DynamoDB global tables offer 99.999% SLAs, obtained by replicating across regions with automated failover. Note that durability (not losing data) and availability (answering now) are different numbers.</li></ul>",
+   "check": {
+    "q": "You add hedged reads that fire a second request after the p95 latency. Which effects should you expect?",
+    "options": [
+     "Extra load of roughly 5% of reads, since only requests slower than p95 get hedged",
+     "Tail latency (p99, p99.9) drops if slowness is mostly per-replica and transient",
+     "It helps writes equally, because writes can be safely duplicated",
+     "It does little when every replica is slow for the same reason, such as a bad query plan or overload everywhere",
+     "Median latency drops sharply"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Only the slowest ~5% get a second copy, so extra load is about 5% (less if hedges are cancelled). Hedging cuts the tail when slowness is replica-specific (GC pause, busy disk), but not when all replicas share the cause. Writes are not generally safe to duplicate without idempotency. The median is already below p95, so hedging barely changes it."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "1. Requirements: choose the SLIs",
+   "prompt": "<p>You own the <b>checkout API</b> of an online shop. Define the SLIs you would measure and where you would measure them. What counts as a valid request, and what counts as good?</p>",
+   "hints": [
+    "Think about what a user feels: did it work, and was it fast?",
+    "Exclude what is not your fault (4xx from bad input), and measure as close to the user as you can."
+   ],
+   "reference": "<p>Availability SLI: proportion of valid checkout requests (excluding client 4xx and health checks) that return non-5xx. Latency SLI: proportion of valid requests completed under 500 ms, measured at the load balancer (or client telemetry if available), because server-side timers miss queueing and network time. Optionally a correctness SLI: orders confirmed that later fail reconciliation. Rejected: CPU or host uptime as SLIs, because users do not feel them directly.</p>",
+   "rubric": [
+    "SLIs are ratios of good to valid events",
+    "excludes client errors from the denominator",
+    "measures at LB or client, not only in-process",
+    "rejects resource metrics as SLIs with a reason"
+   ]
+  },
+  {
+   "title": "2. Numbers: throughput, concurrency, budget",
+   "prompt": "<p>Peak is 2,000 checkouts/s, average 1,000/s; mean latency 80 ms, p99 400 ms. The SLO is 99.9% over 30 days. Compute in-flight requests at peak and the monthly error budget in requests and minutes.</p>",
+   "hints": [
+    "L = λW with W in seconds.",
+    "30 days ≈ 2.59 × 10<sup>6</sup> s."
+   ],
+   "reference": "<p>In flight at peak: 2,000 × 0.08 = 160 on average; size pools for the slow periods too, e.g. 2,000 × 0.4 = 800 if many requests sit near p99, so pools of several hundred per region with timeouts to bound them.</p><p>Requests per month ≈ 1,000 × 2.59 × 10<sup>6</sup> ≈ 2.6 × 10<sup>9</sup>; budget 0.1% ≈ 2.6 M failed requests, or about 43 minutes of complete outage.</p>",
+   "rubric": [
+    "uses Little's law with seconds",
+    "notes tail latency inflates concurrency",
+    "≈2.6 B requests and ≈2.6 M budget",
+    "≈43 minutes of outage equivalent"
+   ]
+  },
+  {
+   "title": "3. Dependencies in series",
+   "prompt": "<p>Checkout synchronously calls auth (99.95%), inventory (99.9%), payment provider (99.9%) and its own database (99.95%). Can it meet 99.9%? If not, what design changes fix it?</p>",
+   "hints": [
+    "Multiply.",
+    "Which calls must be synchronous for checkout to succeed, and which can be deferred or degraded?"
+   ],
+   "reference": "<p>0.9995 × 0.999 × 0.999 × 0.9995 ≈ 0.9970, so about 99.7%: the target is missed by 3× in budget terms. Fixes: (1) take inventory off the critical path by reserving asynchronously or allowing small oversell with later reconciliation; (2) cache auth tokens and validate locally (signed tokens), removing auth as a hard dependency; (3) for payment, accept the order and authorise asynchronously with a queue, retrying with idempotency keys; (4) make the database multi-AZ with automatic failover. Each removed or parallelised dependency raises the ceiling.</p>",
+   "rubric": [
+    "computes ≈99.7%",
+    "identifies that series dependencies lower the ceiling",
+    "removes or degrades at least two hard dependencies",
+    "names the consistency trade-off of async inventory/payment"
+   ]
+  },
+  {
+   "title": "4. Redundancy and failure domains",
+   "prompt": "<p>The database is a single primary at 99.95%. You add a synchronous standby in another zone with automatic failover. What availability do you claim, and what assumption are you making?</p>",
+   "hints": [
+    "Parallel formula, then ask: what failures hit both?",
+    "Failover is not instant."
+   ],
+   "reference": "<p>Naively 1 − 0.0005² ≈ 99.99997%, but that assumes independent failures and instant failover. Real limits: failover takes 30 to 120 s each time (counts against the budget), shared failure modes (bad schema migration, a bug in the DB version, region-wide network) take out both, and split-brain protection needs a quorum or fencing. A realistic claim is 99.95 to 99.99%, verified by game days. Rejected: a second async replica with manual failover, because human response time alone burns a 43-minute budget.</p>",
+   "rubric": [
+    "applies the parallel formula",
+    "states the independence assumption and correlated failure modes",
+    "counts failover time against the budget",
+    "mentions fencing or quorum to avoid split brain"
+   ]
+  },
+  {
+   "title": "5. Deep dive: tail latency under fan-out",
+   "prompt": "<p>Checkout reads prices from 20 pricing shards in parallel and waits for all. Each shard is slower than 100 ms 1% of the time. What fraction of checkouts wait over 100 ms, and how do you fix it?</p>",
+   "hints": [
+    "1 − 0.99<sup>20</sup>.",
+    "Think about hedging, reducing fan-out, and partial results."
+   ],
+   "reference": "<p>1 − 0.99<sup>20</sup> ≈ 18% of checkouts. Fixes: hedged requests to a replica after the shard's p95; tied requests; batch prices so each checkout touches fewer shards (co-locate items by catalog), cache prices close to checkout; set a per-shard deadline and fall back to a cached price with later reconciliation. Measure with merged histograms, not averaged percentiles.</p>",
+   "rubric": [
+    "computes ≈18%",
+    "proposes hedged or tied requests with their extra-load cost",
+    "reduces fan-out or caches",
+    "uses deadlines with a fallback"
+   ]
+  },
+  {
+   "title": "6. Failure handling: keep the budget",
+   "prompt": "<p>Describe the alerting and runtime protections that keep the checkout SLO when a dependency degrades.</p>",
+   "hints": [
+    "Alert on burn rate, not on single errors.",
+    "Timeouts, retries, load shedding, circuit breakers: what does each protect?"
+   ],
+   "reference": "<p>Alerting: multi-window burn-rate alerts (page at 14.4× over 1 h confirmed by 5 min; ticket at 1× over 3 days). Runtime: per-call timeouts that fit inside the overall deadline (deadline propagation, as gRPC does); retries only for idempotent calls, with exponential backoff, jitter and a retry budget (e.g. at most 10% extra) to avoid retry storms; circuit breakers to fail fast on a broken dependency; load shedding by priority when in-flight exceeds the Little's-law limit; graceful degradation (skip recommendations, use cached prices). Error budget policy: freeze risky launches when the budget is spent.</p>",
+   "rubric": [
+    "burn-rate alerts with two windows",
+    "timeouts within a propagated deadline",
+    "retries bounded by budget with jitter",
+    "load shedding or circuit breaking tied to concurrency"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why is p99 often more important than the mean for a backend service?",
+   "rubric": [
+    "mean hides a heavy tail",
+    "fan-out amplifies tail latency",
+    "heaviest users and requests are often in the tail",
+    "SLOs and timeouts are set on percentiles"
+   ],
+   "model": "<p>Latency distributions are skewed; a few slow requests barely move the mean. Fan-out turns a backend's p99 into a common user experience (63% at fan-out 100), and the most valuable users with the biggest carts or feeds tend to hit the slowest paths. Timeouts and SLOs are set on percentiles because that is what users and upstream callers experience.</p>"
+  },
+  {
+   "q": "What breaks if you compute fleet availability with the parallel formula across replicas that share a deploy pipeline?",
+   "rubric": [
+    "independence assumption violated",
+    "a bad deploy or config hits all replicas",
+    "claimed nines are far above real",
+    "mitigations: staged rollout, diversity of failure domains"
+   ],
+   "model": "<p>The formula multiplies failure probabilities only if failures are independent. A bad binary or config pushed everywhere at once fails every replica together, so the true availability is close to that of the deploy process, not 1 − p<sup>n</sup>. Mitigate with staged/canary rollouts, cell or zone isolation, and automatic rollback, and report availability from measured SLIs, not from the formula.</p>"
+  },
+  {
+   "q": "When would you not chase another nine?",
+   "rubric": [
+    "cost rises roughly 10× per nine",
+    "users cannot perceive beyond their own network's reliability",
+    "slows feature velocity",
+    "dependencies cap you anyway"
+   ],
+   "model": "<p>Each nine typically needs another level of redundancy, automation and process, so cost and release friction grow steeply. If users reach you over mobile networks that are themselves around 99 to 99.9% reliable, a 99.999% backend is invisible to them. And if a hard dependency is 99.95%, you cannot exceed it without removing that dependency. Spend the money where the error budget is actually being burned.</p>"
+  },
+  {
+   "q": "Why should retries have a budget, and how does that relate to Little's law?",
+   "rubric": [
+    "retries multiply load during an outage",
+    "more in flight raises latency and in-flight count further",
+    "positive feedback loop / metastable failure",
+    "budget caps added load"
+   ],
+   "model": "<p>When a dependency slows, each failed or timed-out call may be retried, adding load exactly when capacity is lowest. By Little's law more load at higher latency means many more requests in flight, which fills pools and queues, which causes more timeouts and more retries: a positive feedback loop that can keep the system down after the trigger is gone (a metastable failure). A retry budget (say 10% of requests) and jittered backoff cap the amplification.</p>"
+  }
+ ],
+ "test": [
+  {
+   "q": "A service handles 500 requests/s with 200 ms average latency. On average how many requests are in flight?",
+   "options": [
+    "2,500",
+    "100",
+    "25",
+    "1,000"
+   ],
+   "answer": 1,
+   "why": "L = λW = 500 × 0.2 = 100."
+  },
+  {
+   "q": "Nearest-rank p90 of [5, 1, 9, 3, 7, 2, 8, 6, 4, 10]?",
+   "options": [
+    "9",
+    "10",
+    "8",
+    "9.5"
+   ],
+   "answer": 0,
+   "why": "Sorted 1..10; rank ceil(0.9 × 10) = 9, the 9th smallest is 9. Nearest-rank never interpolates, so 9.5 is not possible."
+  },
+  {
+   "q": "Each of 50 backends is independently slow 2% of the time. A request waits for all 50. Roughly what share of requests is slow?",
+   "options": [
+    "2%",
+    "100%",
+    "64%",
+    "36%"
+   ],
+   "answer": 2,
+   "why": "1 − 0.98<sup>50</sup> ≈ 1 − 0.364 = 0.636, about 64%. 36% is the share that is fast."
+  },
+  {
+   "q": "Allowed downtime per year at 99.99%?",
+   "options": [
+    "8.76 hours",
+    "5.3 minutes",
+    "4.3 minutes",
+    "52.6 minutes"
+   ],
+   "answer": 3,
+   "why": "0.0001 × 525,600 min ≈ 52.6 min. 8.76 h is three nines, 5.3 min is five nines, 4.3 min is four nines per 30 days."
+  },
+  {
+   "q": "Two independent replicas, each 99.5% available; either can serve. Combined availability?",
+   "options": [
+    "99.0%",
+    "99.75%",
+    "99.9975%",
+    "99.5%"
+   ],
+   "answer": 2,
+   "why": "1 − 0.005² = 1 − 0.000025 = 0.999975."
+  },
+  {
+   "q": "Which is the best SLI for a user-facing API's availability?",
+   "options": [
+    "Share of valid requests that succeed, measured at the load balancer",
+    "Average CPU utilisation",
+    "Host uptime from the hypervisor",
+    "Number of pods running"
+   ],
+   "answer": 0,
+   "why": "An SLI should be a good/valid ratio close to what the user experiences. Resource metrics can be fine while users get errors."
+  },
+  {
+   "q": "Why should an SLA be looser than the internal SLO?",
+   "options": [
+    "Lawyers require round numbers",
+    "So the SLO is breached first, leaving time to act before contractual penalties",
+    "Because SLAs measure latency and SLOs do not",
+    "It should not; they must be equal"
+   ],
+   "answer": 1,
+   "why": "The SLO is the early warning; the SLA carries financial consequences, so it sits below it with margin."
+  },
+  {
+   "q": "A hedged request is sent after the p95 latency. What is the approximate extra request load?",
+   "options": [
+    "About 95%",
+    "Zero",
+    "About 5%",
+    "Exactly 100%"
+   ],
+   "answer": 2,
+   "why": "Only requests still unanswered at p95, about 5%, are duplicated, and some hedges are cancelled once the first answer arrives."
+  },
+  {
+   "q": "In an M/M/1 queue, what happens to average time in system as utilisation goes from 50% to 90%?",
+   "options": [
+    "It roughly doubles",
+    "It stays flat until 100%",
+    "It halves",
+    "It grows about 5×"
+   ],
+   "answer": 3,
+   "why": "Time in system = service time / (1 − ρ): 2× at 50% and 10× at 90%, so about 5× larger. Latency rises long before the server is 'full'."
+  },
+  {
+   "q": "Which statement about durability vs availability is correct?",
+   "options": [
+    "S3's 11 nines are its availability",
+    "A system can be highly durable yet temporarily unavailable",
+    "Higher availability always implies higher durability",
+    "They are the same metric measured differently"
+   ],
+   "answer": 1,
+   "why": "Durability is about not losing data; availability is about answering now. S3 is designed for 11 nines of durability and 99.99% availability."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Little's law?",
+   "a": "<p>L = λ × W: in flight = arrival rate × time in system. Sizes pools and shows how slow dependencies fill them.</p>"
+  },
+  {
+   "q": "Nearest-rank percentile?",
+   "a": "<p>Sort; take element at rank ceil(p/100 × n) (1-based). Never average percentiles across hosts; merge histograms.</p>"
+  },
+  {
+   "q": "Fan-out tail probability?",
+   "a": "<p>1 − (1 − p)<sup>n</sup>; 1% slow × 100 backends ≈ 63% slow requests.</p>"
+  },
+  {
+   "q": "SLI vs SLO vs SLA?",
+   "a": "<p>SLI: measured good/valid ratio. SLO: internal target over a window. SLA: contract with penalties, looser than SLO.</p>"
+  },
+  {
+   "q": "Burn rate?",
+   "a": "<p>Error rate / (1 − SLO). 1 = spend exactly the budget in the window; 14.4 for 1 h = 2% of a 30-day budget.</p>"
+  },
+  {
+   "q": "Downtime for 99.9 / 99.99 / 99.999?",
+   "a": "<p>8.76 h / 52.6 min / 5.26 min per year (43 min / 4.3 min / 26 s per 30 days).</p>"
+  },
+  {
+   "q": "Series vs parallel availability?",
+   "a": "<p>Series: multiply. Parallel: 1 − Π(1 − a), only if failures are independent.</p>"
+  },
+  {
+   "q": "Hedged request?",
+   "a": "<p>Send a second copy to another replica after ~p95; take the first answer. Cuts the tail for ~5% extra load.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Implement the SLO calculator behind this lesson in <code>Slo</code>: nearest-rank <b>percentile</b> (without mutating input, rejecting empty input and bad p), <b>series</b> and <b>parallel</b> availability, <b>downtime per year</b>, <b>error budget remaining</b>, <b>burn rate</b>, <b>Little's law</b> concurrency and <b>fan-out</b> slow probability. The large test shows a p99 that hides a 1% tail and a p99.9 that exposes it. Needs Java 17+.</p>",
+  "filename": "SloMath.java",
+  "run": "java SloMath.java",
+  "rubric": [
+   "percentile uses nearest rank on a sorted copy",
+   "percentile rejects empty input and p outside (0, 100]",
+   "series and parallel handle zero parts",
+   "error budget can go negative",
+   "concurrency converts ms to seconds and rounds up"
+  ],
+  "starter": "import java.util.*;\nimport java.util.function.Supplier;\n\npublic class SloMath {\n\n    public static void main(String[] args) {\n        long[] oneToHundred = new long[100];\n        for (int i = 0; i < 100; i++) oneToHundred[99 - i] = i + 1; // reversed: input is unsorted\n        check(\"p50 of 1..100\", () -> Slo.percentile(oneToHundred, 50), 50L);\n        check(\"p99 of 1..100\", () -> Slo.percentile(oneToHundred, 99), 99L);\n        check(\"p100 is the max\", () -> Slo.percentile(oneToHundred, 100), 100L);\n        check(\"input array is not mutated\", () -> { Slo.percentile(oneToHundred, 50); return oneToHundred[0]; }, 100L);\n        check(\"single sample\", () -> Slo.percentile(new long[]{42}, 99.9), 42L);\n        check(\"duplicates p75\", () -> Slo.percentile(new long[]{5, 100, 5, 5}, 75), 5L);\n        check(\"duplicates p99 hits the outlier\", () -> Slo.percentile(new long[]{5, 100, 5, 5}, 99), 100L);\n        check(\"empty samples rejected\", () -> { try { Slo.percentile(new long[0], 50); return \"accepted\"; }\n                                                 catch (IllegalArgumentException e) { return \"rejected\"; } }, \"rejected\");\n        check(\"p=0 rejected\", () -> { try { Slo.percentile(new long[]{1}, 0); return \"accepted\"; }\n                                      catch (IllegalArgumentException e) { return \"rejected\"; } }, \"rejected\");\n        // 10,000 requests: 99% take 10 ms, 1% take 1,000 ms.\n        long[] big = new long[10_000];\n        for (int i = 0; i < big.length; i++) big[i] = (i % 100 == 7) ? 1_000 : 10;\n        check(\"large: p99 sits exactly at the edge of the slow 1%\", () -> Slo.percentile(big, 99), 10L);\n        check(\"large: p99.9 sees the slow tail\", () -> Slo.percentile(big, 99.9), 1_000L);\n        check(\"large: mean hides the tail\", () -> fmt(Arrays.stream(big).average().orElse(0)), \"19.900000\");\n\n        check(\"series of three 99.9% parts\", () -> fmt(Slo.series(0.999, 0.999, 0.999)), \"0.997003\");\n        check(\"series of nothing is 1\", () -> fmt(Slo.series()), \"1.000000\");\n        check(\"parallel of two 99% replicas\", () -> fmt(Slo.parallel(0.99, 0.99)), \"0.999900\");\n        check(\"parallel of one is itself\", () -> fmt(Slo.parallel(0.95)), \"0.950000\");\n        check(\"parallel of nothing is 0\", () -> fmt(Slo.parallel()), \"0.000000\");\n        check(\"downtime/year at three nines (s)\", () -> Slo.downtimePerYearSeconds(0.999), 31_536L);\n        check(\"downtime/year at four nines (s)\", () -> Slo.downtimePerYearSeconds(0.9999), 3_154L);\n        check(\"downtime/year at 100%\", () -> Slo.downtimePerYearSeconds(1.0), 0L);\n        check(\"error budget half used\", () -> fmt(Slo.errorBudgetRemaining(0.999, 1_000_000, 500)), \"0.500000\");\n        check(\"error budget untouched\", () -> fmt(Slo.errorBudgetRemaining(0.999, 1_000_000, 0)), \"1.000000\");\n        check(\"error budget overspent goes negative\", () -> fmt(Slo.errorBudgetRemaining(0.999, 1_000_000, 3_000)), \"-2.000000\");\n        check(\"burn rate 14.4\", () -> fmt(Slo.burnRate(0.999, 0.0144)), \"14.400000\");\n        check(\"Little's law: 2,000 rps x 80 ms\", () -> Slo.concurrency(2_000, 80), 160L);\n        check(\"Little's law rounds up\", () -> Slo.concurrency(3, 500), 2L);\n        check(\"fan-out 100, 1% slow each\", () -> fmt(Slo.fanoutSlowProbability(0.01, 100)), \"0.633968\");\n        check(\"fan-out 1 equals single\", () -> fmt(Slo.fanoutSlowProbability(0.01, 1)), \"0.010000\");\n        if (failed > 0) { System.out.println(failed + \" test(s) failed\"); System.exit(1); }\n        System.out.println(\"all tests passed\");\n    }\n\n    static String fmt(double v) { return String.format(Locale.ROOT, \"%.6f\", v); }\n\n    static int failed = 0;\n\n    static void check(String name, Supplier<Object> actual, Object expected) {\n        Object got;\n        try { got = actual.get(); }\n        catch (RuntimeException e) { got = \"threw \" + e.getClass().getSimpleName(); }\n        if (Objects.equals(got, expected)) System.out.println(\"PASS \" + name);\n        else { failed++; System.out.println(\"FAIL \" + name + \": expected \" + expected + \", got \" + got); }\n    }\n}\n\nclass Slo {\n    static final long SECONDS_PER_YEAR = 365L * 86_400L;\n\n    /** Nearest-rank percentile: sort a copy, rank = ceil(p/100 * n), return the rank-th smallest.\n     *  0 < p <= 100; empty input or p out of range -> IllegalArgumentException. Do not mutate input. */\n    static long percentile(long[] samples, double p) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** All parts must be up: product of availabilities (1.0 for no parts). */\n    static double series(double... a) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** Any one part is enough (independent failures): 1 - product of (1 - a_i). 0.0 for no parts. */\n    static double parallel(double... a) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** Allowed downtime in a 365-day year, rounded to the nearest second. */\n    static long downtimePerYearSeconds(double availability) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** Fraction of the error budget left: 1 - failed / ((1 - slo) * total). Negative when overspent. */\n    static double errorBudgetRemaining(double slo, long totalRequests, long failedRequests) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** How many times faster than \"exactly on budget\" errors are arriving: errorRate / (1 - slo). */\n    static double burnRate(double slo, double observedErrorRate) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** Little's law L = lambda * W: requests in flight, rounded up. */\n    static long concurrency(double requestsPerSecond, double latencyMillis) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** A request fans out to n backends, each independently slow with probability p.\n     *  Probability that the whole request waits on at least one slow backend. */\n    static double fanoutSlowProbability(double p, int n) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.Supplier;\n\npublic class SloMath {\n\n    public static void main(String[] args) {\n        long[] oneToHundred = new long[100];\n        for (int i = 0; i < 100; i++) oneToHundred[99 - i] = i + 1; // reversed: input is unsorted\n        check(\"p50 of 1..100\", () -> Slo.percentile(oneToHundred, 50), 50L);\n        check(\"p99 of 1..100\", () -> Slo.percentile(oneToHundred, 99), 99L);\n        check(\"p100 is the max\", () -> Slo.percentile(oneToHundred, 100), 100L);\n        check(\"input array is not mutated\", () -> { Slo.percentile(oneToHundred, 50); return oneToHundred[0]; }, 100L);\n        check(\"single sample\", () -> Slo.percentile(new long[]{42}, 99.9), 42L);\n        check(\"duplicates p75\", () -> Slo.percentile(new long[]{5, 100, 5, 5}, 75), 5L);\n        check(\"duplicates p99 hits the outlier\", () -> Slo.percentile(new long[]{5, 100, 5, 5}, 99), 100L);\n        check(\"empty samples rejected\", () -> { try { Slo.percentile(new long[0], 50); return \"accepted\"; }\n                                                 catch (IllegalArgumentException e) { return \"rejected\"; } }, \"rejected\");\n        check(\"p=0 rejected\", () -> { try { Slo.percentile(new long[]{1}, 0); return \"accepted\"; }\n                                      catch (IllegalArgumentException e) { return \"rejected\"; } }, \"rejected\");\n        // 10,000 requests: 99% take 10 ms, 1% take 1,000 ms.\n        long[] big = new long[10_000];\n        for (int i = 0; i < big.length; i++) big[i] = (i % 100 == 7) ? 1_000 : 10;\n        check(\"large: p99 sits exactly at the edge of the slow 1%\", () -> Slo.percentile(big, 99), 10L);\n        check(\"large: p99.9 sees the slow tail\", () -> Slo.percentile(big, 99.9), 1_000L);\n        check(\"large: mean hides the tail\", () -> fmt(Arrays.stream(big).average().orElse(0)), \"19.900000\");\n\n        check(\"series of three 99.9% parts\", () -> fmt(Slo.series(0.999, 0.999, 0.999)), \"0.997003\");\n        check(\"series of nothing is 1\", () -> fmt(Slo.series()), \"1.000000\");\n        check(\"parallel of two 99% replicas\", () -> fmt(Slo.parallel(0.99, 0.99)), \"0.999900\");\n        check(\"parallel of one is itself\", () -> fmt(Slo.parallel(0.95)), \"0.950000\");\n        check(\"parallel of nothing is 0\", () -> fmt(Slo.parallel()), \"0.000000\");\n        check(\"downtime/year at three nines (s)\", () -> Slo.downtimePerYearSeconds(0.999), 31_536L);\n        check(\"downtime/year at four nines (s)\", () -> Slo.downtimePerYearSeconds(0.9999), 3_154L);\n        check(\"downtime/year at 100%\", () -> Slo.downtimePerYearSeconds(1.0), 0L);\n        check(\"error budget half used\", () -> fmt(Slo.errorBudgetRemaining(0.999, 1_000_000, 500)), \"0.500000\");\n        check(\"error budget untouched\", () -> fmt(Slo.errorBudgetRemaining(0.999, 1_000_000, 0)), \"1.000000\");\n        check(\"error budget overspent goes negative\", () -> fmt(Slo.errorBudgetRemaining(0.999, 1_000_000, 3_000)), \"-2.000000\");\n        check(\"burn rate 14.4\", () -> fmt(Slo.burnRate(0.999, 0.0144)), \"14.400000\");\n        check(\"Little's law: 2,000 rps x 80 ms\", () -> Slo.concurrency(2_000, 80), 160L);\n        check(\"Little's law rounds up\", () -> Slo.concurrency(3, 500), 2L);\n        check(\"fan-out 100, 1% slow each\", () -> fmt(Slo.fanoutSlowProbability(0.01, 100)), \"0.633968\");\n        check(\"fan-out 1 equals single\", () -> fmt(Slo.fanoutSlowProbability(0.01, 1)), \"0.010000\");\n        if (failed > 0) { System.out.println(failed + \" test(s) failed\"); System.exit(1); }\n        System.out.println(\"all tests passed\");\n    }\n\n    static String fmt(double v) { return String.format(Locale.ROOT, \"%.6f\", v); }\n\n    static int failed = 0;\n\n    static void check(String name, Supplier<Object> actual, Object expected) {\n        Object got;\n        try { got = actual.get(); }\n        catch (RuntimeException e) { got = \"threw \" + e.getClass().getSimpleName(); }\n        if (Objects.equals(got, expected)) System.out.println(\"PASS \" + name);\n        else { failed++; System.out.println(\"FAIL \" + name + \": expected \" + expected + \", got \" + got); }\n    }\n}\n\nclass Slo {\n    static final long SECONDS_PER_YEAR = 365L * 86_400L;\n\n    /** Nearest-rank percentile: sort a copy, rank = ceil(p/100 * n), return the rank-th smallest.\n     *  0 < p <= 100; empty input or p out of range -> IllegalArgumentException. Do not mutate input. */\n    static long percentile(long[] samples, double p) {\n        if (samples.length == 0 || !(p > 0 && p <= 100)) throw new IllegalArgumentException(\"bad input\");\n        long[] s = samples.clone();\n        Arrays.sort(s);\n        int rank = (int) Math.ceil(p / 100.0 * s.length - 1e-9); // guard 99.9% * 10000 = 9990.000000001\n        return s[Math.max(rank, 1) - 1];\n    }\n\n    /** All parts must be up: product of availabilities (1.0 for no parts). */\n    static double series(double... a) {\n        double r = 1.0;\n        for (double x : a) r *= x;\n        return r;\n    }\n\n    /** Any one part is enough (independent failures): 1 - product of (1 - a_i). 0.0 for no parts. */\n    static double parallel(double... a) {\n        if (a.length == 0) return 0.0;\n        double allDown = 1.0;\n        for (double x : a) allDown *= (1 - x);\n        return 1 - allDown;\n    }\n\n    /** Allowed downtime in a 365-day year, rounded to the nearest second. */\n    static long downtimePerYearSeconds(double availability) {\n        return Math.round((1 - availability) * SECONDS_PER_YEAR);\n    }\n\n    /** Fraction of the error budget left: 1 - failed / ((1 - slo) * total). Negative when overspent. */\n    static double errorBudgetRemaining(double slo, long totalRequests, long failedRequests) {\n        double allowed = (1 - slo) * totalRequests;\n        return 1 - failedRequests / allowed;\n    }\n\n    /** How many times faster than \"exactly on budget\" errors are arriving: errorRate / (1 - slo). */\n    static double burnRate(double slo, double observedErrorRate) {\n        return observedErrorRate / (1 - slo);\n    }\n\n    /** Little's law L = lambda * W: requests in flight, rounded up. */\n    static long concurrency(double requestsPerSecond, double latencyMillis) {\n        return (long) Math.ceil(requestsPerSecond * latencyMillis / 1000.0 - 1e-9);\n    }\n\n    /** A request fans out to n backends, each independently slow with probability p.\n     *  Probability that the whole request waits on at least one slow backend. */\n    static double fanoutSlowProbability(double p, int n) {\n        return 1 - Math.pow(1 - p, n);\n    }\n}\n"
+ }
+}

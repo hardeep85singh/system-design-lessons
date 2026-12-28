@@ -1,0 +1,520 @@
+{
+ "id": "sd-rate-limiting-algorithms-v1",
+ "title": "Rate limiting algorithms: from fixed windows to token buckets",
+ "kind": "system-design",
+ "level": "basic",
+ "category": "06-resilience-and-ops",
+ "minutes": 55,
+ "learner": "cloud engineer strong in distributed systems and OS internals, codes Java, preparing for L5/SD3; wants each limiter's exact semantics, memory cost and the way Stripe, Cloudflare, NGINX and Envoy actually run them",
+ "why": "<p>Without a limit, one client's retry loop, scraper or bug can use all of a service's threads, connections or database capacity, and every other client times out. A rate limiter decides, per key (user, API key, IP, tenant), whether this request is allowed right now. The algorithms differ in what they let through at window edges, how much burst they allow, how much memory they use per key and whether they can be made atomic across a fleet of gateways. \"Design a rate limiter\" is one of the most common interview questions, and the follow-ups are exactly those differences.</p>",
+ "analogy": "<p>A <b>token bucket</b> is a prepaid transit card topped up automatically at a fixed rate up to a maximum balance: you can spend the saved balance in a burst, then you are limited to the top-up rate. In OS terms it is the same as a Linux <code>tc</code> token bucket filter shaping a network interface. Where it breaks: a transit card is one object in one pocket, while a distributed limiter has the same \"card\" read and updated concurrently by dozens of gateway servers, so the balance check and the spend must be one atomic step, or the card can be spent twice.</p>",
+ "steps": [
+  {
+   "title": "What we limit, where, and what the client sees",
+   "body": "<p>Three decisions before any algorithm:</p><ul><li><b>Key</b>: what is counted. API key or user id for fairness between customers; IP for unauthenticated traffic (shared NATs and IPv6 ranges make IPs a poor identity); tenant for multi-tenant fairness; or (key, endpoint) because a search call costs far more than a read.</li><li><b>Where</b>: client-side (polite SDKs), the edge or API gateway (most common: rejects before work is done), or inside the service (knows the real cost, such as rows scanned). Limits close to the client save the most work; limits close to the resource are the most accurate.</li><li><b>Response</b>: HTTP <code>429 Too Many Requests</code> with <code>Retry-After</code>, and often headers telling the client its limit and remaining quota (there is an IETF draft standardising <code>RateLimit</code> headers). Rejecting must be far cheaper than serving, or the limiter itself becomes the bottleneck.</li></ul><p>Also decide <b>hard vs soft</b>: reject, or queue and delay (shaping). And whether the limit protects the <i>service</i> (global capacity, load shedding) or enforces a <i>contract</i> (per-customer quota). They are different limiters.</p>",
+   "check": {
+    "q": "A public API's limits are keyed on client IP. Which statements are true?",
+    "options": [
+     "Thousands of users behind one corporate NAT or mobile carrier gateway can share one limit and block each other",
+     "An attacker with an IPv6 /64 can rotate through many addresses and get a fresh limit for each",
+     "IP keying is the best choice for authenticated APIs, because it needs no lookup",
+     "For authenticated traffic, keying on API key or account id gives each customer their own limit",
+     "IP-based limiting is useless and should never be used"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Carrier-grade NAT puts many users behind one address, and a single IPv6 /64 contains 2^64 addresses, so IP is a weak identity in both directions. Authenticated traffic has a better key, the account. IP limits still matter for unauthenticated endpoints such as login and signup, so 'never use' is wrong, and they are not the best choice when an account key exists."
+   }
+  },
+  {
+   "title": "Fixed window counter, and its boundary burst",
+   "body": "<p>Count requests per key in fixed windows: <code>window = floor(now / w)</code>, key <code>user:42:window</code>. Allow if <code>count &lt; limit</code>, then increment. In Redis this is one <code>INCR</code> plus an <code>EXPIRE</code>: tiny memory (one counter per key), O(1), trivially atomic.</p><p>The flaw: the limit holds per window, not per any interval of length w. A client can send <code>limit</code> requests at the end of one window and <code>limit</code> more at the start of the next, so 2x the limit in a very short time. A second, smaller problem: all clients' windows reset at the same instant, which synchronises their retries into a spike at the top of each minute.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       999,
+       999,
+       999,
+       999,
+       999,
+       1000,
+       1000,
+       1000,
+       1000,
+       1000
+      ],
+      "hot": [
+       0,
+       1,
+       2,
+       3,
+       4
+      ],
+      "pointers": {
+       "w0": 0
+      },
+      "state": "limit 5 per 1000 ms\nwindow 0 = [0,1000): count 5",
+      "note": "Five requests at t=999 ms all fit in window 0."
+     },
+     {
+      "cells": [
+       999,
+       999,
+       999,
+       999,
+       999,
+       1000,
+       1000,
+       1000,
+       1000,
+       1000
+      ],
+      "hot": [
+       5
+      ],
+      "pointers": {
+       "w1": 5
+      },
+      "state": "window 1 = [1000,2000): count reset to 0, then 1",
+      "note": "One millisecond later a new window starts and the counter resets."
+     },
+     {
+      "cells": [
+       999,
+       999,
+       999,
+       999,
+       999,
+       1000,
+       1000,
+       1000,
+       1000,
+       1000
+      ],
+      "hot": [
+       5,
+       6,
+       7,
+       8,
+       9
+      ],
+      "pointers": {
+       "w1": 5
+      },
+      "state": "window 1: count 5\nallowed in 2 ms: 10",
+      "note": "Ten requests in 2 ms, double the limit, and every one was legal under fixed windows."
+     },
+     {
+      "cells": [
+       999,
+       999,
+       999,
+       999,
+       999,
+       1000,
+       1000,
+       1000,
+       1000,
+       1000
+      ],
+      "hot": [
+       5
+      ],
+      "pointers": {
+       "blocked": 5
+      },
+      "state": "sliding log: (0, 1000] already holds 5 entries",
+      "note": "A sliding limiter looks at the last 1000 ms instead, so the request at t=1000 is rejected."
+     }
+    ]
+   },
+   "check": {
+    "q": "Limit 100 per minute with fixed windows aligned to the clock. What is the most requests one client can get through in any 2-second span?",
+    "options": [
+     "100",
+     "200",
+     "About 3.3 (100/60 x 2)",
+     "Unlimited, because fixed windows have no upper bound",
+     "150"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "100 in the last second of one minute and 100 in the first second of the next, so 200. The per-window cap still holds, so it is not unlimited. 3.3 is the average rate, not the worst case; the limiter never enforces an average over short spans."
+   }
+  },
+  {
+   "title": "Sliding log and sliding window counter",
+   "body": "<p><b>Sliding log</b>: store the timestamp of every allowed request (a deque, or a Redis sorted set with <code>ZREMRANGEBYSCORE</code> + <code>ZCARD</code> + <code>ZADD</code>). Evict entries older than <code>now - w</code>; allow if fewer than <code>limit</code> remain. Exact for every interval of length w, but memory is O(limit) per key: 1,000 requests/minute at 16 bytes each is 16 KB per key, 16 GB for a million active keys.</p><p><b>Sliding window counter</b>: keep only the current and previous fixed-window counts and assume the previous window's requests were spread evenly:</p><pre>estimate = prev x (w - elapsedInCurrent) / w + curr\nallow if estimate &lt; limit</pre><p>Two counters per key, still O(1), and it removes most of the boundary burst. It is an approximation: if the previous window's requests were all at its end, it under-counts. Cloudflare published that this approach mis-decided about 0.003% of 400 million requests in their analysis, small enough to use at their scale.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n subgraph PW[\"previous window [0,60s): 80 requests\"]\n  A[\"assume spread evenly\"]\n end\n subgraph CW[\"current window [60s,120s): 30 so far, now = 75s\"]\n  B[\"elapsed 15s of 60s\"]\n end\n PW --> E[\"80 x 45/60 = 60\"]\n CW --> F[\"+ 30\"]\n E --> G[\"estimate 90 < limit 100: allow\"]\n F --> G\n"
+   },
+   "check": {
+    "q": "Sliding window counter, limit 60 per 60 s. The previous window allowed 80 requests (the limit was just lowered). The current window has 20 so far, and now is 30 s into it. Which statement is true?",
+    "options": [
+     "Estimate = 80 x 30/60 + 20 = 60, so the request is rejected",
+     "Estimate = 80 + 20 = 100, so it is rejected",
+     "Estimate = 20, because the previous window has ended, so it is allowed",
+     "Estimate = 80 x 30/60 = 40, the current window's count is ignored, so it is allowed"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "Half of the sliding 60 s window overlaps the previous fixed window, so it contributes half its count, 40, plus the current 20: 60. The rule is allow only if estimate < limit, and 60 is not below 60, so it is rejected. Summing both windows fully over-counts; ignoring the previous window turns it back into a fixed window; dropping the current count ignores the newest requests."
+   }
+  },
+  {
+   "title": "Token bucket and leaky bucket",
+   "body": "<p><b>Token bucket</b>: a bucket holds up to <b>B</b> tokens (burst) and gains <b>r</b> tokens per second. A request takes <i>cost</i> tokens if available. State is two numbers: tokens and last refill time, and refill is computed lazily on each request: <code>tokens = min(B, tokens + (now - last) x r)</code>. It allows a burst of B after idle time, and a long-run rate of r. Weighted costs (an expensive endpoint costs 10) come for free. Used by AWS API Gateway (rate and burst settings), Stripe's request limiter and Envoy's local rate limit filter.</p><p><b>Leaky bucket</b>: requests enter a queue of size B and leave at a fixed rate r. Output is perfectly smooth; bursts are absorbed as delay, not passed downstream, and overflow is rejected. NGINX <code>limit_req</code> is described as a leaky bucket: <code>burst</code> sets the queue size and <code>nodelay</code> serves queued requests at once while still accounting for them.</p><p><b>GCRA</b> (generic cell rate algorithm, from ATM networks) implements the same behaviour as a leaky bucket with one stored timestamp per key (the theoretical arrival time), which makes it popular in Redis-based limiters.</p><p>Choosing: token bucket when short bursts are fine for the backend (API quotas); leaky bucket when the downstream needs a steady rate (a payment processor, a legacy database).</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart TD\n R[\"request at time now, cost c\"] --> F[\"refill: tokens = min(B, tokens + (now - last) x r), then last = now\"]\n F --> Q{\"tokens >= c ?\"}\n Q -->|yes| A[\"tokens -= c, allow\"]\n Q -->|no| D[\"reject 429, Retry-After = (c - tokens) / r\"]\n"
+   },
+   "check": {
+    "q": "Token bucket with B = 10 and r = 1 token/s. A client is idle for 5 minutes, then sends 30 requests in one second. Which statements are true?",
+    "options": [
+     "About 10 or 11 are allowed in that second, because the bucket was capped at 10 during the idle period",
+     "300 are allowed because the client saved 5 minutes of tokens",
+     "After the burst, the client sustains about 1 request per second",
+     "A leaky bucket with queue 10 and rate 1/s would forward the accepted requests to the backend at 1 per second instead of all at once",
+     "Token bucket state per key is O(B), one entry per token"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "Refill is capped at B, so idle time saves at most 10 tokens, plus about one more refilled during that second. Afterwards the refill rate limits it to 1/s. A leaky bucket queues and releases at the fixed rate, smoothing the burst. Token bucket state is just a count and a timestamp, O(1), not one entry per token."
+   }
+  },
+  {
+   "title": "Making it distributed: atomicity and where the counter lives",
+   "body": "<p>With 50 gateway servers, a per-server limiter of 100/s lets a client get up to 5,000/s by spreading requests. Options:</p><ul><li><b>Central store</b> (Redis): every request does read-refill-check-write on the key. Doing GET then SET from the gateway is a race: two gateways both read 1 token left and both allow. Make it atomic with a <b>Lua script</b> (Redis runs it single-threaded) or with atomic primitives (<code>INCR</code> for fixed windows). Cost: one network round trip per request (~0.5 to 1 ms in one AZ) and a hard dependency.</li><li><b>Local limiters with a global budget</b>: each node gets limit / N, or periodically syncs counts. Cheap, but inaccurate when traffic is uneven or N changes.</li><li><b>Hybrid</b>: decide locally and asynchronously reconcile counts every 100 ms or so. Allows brief overshoot in exchange for no per-request network hop.</li></ul><p>Scaling the store: shard keys across Redis nodes with consistent hashing (Redis Cluster hash slots). A single hot key (one giant customer) cannot be sharded; give it a local pre-limiter or split its budget into sub-keys.</p><p>Time: prefer the store's clock (Redis <code>TIME</code> inside the script) or monotonic clocks, so that gateways with skewed clocks do not refill buckets differently.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n participant C as Client\n participant G1 as Gateway 1\n participant G2 as Gateway 2\n participant R as Redis shard\n C->>G1: request A\n C->>G2: request B (same key)\n G1->>R: EVALSHA token_bucket(key, now, cost)\n G2->>R: EVALSHA token_bucket(key, now, cost)\n Note over R: scripts run one at a time, no interleaving\n R-->>G1: allowed, 0 left\n R-->>G2: rejected, retry in 1 s\n G1-->>C: 200\n G2-->>C: 429 Retry-After 1\n"
+   },
+   "check": {
+    "q": "Gateways implement a token bucket in Redis with GET key, compute in Java, then SET key. Under concurrency, which statements are true?",
+    "options": [
+     "Two gateways can both read the same token count and both allow, so the limit is exceeded",
+     "Moving the read-compute-write into one Lua script fixes the race because Redis executes a script atomically",
+     "Wrapping GET and SET in MULTI/EXEC without WATCH makes the computation atomic",
+     "Using each gateway's local wall clock to compute refill can give extra tokens when clocks are skewed",
+     "The race only matters with more than 100 gateways"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "GET then SET is a classic lost update: both see the same balance. A Lua script runs without interleaving, so the check and spend are one step. MULTI/EXEC queues commands, so the GET result is not available to compute the SET inside the same transaction; without WATCH and retry it does not protect read-modify-write. A gateway whose clock runs ahead computes a bigger elapsed time and adds tokens. Two gateways are enough to race."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<ul><li><b>Stripe</b> (engineering blog, 2017): token buckets in Redis for a per-user request rate limiter, a concurrent-requests limiter (caps in-flight requests, not rate), and two load shedders that drop low-priority traffic when the fleet or workers are saturated. Lesson: per-client quotas and service-protection shedding are separate limiters.</li><li><b>Cloudflare</b>: sliding window counter per PoP, counters in memcache (Twemproxy sharding with consistent hashing, atomic INCR). Anycast sends a client's traffic to the same PoP, so each PoP counts independently with no global coordination.</li><li><b>NGINX</b> <code>limit_req</code>: leaky bucket keyed by a variable (often <code>$binary_remote_addr</code>) in a shared memory zone across worker processes on one host; <code>burst</code> and <code>nodelay</code> tune queueing.</li><li><b>Envoy</b>: a local token-bucket filter per proxy, plus global limiting through an external gRPC rate limit service; the reference implementation (envoyproxy/ratelimit) keeps fixed-window counters per time unit in Redis.</li><li><b>AWS API Gateway</b>: token bucket with account-level and per-stage or per-usage-plan rate and burst settings; it returns 429 when exceeded.</li><li><b>Guava RateLimiter</b>: in-process, stores the next free time and \"stored permits\"; the warm-up variant ramps the rate up after idle so a cold cache is not flooded.</li></ul>",
+   "check": {
+    "q": "Which pairings of system and mechanism are correct?",
+    "options": [
+     "NGINX limit_req: leaky bucket with a burst queue",
+     "Cloudflare: one global counter in a single US data center for every request worldwide",
+     "Stripe: separate limiters for per-user rate, concurrent requests and load shedding",
+     "Envoy: only a global limiter; no per-proxy option exists",
+     "Guava RateLimiter: in-process, with an optional warm-up ramp"
+    ],
+    "answer": [
+     0,
+     2,
+     4
+    ],
+    "why": "NGINX documents limit_req as a leaky bucket with burst. Stripe described four limiter types, including concurrency and shedding. Guava is in-process with SmoothBursty and SmoothWarmingUp variants. Cloudflare counts per PoP, relying on anycast, not a single global store. Envoy has a local token-bucket filter as well as the global service."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements",
+   "prompt": "<p>Design a rate limiter for a public REST API behind a fleet of 50 gateway servers. List functional and non-functional requirements and the questions you would ask the interviewer.</p>",
+   "hints": [
+    "Who is limited, by what key, at what granularity?",
+    "What happens to the API if the limiter itself is down?"
+   ],
+   "reference": "<p><b>Functional</b>: per API key limits (for example 1,000 requests/minute, burst 100); per-endpoint costs; different tiers per plan; return 429 with Retry-After and remaining-quota headers; operators change limits without redeploying.</p><p><b>Non-functional</b>: adds under 1 ms p99 to each request; handles 1M requests/s; limits accurate within a few percent across the fleet; highly available: if the limiter fails, the API keeps serving (fail open) except for sensitive endpoints such as login (fail closed).</p><p><b>Questions</b>: hard reject or shaping? Exact or approximate counting acceptable? Is the goal customer fairness, cost control or protecting the backend? Single region or global limits?</p>",
+   "rubric": [
+    "names the limiting key and granularity",
+    "states a latency budget for the limiter",
+    "states accuracy tolerance",
+    "decides fail-open vs fail-closed",
+    "includes client-visible behaviour (429, Retry-After)"
+   ]
+  },
+  {
+   "title": "Capacity estimate",
+   "prompt": "<p>Assume 1M requests/s, 1M keys active at once, limits around 1,000/minute. Compare the memory of a sliding log with a token bucket, and estimate store operations and shards. Show the arithmetic.</p>",
+   "hints": [
+    "A sorted-set entry costs tens of bytes in Redis.",
+    "One Redis shard handles on the order of 100k simple script calls per second."
+   ],
+   "reference": "<p><b>Token bucket</b>: 2 numbers + key, about 100 bytes per key in Redis with overhead. 1M keys x 100 B = 100 MB.</p><p><b>Sliding log</b>: up to 1,000 entries per key x ~16 B (more in a Redis sorted set, closer to 50+ B with overhead) = 16 to 50 KB per key; 1M keys = 16 to 50 GB. That rules it out at this scale.</p><p><b>Sliding window counter</b>: 2 counters per key, about 100 to 150 MB.</p><p><b>Store load</b>: 1M script calls/s; at roughly 100k per shard that is about 10 shards, run 16 for headroom, with replicas. <b>Latency</b>: one same-AZ round trip, about 0.5 ms.</p>",
+   "rubric": [
+    "computes token bucket memory around 100 MB",
+    "shows sliding log memory grows with the limit and reaches tens of GB",
+    "estimates shard count from per-shard throughput",
+    "states the per-request latency cost"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the limiter's interface, the rule configuration and the stored state per key.</p>",
+   "hints": [
+    "The gateway needs a yes/no plus data for response headers.",
+    "Rules change more often than code."
+   ],
+   "reference": "<p><b>Interface</b>: <code>check(key, rule_id, cost) -&gt; {allowed, remaining, retry_after_ms}</code>.</p><p><b>Rules</b> (config service, cached in each gateway, pushed on change): <code>{rule_id, match: {plan, endpoint}, algorithm: token_bucket, capacity, refill_per_sec, cost, fail_mode: open|closed}</code>.</p><p><b>State</b> (Redis hash): key <code>rl:{api_key}:{rule_id}</code>, fields <code>tokens</code> (in milli-tokens, an integer), <code>ts</code> (ms); TTL = time to refill fully, so idle keys disappear on their own. The braces keep one client's keys in one Redis Cluster slot.</p><p>Rejected: storing per-request logs (memory), and per-gateway counters only (5,000/s leak with 50 gateways).</p>",
+   "rubric": [
+    "returns remaining and retry-after, not just a boolean",
+    "rules are data, not code",
+    "state is O(1) per key with TTL for cleanup",
+    "names a rejected alternative"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Place the limiter in the request path and draw the components: gateways, rule config, counter store. Say what happens on each request.</p>",
+   "hints": [
+    "Rules are read on every request; where should they live?",
+    "The counter update must be atomic."
+   ],
+   "reference": "<p>Client -&gt; load balancer -&gt; gateway. The gateway authenticates, maps the request to rules (cached in memory, refreshed from a config service), then calls a Lua token-bucket script on the Redis shard owning the key (Redis Cluster). If allowed, it forwards to the backend and adds <code>RateLimit-*</code> headers; otherwise it returns 429 with Retry-After.</p><p>A small in-process token bucket per gateway in front of Redis absorbs abusive floods (for example 10x the global limit) without touching Redis. Metrics: allowed and rejected per rule and per key, Redis latency, and fail-open events.</p><p>Rejected: a separate limiter microservice hop (adds a network hop and another service to run, with no gain over calling Redis directly) unless the fleet is heterogeneous, as in Envoy's global rate limit service.</p>",
+   "rubric": [
+    "limiter runs at the gateway before backend work",
+    "rules cached locally",
+    "atomic update in a sharded store",
+    "local pre-limiter for floods",
+    "metrics for rejections and fail-open"
+   ]
+  },
+  {
+   "title": "Deep dive: the atomic token bucket",
+   "prompt": "<p>Write the logic of the Redis Lua script (pseudocode) for a token bucket and explain why it is safe under concurrency, which clock it uses, and how it computes Retry-After.</p>",
+   "hints": [
+    "Refill lazily from elapsed time.",
+    "Integers avoid floating-point drift."
+   ],
+   "reference": "<pre>now = redis TIME in ms\ntokens, ts = HMGET key tokens ts (default: capacity*1000, now)\nif now &gt; ts: tokens = min(capacity*1000, tokens + (now - ts) * rate)\nif tokens &gt;= cost*1000: tokens -= cost*1000; allowed = 1\nelse: allowed = 0; retry_ms = ceil((cost*1000 - tokens) / rate)\nHSET key tokens tokens ts max(now, ts); PEXPIRE key ttl\nreturn allowed, floor(tokens/1000), retry_ms</pre><p>Safe because Redis executes the script without interleaving other commands on that shard. It uses the server's clock, so gateway skew does not matter, and it never moves <code>ts</code> backwards. Milli-tokens as integers keep <code>elapsed x rate</code> exact. Rejected: client-side GET/SET (lost updates) and WATCH/MULTI optimistic retries (retry storms on hot keys).</p>",
+   "rubric": [
+    "lazy refill from elapsed time capped at capacity",
+    "check and decrement in one atomic script",
+    "uses server time or monotonic time",
+    "computes retry-after from the token deficit",
+    "sets a TTL so idle keys expire"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>What happens when a Redis shard is down or slow, when a single customer key is extremely hot, when a whole region fails over, and when clients retry immediately on 429?</p>",
+   "hints": [
+    "A limiter outage should not become an API outage.",
+    "429 without guidance invites a retry storm."
+   ],
+   "reference": "<ul><li><b>Redis down or slow</b>: tight timeout (a few ms). On error, fail open for most rules (fall back to the local per-gateway bucket with limit / N), fail closed for login and expensive endpoints. Alert, because limits are now approximate.</li><li><b>Hot key</b>: one shard serves all its calls. Use the local pre-limiter, or split the key into k sub-buckets, each with limit / k, chosen at random.</li><li><b>Region failover</b>: counters are per region; after failover clients may get a fresh budget. Usually acceptable; for strict quotas (billing), reconcile from usage logs.</li><li><b>Retry storms</b>: always send Retry-After; SDKs use exponential backoff with jitter; repeated violators get a longer penalty.</li><li><b>Config mistakes</b>: a bad rule can block everyone; roll out rules gradually, with a shadow (log-only) mode first.</li></ul>",
+   "rubric": [
+    "chooses fail-open or fail-closed per rule with a local fallback",
+    "handles hot keys",
+    "addresses region failover or cross-region counters",
+    "uses Retry-After plus client backoff to avoid retry storms",
+    "mentions shadow mode or staged rollout of rules"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why do token buckets dominate API rate limiting while leaky buckets dominate traffic shaping?",
+   "rubric": [
+    "token bucket allows bounded bursts with a long-run rate",
+    "API clients are bursty and the backend can absorb short bursts",
+    "leaky bucket produces a constant output rate",
+    "shaping protects downstreams that cannot absorb bursts, at the cost of queueing delay"
+   ],
+   "model": "<p>API traffic is naturally bursty (a page load fires 20 calls), and the backend can usually absorb a short burst, so a token bucket's B and r fit: allow the burst, cap the average. Shaping is for a downstream that needs a steady rate; the leaky bucket turns bursts into queueing delay and outputs exactly r per second, at the cost of added latency and a queue to manage.</p>"
+  },
+  {
+   "q": "What breaks if each of 50 gateways enforces the full limit locally with no shared state?",
+   "rubric": [
+    "effective limit becomes up to 50x",
+    "depends on how the load balancer spreads a client",
+    "adding gateways silently raises limits",
+    "limit/N per node fixes the average but is wrong for uneven traffic"
+   ],
+   "model": "<p>A client spread across all gateways gets up to 50x its limit, and scaling the fleet up quietly raises everyone's limits. Dividing the limit by N helps only if each client's traffic is spread evenly; with sticky connections a client may hit one gateway and get only 1/50 of its quota.</p>"
+  },
+  {
+   "q": "When would you not put the rate limiter at the API gateway?",
+   "rubric": [
+    "when cost is known only inside the service (rows scanned, GPU seconds)",
+    "when protecting a specific downstream (database) rather than the API",
+    "for concurrency limits that depend on in-flight work",
+    "client-side limiting to stay under a third party's quota"
+   ],
+   "model": "<p>When the cost of a request is only known after work starts (a query's rows scanned, ML inference time), the service must limit on that cost. When the scarce thing is a specific dependency (one database), limit at its client. When the issue is concurrency, not rate, use a concurrency limiter in the service. And when you are calling a third party, limit on your side so you never hit their 429s.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Implement five limiters, each taking the current time in ms as an argument: <code>TokenBucket</code> (starts full, integer milli-tokens, weighted cost, ignores a clock that goes backwards), <code>LeakyBucket</code> as a bounded queue draining at a fixed rate, <code>FixedWindow</code> (floorDiv for negative times), <code>SlidingLog</code> (window <code>(now - w, now]</code>, rejected requests not logged) and <code>SlidingWindowCounter</code> (weighted previous window, integer comparison). The tests include the boundary burst, idle gaps and a 1M-request run. Java 17 or later.</p>",
+  "filename": "RateLimitLab.java",
+  "run": "java RateLimitLab.java",
+  "starter": "import java.util.*;\n\npublic class RateLimitLab {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        failed += check(\"token bucket: starts full, allows a burst up to capacity\", () -> {\n            TokenBucket b = new TokenBucket(5, 1);\n            int ok = 0;\n            for (int i = 0; i < 6; i++) if (b.tryAcquire(0, 1)) ok++;\n            return ok == 5;\n        });\n\n        failed += check(\"token bucket: refills over time but never above capacity\", () -> {\n            TokenBucket b = new TokenBucket(5, 1);\n            for (int i = 0; i < 5; i++) b.tryAcquire(0, 1);\n            boolean one = b.tryAcquire(1000, 1) && !b.tryAcquire(1000, 1);\n            int ok = 0;\n            for (int i = 0; i < 10; i++) if (b.tryAcquire(60_000, 1)) ok++;\n            return one && ok == 5;\n        });\n\n        failed += check(\"token bucket: fractional refill (2 tokens/s)\", () -> {\n            TokenBucket b = new TokenBucket(1, 2);\n            boolean first = b.tryAcquire(0, 1);\n            boolean at250 = b.tryAcquire(250, 1);   // only half a token\n            boolean at500 = b.tryAcquire(500, 1);   // one full token now\n            return first && !at250 && at500;\n        });\n\n        failed += check(\"token bucket: weighted cost, and cost above capacity is never allowed\", () -> {\n            TokenBucket b = new TokenBucket(5, 1);\n            boolean a = b.tryAcquire(0, 3), c = b.tryAcquire(0, 3), d = b.tryAcquire(0, 2);\n            TokenBucket big = new TokenBucket(5, 1000);\n            return a && !c && d && !big.tryAcquire(10_000, 6);\n        });\n\n        failed += check(\"token bucket: a clock that goes backwards adds no tokens\", () -> {\n            TokenBucket b = new TokenBucket(2, 1);\n            b.tryAcquire(5000, 1); b.tryAcquire(5000, 1);\n            boolean back = b.tryAcquire(1000, 1);\n            boolean later = b.tryAcquire(6000, 1);\n            return !back && later;\n        });\n\n        failed += check(\"token bucket: zero capacity rejects everything\", () -> {\n            TokenBucket b = new TokenBucket(0, 10);\n            return !b.tryAcquire(0, 1) && !b.tryAcquire(100_000, 1);\n        });\n\n        failed += check(\"leaky bucket: queue fills to capacity, then drains at a fixed rate\", () -> {\n            LeakyBucket l = new LeakyBucket(3, 1);\n            int ok = 0;\n            for (int i = 0; i < 5; i++) if (l.offer(0)) ok++;\n            boolean afterOne = l.offer(1000) && !l.offer(1000);\n            boolean afterLong = l.offer(10_000) && l.offer(10_000) && l.offer(10_000) && !l.offer(10_000);\n            return ok == 3 && afterOne && afterLong;\n        });\n\n        failed += check(\"fixed window: allows 2x the limit across a boundary\", () -> {\n            FixedWindow f = new FixedWindow(5, 1000);\n            int ok = 0;\n            for (int i = 0; i < 5; i++) if (f.tryAcquire(999)) ok++;\n            for (int i = 0; i < 6; i++) if (f.tryAcquire(1000)) ok++;\n            return ok == 10;\n        });\n\n        failed += check(\"fixed window: zero limit and negative time\", () -> {\n            FixedWindow z = new FixedWindow(0, 1000);\n            FixedWindow f = new FixedWindow(1, 1000);\n            return !z.tryAcquire(5) && f.tryAcquire(-1) && !f.tryAcquire(-500) && f.tryAcquire(0);\n        });\n\n        failed += check(\"sliding log: blocks the boundary burst, window is (now - w, now]\", () -> {\n            SlidingLog s = new SlidingLog(5, 1000);\n            int ok = 0;\n            for (int i = 0; i < 5; i++) if (s.tryAcquire(999)) ok++;\n            boolean at1000 = s.tryAcquire(1000);\n            boolean at1998 = s.tryAcquire(1998);\n            boolean at1999 = s.tryAcquire(1999);\n            return ok == 5 && !at1000 && !at1998 && at1999;\n        });\n\n        failed += check(\"sliding log: memory stays bounded by the limit\", () -> {\n            SlidingLog s = new SlidingLog(3, 1000);\n            for (int t = 0; t < 10_000; t++) s.tryAcquire(t);\n            return s.size() <= 3;\n        });\n\n        failed += check(\"sliding window counter: weights the previous window\", () -> {\n            SlidingWindowCounter c = new SlidingWindowCounter(10, 1000);\n            int ok = 0;\n            for (int i = 0; i < 11; i++) if (c.tryAcquire(900)) ok++;          // window 0: 10 allowed\n            int ok2 = 0;\n            for (int i = 0; i < 5; i++) if (c.tryAcquire(1200)) ok2++;         // 10*0.8 + n < 10: n = 0,1 -> 2 allowed\n            int ok3 = 0;\n            for (int i = 0; i < 20; i++) if (c.tryAcquire(2500)) ok3++;        // prev = 2: 2*0.5 + n < 10 -> 9 allowed\n            return ok == 10 && ok2 == 2 && ok3 == 9;\n        });\n\n        failed += check(\"sliding window counter: an idle gap of 2+ windows forgets the past\", () -> {\n            SlidingWindowCounter c = new SlidingWindowCounter(4, 1000);\n            for (int i = 0; i < 4; i++) c.tryAcquire(500);\n            int ok = 0;\n            for (int i = 0; i < 6; i++) if (c.tryAcquire(5100)) ok++;\n            return ok == 4;\n        });\n\n        failed += check(\"large: 1M requests at 1 ms spacing through a 100/s, burst-10 bucket\", () -> {\n            TokenBucket b = new TokenBucket(10, 100);\n            long ok = 0;\n            for (long t = 0; t < 1_000_000; t++) if (b.tryAcquire(t, 1)) ok++;\n            SlidingLog s = new SlidingLog(100, 1000);\n            long ok2 = 0;\n            for (long t = 0; t < 1_000_000; t++) if (s.tryAcquire(t)) ok2++;\n            return ok == 100_009 && ok2 == 100_000;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    interface Case { boolean run() throws Exception; }\n\n    static int check(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n\n    // All limiters take the current time in milliseconds as an argument, so tests are deterministic.\n\n    // Token bucket. Starts full. Refills ratePerSec tokens per second, capped at capacity.\n    // Tip: keep tokens in thousandths (milli-tokens) as a long: elapsedMs * ratePerSec is then exact.\n    static class TokenBucket {\n        final long capacity, ratePerSec;\n        long milliTokens;\n        long lastMs = Long.MIN_VALUE;\n\n        TokenBucket(long capacity, long ratePerSec) {\n            this.capacity = capacity; this.ratePerSec = ratePerSec; this.milliTokens = capacity * 1000;\n        }\n\n        boolean tryAcquire(long nowMs, long cost) {\n            throw new UnsupportedOperationException(\"TODO TokenBucket.tryAcquire\");\n        }\n    }\n\n    // Leaky bucket as a queue: holds up to `capacity` pending requests, drains leakPerSec per second.\n    // offer() returns true if the request fits in the queue (it will be processed at the drain rate).\n    static class LeakyBucket {\n        final long capacity, leakPerSec;\n        long milliLevel;\n        long lastMs = Long.MIN_VALUE;\n\n        LeakyBucket(long capacity, long leakPerSec) { this.capacity = capacity; this.leakPerSec = leakPerSec; }\n\n        boolean offer(long nowMs) {\n            throw new UnsupportedOperationException(\"TODO LeakyBucket.offer\");\n        }\n    }\n\n    // Fixed window counter: at most `limit` requests in each window [k*w, (k+1)*w). Use floorDiv for negative times.\n    static class FixedWindow {\n        final long limit, windowMs;\n        long currentWindow = Long.MIN_VALUE, count;\n\n        FixedWindow(long limit, long windowMs) { this.limit = limit; this.windowMs = windowMs; }\n\n        boolean tryAcquire(long nowMs) {\n            throw new UnsupportedOperationException(\"TODO FixedWindow.tryAcquire\");\n        }\n    }\n\n    // Sliding log: remember the timestamps of allowed requests; allow if fewer than `limit` lie in (now - w, now].\n    // Rejected requests are not logged.\n    static class SlidingLog {\n        final long limit, windowMs;\n        final ArrayDeque<Long> log = new ArrayDeque<>();\n\n        SlidingLog(long limit, long windowMs) { this.limit = limit; this.windowMs = windowMs; }\n\n        int size() { return log.size(); }\n\n        boolean tryAcquire(long nowMs) {\n            throw new UnsupportedOperationException(\"TODO SlidingLog.tryAcquire\");\n        }\n    }\n\n    // Sliding window counter (the approximation Cloudflare described): keep counts for the current and the\n    // previous fixed window. estimate = prev * (w - elapsedInCurrent) / w + curr. Allow if estimate < limit,\n    // then curr++. Compare in integers: prev * (w - elapsed) + curr * w < limit * w.\n    // If the current window is two or more windows after the last one seen, prev = 0.\n    static class SlidingWindowCounter {\n        final long limit, windowMs;\n        long currWindow = Long.MIN_VALUE, curr, prev;\n\n        SlidingWindowCounter(long limit, long windowMs) { this.limit = limit; this.windowMs = windowMs; }\n\n        boolean tryAcquire(long nowMs) {\n            throw new UnsupportedOperationException(\"TODO SlidingWindowCounter.tryAcquire\");\n        }\n    }\n}\n",
+  "solution": "import java.util.*;\n\npublic class RateLimitLab {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        failed += check(\"token bucket: starts full, allows a burst up to capacity\", () -> {\n            TokenBucket b = new TokenBucket(5, 1);\n            int ok = 0;\n            for (int i = 0; i < 6; i++) if (b.tryAcquire(0, 1)) ok++;\n            return ok == 5;\n        });\n\n        failed += check(\"token bucket: refills over time but never above capacity\", () -> {\n            TokenBucket b = new TokenBucket(5, 1);\n            for (int i = 0; i < 5; i++) b.tryAcquire(0, 1);\n            boolean one = b.tryAcquire(1000, 1) && !b.tryAcquire(1000, 1);\n            int ok = 0;\n            for (int i = 0; i < 10; i++) if (b.tryAcquire(60_000, 1)) ok++;\n            return one && ok == 5;\n        });\n\n        failed += check(\"token bucket: fractional refill (2 tokens/s)\", () -> {\n            TokenBucket b = new TokenBucket(1, 2);\n            boolean first = b.tryAcquire(0, 1);\n            boolean at250 = b.tryAcquire(250, 1);   // only half a token\n            boolean at500 = b.tryAcquire(500, 1);   // one full token now\n            return first && !at250 && at500;\n        });\n\n        failed += check(\"token bucket: weighted cost, and cost above capacity is never allowed\", () -> {\n            TokenBucket b = new TokenBucket(5, 1);\n            boolean a = b.tryAcquire(0, 3), c = b.tryAcquire(0, 3), d = b.tryAcquire(0, 2);\n            TokenBucket big = new TokenBucket(5, 1000);\n            return a && !c && d && !big.tryAcquire(10_000, 6);\n        });\n\n        failed += check(\"token bucket: a clock that goes backwards adds no tokens\", () -> {\n            TokenBucket b = new TokenBucket(2, 1);\n            b.tryAcquire(5000, 1); b.tryAcquire(5000, 1);\n            boolean back = b.tryAcquire(1000, 1);\n            boolean later = b.tryAcquire(6000, 1);\n            return !back && later;\n        });\n\n        failed += check(\"token bucket: zero capacity rejects everything\", () -> {\n            TokenBucket b = new TokenBucket(0, 10);\n            return !b.tryAcquire(0, 1) && !b.tryAcquire(100_000, 1);\n        });\n\n        failed += check(\"leaky bucket: queue fills to capacity, then drains at a fixed rate\", () -> {\n            LeakyBucket l = new LeakyBucket(3, 1);\n            int ok = 0;\n            for (int i = 0; i < 5; i++) if (l.offer(0)) ok++;\n            boolean afterOne = l.offer(1000) && !l.offer(1000);\n            boolean afterLong = l.offer(10_000) && l.offer(10_000) && l.offer(10_000) && !l.offer(10_000);\n            return ok == 3 && afterOne && afterLong;\n        });\n\n        failed += check(\"fixed window: allows 2x the limit across a boundary\", () -> {\n            FixedWindow f = new FixedWindow(5, 1000);\n            int ok = 0;\n            for (int i = 0; i < 5; i++) if (f.tryAcquire(999)) ok++;\n            for (int i = 0; i < 6; i++) if (f.tryAcquire(1000)) ok++;\n            return ok == 10;\n        });\n\n        failed += check(\"fixed window: zero limit and negative time\", () -> {\n            FixedWindow z = new FixedWindow(0, 1000);\n            FixedWindow f = new FixedWindow(1, 1000);\n            return !z.tryAcquire(5) && f.tryAcquire(-1) && !f.tryAcquire(-500) && f.tryAcquire(0);\n        });\n\n        failed += check(\"sliding log: blocks the boundary burst, window is (now - w, now]\", () -> {\n            SlidingLog s = new SlidingLog(5, 1000);\n            int ok = 0;\n            for (int i = 0; i < 5; i++) if (s.tryAcquire(999)) ok++;\n            boolean at1000 = s.tryAcquire(1000);\n            boolean at1998 = s.tryAcquire(1998);\n            boolean at1999 = s.tryAcquire(1999);\n            return ok == 5 && !at1000 && !at1998 && at1999;\n        });\n\n        failed += check(\"sliding log: memory stays bounded by the limit\", () -> {\n            SlidingLog s = new SlidingLog(3, 1000);\n            for (int t = 0; t < 10_000; t++) s.tryAcquire(t);\n            return s.size() <= 3;\n        });\n\n        failed += check(\"sliding window counter: weights the previous window\", () -> {\n            SlidingWindowCounter c = new SlidingWindowCounter(10, 1000);\n            int ok = 0;\n            for (int i = 0; i < 11; i++) if (c.tryAcquire(900)) ok++;          // window 0: 10 allowed\n            int ok2 = 0;\n            for (int i = 0; i < 5; i++) if (c.tryAcquire(1200)) ok2++;         // 10*0.8 + n < 10: n = 0,1 -> 2 allowed\n            int ok3 = 0;\n            for (int i = 0; i < 20; i++) if (c.tryAcquire(2500)) ok3++;        // prev = 2: 2*0.5 + n < 10 -> 9 allowed\n            return ok == 10 && ok2 == 2 && ok3 == 9;\n        });\n\n        failed += check(\"sliding window counter: an idle gap of 2+ windows forgets the past\", () -> {\n            SlidingWindowCounter c = new SlidingWindowCounter(4, 1000);\n            for (int i = 0; i < 4; i++) c.tryAcquire(500);\n            int ok = 0;\n            for (int i = 0; i < 6; i++) if (c.tryAcquire(5100)) ok++;\n            return ok == 4;\n        });\n\n        failed += check(\"large: 1M requests at 1 ms spacing through a 100/s, burst-10 bucket\", () -> {\n            TokenBucket b = new TokenBucket(10, 100);\n            long ok = 0;\n            for (long t = 0; t < 1_000_000; t++) if (b.tryAcquire(t, 1)) ok++;\n            SlidingLog s = new SlidingLog(100, 1000);\n            long ok2 = 0;\n            for (long t = 0; t < 1_000_000; t++) if (s.tryAcquire(t)) ok2++;\n            return ok == 100_009 && ok2 == 100_000;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    interface Case { boolean run() throws Exception; }\n\n    static int check(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n\n    // All limiters take the current time in milliseconds as an argument, so tests are deterministic.\n\n    // Token bucket. Starts full. Refills ratePerSec tokens per second, capped at capacity.\n    // Tip: keep tokens in thousandths (milli-tokens) as a long: elapsedMs * ratePerSec is then exact.\n    static class TokenBucket {\n        final long capacity, ratePerSec;\n        long milliTokens;\n        long lastMs = Long.MIN_VALUE;\n\n        TokenBucket(long capacity, long ratePerSec) {\n            this.capacity = capacity; this.ratePerSec = ratePerSec; this.milliTokens = capacity * 1000;\n        }\n\n        boolean tryAcquire(long nowMs, long cost) {\n            if (lastMs != Long.MIN_VALUE && nowMs > lastMs)\n                milliTokens = Math.min(capacity * 1000, milliTokens + (nowMs - lastMs) * ratePerSec);\n            if (lastMs == Long.MIN_VALUE || nowMs > lastMs) lastMs = nowMs;\n            if (milliTokens < cost * 1000) return false;\n            milliTokens -= cost * 1000;\n            return true;\n        }\n    }\n\n    // Leaky bucket as a queue: holds up to `capacity` pending requests, drains leakPerSec per second.\n    // offer() returns true if the request fits in the queue (it will be processed at the drain rate).\n    static class LeakyBucket {\n        final long capacity, leakPerSec;\n        long milliLevel;\n        long lastMs = Long.MIN_VALUE;\n\n        LeakyBucket(long capacity, long leakPerSec) { this.capacity = capacity; this.leakPerSec = leakPerSec; }\n\n        boolean offer(long nowMs) {\n            if (lastMs != Long.MIN_VALUE && nowMs > lastMs)\n                milliLevel = Math.max(0, milliLevel - (nowMs - lastMs) * leakPerSec);\n            if (lastMs == Long.MIN_VALUE || nowMs > lastMs) lastMs = nowMs;\n            if (milliLevel + 1000 > capacity * 1000) return false;\n            milliLevel += 1000;\n            return true;\n        }\n    }\n\n    // Fixed window counter: at most `limit` requests in each window [k*w, (k+1)*w). Use floorDiv for negative times.\n    static class FixedWindow {\n        final long limit, windowMs;\n        long currentWindow = Long.MIN_VALUE, count;\n\n        FixedWindow(long limit, long windowMs) { this.limit = limit; this.windowMs = windowMs; }\n\n        boolean tryAcquire(long nowMs) {\n            long w = Math.floorDiv(nowMs, windowMs);\n            if (w != currentWindow) { currentWindow = w; count = 0; }\n            if (count >= limit) return false;\n            count++;\n            return true;\n        }\n    }\n\n    // Sliding log: remember the timestamps of allowed requests; allow if fewer than `limit` lie in (now - w, now].\n    // Rejected requests are not logged.\n    static class SlidingLog {\n        final long limit, windowMs;\n        final ArrayDeque<Long> log = new ArrayDeque<>();\n\n        SlidingLog(long limit, long windowMs) { this.limit = limit; this.windowMs = windowMs; }\n\n        int size() { return log.size(); }\n\n        boolean tryAcquire(long nowMs) {\n            while (!log.isEmpty() && log.peekFirst() <= nowMs - windowMs) log.pollFirst();\n            if (log.size() >= limit) return false;\n            log.addLast(nowMs);\n            return true;\n        }\n    }\n\n    // Sliding window counter (the approximation Cloudflare described): keep counts for the current and the\n    // previous fixed window. estimate = prev * (w - elapsedInCurrent) / w + curr. Allow if estimate < limit,\n    // then curr++. Compare in integers: prev * (w - elapsed) + curr * w < limit * w.\n    // If the current window is two or more windows after the last one seen, prev = 0.\n    static class SlidingWindowCounter {\n        final long limit, windowMs;\n        long currWindow = Long.MIN_VALUE, curr, prev;\n\n        SlidingWindowCounter(long limit, long windowMs) { this.limit = limit; this.windowMs = windowMs; }\n\n        boolean tryAcquire(long nowMs) {\n            long w = Math.floorDiv(nowMs, windowMs);\n            if (w != currWindow) {\n                prev = (currWindow != Long.MIN_VALUE && w == currWindow + 1) ? curr : 0;\n                curr = 0;\n                currWindow = w;\n            }\n            long elapsed = nowMs - w * windowMs;\n            if (prev * (windowMs - elapsed) + curr * windowMs >= limit * windowMs) return false;\n            curr++;\n            return true;\n        }\n    }\n}\n",
+  "rubric": [
+   "token bucket refill capped at capacity and computed lazily",
+   "integer arithmetic avoids drift",
+   "clock going backwards adds nothing",
+   "fixed window shows the 2x boundary burst",
+   "sliding log evicts entries at or before now - w",
+   "sliding counter uses prev x (w - elapsed) + curr x w < limit x w",
+   "previous window reset after a gap of two or more windows"
+  ]
+ },
+ "test": [
+  {
+   "q": "Which algorithm can let 2x the limit through in a few milliseconds?",
+   "options": [
+    "Sliding log",
+    "Token bucket with B equal to the limit",
+    "Fixed window counter",
+    "Leaky bucket"
+   ],
+   "answer": 2,
+   "why": "A fixed window resets at the boundary, so limit at the end of one window plus limit at the start of the next both pass."
+  },
+  {
+   "q": "Token bucket B = 20, r = 5/s, bucket full. A client sends 100 requests evenly over 4 seconds. About how many are allowed?",
+   "options": [
+    "40",
+    "20",
+    "100",
+    "25"
+   ],
+   "answer": 0,
+   "why": "20 saved tokens plus 5/s x 4 s = 20 refilled, about 40."
+  },
+  {
+   "q": "Memory per key for a sliding log with limit L per window?",
+   "options": [
+    "O(1)",
+    "O(log L)",
+    "O(window length in ms)",
+    "O(L)"
+   ],
+   "answer": 3,
+   "why": "It stores one timestamp per allowed request in the window, up to L."
+  },
+  {
+   "q": "Sliding window counter, limit 50 per minute. Previous minute: 40. Current minute so far: 20, at 15 s into the minute. Estimate?",
+   "options": [
+    "60, rejected",
+    "50, rejected",
+    "40, allowed",
+    "30, allowed"
+   ],
+   "answer": 1,
+   "why": "40 x 45/60 = 30, plus 20 = 50. Allow requires estimate < limit, so it is rejected."
+  },
+  {
+   "q": "Why do Redis-based limiters use a Lua script for the token bucket?",
+   "options": [
+    "Lua is faster than Java",
+    "So refill, check and decrement run as one atomic step on the shard",
+    "Lua scripts are replicated synchronously",
+    "Redis cannot store numbers otherwise"
+   ],
+   "answer": 1,
+   "why": "Redis runs a script without interleaving other commands, removing the read-modify-write race between gateways."
+  },
+  {
+   "q": "Which statements about the leaky bucket are true?",
+   "options": [
+    "It outputs requests at a constant rate",
+    "A burst is absorbed as queueing delay, up to the queue size",
+    "It allows a burst of B to reach the backend at once",
+    "GCRA implements the same behaviour with one timestamp per key"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Leaky bucket smooths output; bursts wait in the queue and overflow is rejected. GCRA tracks a theoretical arrival time instead of a queue. Passing B at once is token-bucket behaviour."
+  },
+  {
+   "q": "Redis is unreachable for 30 s. Which is the most reasonable default for a general read API?",
+   "options": [
+    "Fail open with a local per-gateway fallback limiter, and alert",
+    "Fail closed: reject all requests",
+    "Block requests until Redis returns",
+    "Disable authentication too"
+   ],
+   "answer": 0,
+   "why": "A limiter outage should not become an API outage; a local approximate limit keeps some protection. Sensitive endpoints such as login may still fail closed."
+  },
+  {
+   "q": "A client gets 429s and retries immediately in a tight loop. What helps most?",
+   "options": [
+    "Return 500 instead",
+    "Raise the limit for that client",
+    "Send Retry-After and have SDKs back off exponentially with jitter",
+    "Close the TCP connection silently"
+   ],
+   "answer": 2,
+   "why": "Telling the client when to retry, plus jittered backoff, stops synchronized retry storms. Silent drops and 500s make clients retry harder."
+  },
+  {
+   "q": "Cloudflare's rate limiter counts per PoP rather than globally. Why does that work?",
+   "options": [
+    "Their limits are never exceeded",
+    "Every PoP holds the full global counter table",
+    "Requests are counted only once per day",
+    "Anycast routing tends to send a given client to the same PoP, so a local count is close to the client's total"
+   ],
+   "answer": 3,
+   "why": "Because one client's traffic mostly reaches one PoP, a per-PoP counter avoids cross-PoP coordination while staying accurate enough."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Fixed window's weakness?",
+   "a": "<p>Boundary burst: up to 2x the limit across a window edge; also synchronised resets.</p>"
+  },
+  {
+   "q": "Sliding window counter formula?",
+   "a": "<p><code>prev x (w - elapsed)/w + curr &lt; limit</code>. O(1) memory, small approximation error.</p>"
+  },
+  {
+   "q": "Token bucket parameters and state?",
+   "a": "<p>Capacity B (burst) and refill rate r. State: tokens and last refill time, refilled lazily per request.</p>"
+  },
+  {
+   "q": "Token bucket vs leaky bucket in one line?",
+   "a": "<p>Token bucket allows bursts up to B and caps the average; leaky bucket smooths output to a constant rate by queueing.</p>"
+  },
+  {
+   "q": "Why must the distributed check be atomic?",
+   "a": "<p>Read-check-write from two gateways can both see the same balance and both allow. Use a Lua script or atomic INCR.</p>"
+  },
+  {
+   "q": "What should a 429 response include?",
+   "a": "<p>Retry-After, and ideally limit and remaining-quota headers, so clients back off instead of retrying blindly.</p>"
+  },
+  {
+   "q": "Fail open or fail closed?",
+   "a": "<p>Usually fail open with a local fallback for general APIs; fail closed for sensitive or expensive endpoints like login.</p>"
+  }
+ ]
+}

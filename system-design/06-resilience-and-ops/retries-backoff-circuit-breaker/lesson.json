@@ -1,0 +1,519 @@
+{
+ "id": "sd-retries-backoff-circuit-breaker-v1",
+ "title": "Retries, backoff, circuit breakers, bulkheads and load shedding",
+ "kind": "system-design",
+ "level": "medium",
+ "category": "06-resilience-and-ops",
+ "minutes": 70,
+ "learner": "cloud engineer strong in distributed systems and OS internals, codes Java, preparing for L5/SD3; wants to know why naive retries cause outages and how AWS, Google, Envoy and Resilience4j bound them",
+ "why": "<p>Every remote call can fail, hang or be slow. The instinct is to retry, but retries are extra load sent exactly when a dependency is weakest. A brief slowdown becomes a retry storm, threads pile up waiting on a dead dependency, and the whole service falls over even though only one feature was broken. Several large outages followed this pattern: a <i>metastable failure</i>, where the system stays down after the trigger is gone because its own recovery traffic keeps it overloaded. Timeouts, backoff with jitter, retry budgets, circuit breakers, bulkheads and load shedding each cut off one path of that collapse. Interviewers ask about them in almost every design, usually as \"what happens when service X is slow?\"</p>",
+ "analogy": "<p>A household electrical panel. Each circuit has a <b>breaker</b> that trips on overload so one faulty appliance does not burn the house down, and separate circuits (<b>bulkheads</b>) keep the kitchen working when the garage shorts. Redialling a busy phone line with random waits (<b>jittered backoff</b>) is how you avoid everyone redialling at the same second. Where it breaks: a household breaker stays off until a person resets it, while a software breaker resets itself by probing with a few trial calls, and a household circuit never gets \"partly slow\"; services fail by getting slow far more often than by failing outright.</p>",
+ "steps": [
+  {
+   "title": "Why naive retries make outages worse",
+   "body": "<p>Retries help only for <b>transient</b> failures (a dropped connection, one overloaded host, a leader election). For overload they hurt: if a dependency fails because it is at capacity, each retry adds load.</p><ul><li><b>Amplification across layers</b>: if the web tier, the API tier and the service tier each make up to 3 attempts, one user request can become 3 x 3 x 3 = 27 calls to the database. Retry at one layer, usually the one closest to the user or the one that knows the call is idempotent.</li><li><b>Synchronised retries</b>: clients that all failed at the same moment and wait the same fixed delay retry at the same moment, a thundering herd.</li><li><b>Non-idempotent operations</b>: a timeout does not tell you whether the server did the work. Retrying \"charge card\" can charge twice unless the request carries an <b>idempotency key</b> the server dedupes on.</li></ul><p>Retry only errors that can succeed later (connection reset, 503, 429 with Retry-After, throttling), never ones that will not (400, 404, auth failures), and only operations that are idempotent or carry an idempotency key.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n U[\"1 user request\"] --> W[\"web tier: up to 3 attempts\"]\n W -->|\"3 calls\"| A[\"API tier: up to 3 attempts each\"]\n A -->|\"9 calls\"| S[\"service tier: up to 3 attempts each\"]\n S -->|\"27 calls\"| DB[(\"overloaded database\")]\n"
+   },
+   "check": {
+    "q": "A database is at 100% CPU and starts timing out 30% of calls. Each of three tiers above it retries failed calls up to 2 more times (3 attempts) immediately. Which statements are true?",
+    "options": [
+     "The database sees more traffic than before the slowdown, making the overload worse",
+     "In the worst case one user request causes 27 database calls",
+     "Retrying immediately is fine because the failures are random",
+     "Retrying at only one tier, with backoff and a budget, limits the extra load",
+     "Retries cannot cause harm as long as all calls are idempotent"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Failed calls come back as retries, so the database's load rises exactly when it has no spare capacity. Three tiers of three attempts multiply to 27. Overload failures are not independent coin flips: the next call fails for the same reason, so immediate retries add load without helping. Idempotency prevents duplicate side effects but does nothing about the extra load."
+   }
+  },
+  {
+   "title": "Timeouts and deadlines: the first line of defence",
+   "body": "<p>Without a timeout, a call to a hung dependency holds a thread, a connection and memory forever. With 200 threads and a dependency that hangs, the service is fully blocked after 200 calls.</p><p><b>Little's law</b> sizes the damage: in-flight requests = arrival rate x latency. At 1,000 calls/s and a normal 50 ms latency, 50 calls are in flight. If the dependency slows to 5 s, 5,000 are in flight: threads and sockets run out.</p><p>How to choose values:</p><ul><li>Base the timeout on the dependency's measured latency, for example a little above its p99.9, not a round number. Too short causes needless retries (more load); too long ties up resources.</li><li>Separate <b>connect</b> timeout (short: a host that does not accept a connection quickly is probably gone) from <b>request</b> timeout.</li><li>Propagate a <b>deadline</b>, not a fresh timeout per hop: gRPC sends the remaining time with each call, so a downstream service does not keep working on a request whose caller has already given up.</li><li><b>Hedged requests</b> (Google's \"The Tail at Scale\"): for idempotent reads, send a second copy to another replica if the first has not answered by the p95 latency, and use whichever answers first. That costs a few percent extra load and cuts tail latency a lot.</li></ul>",
+   "check": {
+    "q": "Service A calls B with a 10 s timeout; A's own clients give up after 2 s. B usually answers in 40 ms (p99.9 = 300 ms). Which statements are true?",
+    "options": [
+     "When B hangs, A keeps threads busy for up to 10 s on requests whose clients already left",
+     "Setting A's timeout on B to roughly 300 to 500 ms frees resources much sooner",
+     "Passing A's remaining deadline to B lets B stop working on requests that no longer matter",
+     "A longer timeout is always safer because it produces fewer errors",
+     "Little's law says that if B's latency rises 100x at the same request rate, A's in-flight calls to B rise about 100x"
+    ],
+    "answer": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "why": "A 10 s timeout behind a 2 s client deadline wastes 8 s of resources per stuck call. A timeout near B's p99.9 latency releases them quickly. Deadline propagation lets B stop wasted work. In-flight = rate x latency, so 100x latency means 100x concurrency at the same rate. A long timeout is not safer: it converts a slow dependency into exhausted threads."
+   }
+  },
+  {
+   "title": "Exponential backoff with jitter, and retry budgets",
+   "body": "<p><b>Exponential backoff</b>: wait <code>base x 2^attempt</code>, capped, so retries spread out as failures persist. Without randomness, clients that failed together retry together. Marc Brooker's AWS Architecture Blog post compared variants:</p><ul><li><b>Full jitter</b>: <code>sleep = random(0, min(cap, base x 2^attempt))</code>. Spreads retries the most; fewest total calls in their simulation.</li><li><b>Equal jitter</b>: half fixed, half random. Keeps a minimum wait, slightly worse spread.</li><li><b>Decorrelated jitter</b>: <code>sleep = min(cap, random(base, previous_sleep x 3))</code>.</li></ul><p>Backoff bounds the <i>rate</i> of one client's retries, but not the total retry load from many clients. <b>Retry budgets</b> do: the Google SRE book suggests a per-request limit (about 3 attempts) plus a per-client budget where retries stay under about 10% of requests, so a fully failing backend sees at most ~1.1x load, not 3x. gRPC's retry throttling does it with tokens: each failure removes 1 token, each success adds a fraction, and retries are allowed only while the count is above half the maximum.</p><p>Trace: full jitter, base 100 ms, cap 2 s. Cells are the ceilings per attempt; the random draws spread clients over the whole range.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       100,
+       200,
+       400,
+       800,
+       1600,
+       2000
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "attempt": 0
+      },
+      "state": "ceiling 100 ms\nclient X draws 0.7 -> 70 ms\nclient Y draws 0.2 -> 20 ms",
+      "note": "First retry: both clients wait somewhere in [0, 100) ms, not at the same instant."
+     },
+     {
+      "cells": [
+       100,
+       200,
+       400,
+       800,
+       1600,
+       2000
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "attempt": 2
+      },
+      "state": "ceiling 400 ms\nX: 0.1 -> 40 ms\nY: 0.9 -> 360 ms",
+      "note": "The window doubles each attempt. A client can still retry soon by chance, but the group's load spreads over a wider interval."
+     },
+     {
+      "cells": [
+       100,
+       200,
+       400,
+       800,
+       1600,
+       2000
+      ],
+      "hot": [
+       5
+      ],
+      "pointers": {
+       "attempt": 5
+      },
+      "state": "base x 2^5 = 3200 > cap\nceiling 2000 ms",
+      "note": "The cap stops waits from growing without bound. Code must also avoid overflow when computing 2^attempt for large attempt numbers."
+     },
+     {
+      "cells": [
+       100,
+       200,
+       400,
+       800,
+       1600,
+       2000
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "retry throttle: tokens 4.9 of 10\n4.9 <= 5: retries disabled",
+      "note": "Many failures drained the token bucket, so the client stops retrying until successes refill it. Backoff spaces retries out; the budget caps how many there are."
+     }
+    ]
+   },
+   "check": {
+    "q": "1,000 clients lose their connection at the same moment and all use exponential backoff without jitter (100, 200, 400 ms...). Which statement is true?",
+    "options": [
+     "The retries arrive in synchronised spikes of 1,000 at 100 ms, 300 ms, 700 ms and so on, so the server sees bursts instead of a spread",
+     "Exponential backoff alone guarantees that retries are spread evenly over time",
+     "Adding jitter increases the total number of retries",
+     "Jitter only matters when there are fewer than 10 clients"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "Identical deterministic schedules keep the clients in lockstep, so each retry wave hits the server at once. Spreading comes from randomness, not from the exponential growth. In Brooker's simulations jitter reduced total work, because fewer calls collide and fail. The more clients, the more jitter matters."
+   }
+  },
+  {
+   "title": "Circuit breakers: stop calling what is broken",
+   "body": "<p>Retries with budgets still send some traffic to a dead dependency, and each attempt waits a full timeout. A <b>circuit breaker</b> wraps the client and tracks recent outcomes:</p><ul><li><b>CLOSED</b>: calls pass through. Outcomes (failures, and optionally slow calls) go into a sliding window, either the last N calls (count-based, a ring buffer) or the last N seconds (time-based, per-second buckets).</li><li>When at least a minimum number of calls are in the window and the failure rate is at or above a threshold, it goes <b>OPEN</b>: calls fail immediately (or use a fallback) without touching the network. This frees threads and gives the dependency room to recover.</li><li>After a wait, <b>HALF_OPEN</b>: a few trial calls are allowed. If they succeed, CLOSED with a fresh window; if they fail, OPEN again.</li></ul><p>The minimum-calls rule stops one failure out of two calls (50%) from tripping the breaker at low traffic. Breakers are per dependency, and often per host or endpoint: one bad replica should not cut off a healthy cluster. A fallback must be cheap and safe (cached data, a default, a degraded page), not another call to something that may also be failing.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "stateDiagram-v2\n [*] --> CLOSED\n CLOSED --> OPEN: calls >= minCalls and failure rate >= threshold\n OPEN --> HALF_OPEN: wait duration elapsed\n HALF_OPEN --> CLOSED: trial calls below threshold\n HALF_OPEN --> OPEN: trial calls at or above threshold\n note right of OPEN: fail fast or fallback, no network call\n"
+   },
+   "check": {
+    "q": "Count-based breaker: window 10, minimum calls 5, threshold 50%, open for 30 s, 3 half-open trial calls. Which statements are true?",
+    "options": [
+     "After 2 calls with 1 failure, the breaker stays CLOSED",
+     "With 6 calls and 3 failures in the window, the breaker opens",
+     "While OPEN, each call waits for the timeout before failing",
+     "In HALF_OPEN, a 4th concurrent call is rejected until the 3 trials finish",
+     "A half-open trial that succeeds 1 of 3 times closes the breaker"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "2 calls is below the minimum of 5, so no decision. 3 of 6 is 50%, at the threshold, so it opens. OPEN means fail fast with no network call, so nobody waits a timeout. Half-open admits exactly the permitted number of trials and rejects extra calls. 2 failures out of 3 is 67%, above 50%, so it re-opens rather than closing."
+   }
+  },
+  {
+   "title": "Bulkheads and load shedding",
+   "body": "<p>A breaker reacts after failures. <b>Bulkheads</b> limit the damage up front: give each dependency its own bounded resource, so one slow dependency cannot use every thread. Two forms:</p><ul><li><b>Semaphore</b>: at most N concurrent calls to this dependency on the caller's thread; extra calls are rejected at once. Cheap.</li><li><b>Thread pool</b>: a separate pool and queue per dependency (Hystrix's default). Isolates fully and allows timing out a blocked call, at the cost of context switches and queueing.</li></ul><p>Size with Little's law: payments at 500 calls/s x 0.2 s p99 = 100 concurrent; allow perhaps 150.</p><p><b>Load shedding</b> protects a service from its own callers. When it is past capacity, it is better to reject some requests fast than to accept all and time out on all (goodput collapse). Techniques:</p><ul><li>Bound queues, and drop requests that have waited longer than the caller's deadline: they are already wasted.</li><li>Under overload serve the newest requests first (adaptive LIFO, which Facebook described alongside CoDel-style queue management), because the oldest are the most likely to have been abandoned.</li><li>Prioritise: shed analytics and prefetch traffic before checkout.</li><li>Adaptive concurrency limits (Netflix's concurrency-limits library, Envoy's adaptive concurrency filter) find the limit from latency changes, the way TCP congestion control finds a window.</li></ul>",
+   "check": {
+    "q": "A service has 200 worker threads shared by calls to Payments, Recommendations and Inventory. Recommendations starts responding in 30 s instead of 50 ms. Which statements are true?",
+    "options": [
+     "Without bulkheads, Recommendations calls can occupy all 200 threads and checkout fails too",
+     "A semaphore bulkhead of 20 for Recommendations keeps at least 180 threads for the other dependencies",
+     "Bulkheads make timeouts unnecessary",
+     "Load shedding by priority would drop Recommendations-dependent work before checkout under overload",
+     "Serving the oldest queued requests first maximises goodput during overload"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Slow calls hold threads, so a shared pool fills with Recommendations calls and starves everything else. A per-dependency cap contains it. Timeouts are still needed, otherwise the 20 permitted slots are held for 30 s each. Priority shedding drops the least important work first. Oldest-first serves the requests most likely to have been abandoned already; under overload newest-first does better."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<ul><li><b>AWS</b>: the Architecture Blog jitter post and the Builders' Library articles on timeouts, retries and backoff and on load shedding. AWS SDKs default to a small number of attempts with jittered exponential backoff, and their standard retry mode draws retries from a client-side retry quota so a failing service is not flooded.</li><li><b>Google SRE book</b> (Handling Overload, Addressing Cascading Failures): per-request retry cap of 3, per-client retry ratio of about 10%, retry at one layer, deadline propagation, and client-side adaptive throttling, where clients reject locally with a probability based on recent requests vs accepts.</li><li><b>gRPC</b>: retry policy in service config (max attempts, backoff with jitter, retryable status codes), retry throttling with tokens, hedging policy, and deadlines propagated across hops.</li><li><b>Resilience4j</b>: CircuitBreaker with count- or time-based windows; the count-based window is a ring buffer with running totals. Defaults: 50% failure threshold, window 100, minimum 100 calls, 60 s open, 10 half-open calls. Also Bulkhead (semaphore or thread pool), RateLimiter, Retry and TimeLimiter. Netflix Hystrix, which popularised breakers and thread-pool bulkheads, has been in maintenance mode since 2018.</li><li><b>Envoy</b>: \"circuit breaking\" there means per-cluster caps on connections, pending requests, requests and concurrent retries (with retry budgets as a percentage of active requests), while <b>outlier detection</b> ejects individual bad hosts (for example after consecutive 5xx) for a growing period: breaker behaviour per host.</li><li><b>Metastable failures</b> (Bronson et al., HotOS 2021) gave the pattern a name: a trigger pushes the system into a state its own retries and queueing sustain after the trigger is gone. The fix is to remove the feedback loop (budgets, shedding), not to add capacity during the incident.</li></ul>",
+   "check": {
+    "q": "Which statements are true?",
+    "options": [
+     "Envoy's outlier detection removes individual unhealthy hosts from the load-balancing pool for a time",
+     "Resilience4j's count-based window keeps a full list of past calls and recounts it on every call",
+     "Google's SRE guidance limits retries per client to a small fraction of requests, so a total backend outage multiplies load only slightly",
+     "Hystrix is the actively developed successor to Resilience4j",
+     "In a metastable failure, removing the original trigger is enough for the system to recover by itself"
+    ],
+    "answer": [
+     0,
+     2
+    ],
+    "why": "Outlier detection ejects hosts, giving per-host breaker behaviour. The SRE retry budget of about 10% caps load at roughly 1.1x when everything fails. Resilience4j uses a ring buffer with running totals updated on evict, O(1) per call. It is Hystrix that is in maintenance mode, with Resilience4j recommended in its place. A metastable failure persists after the trigger is removed; that is what defines it."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements: make checkout resilient",
+   "prompt": "<p>A checkout service calls Payments (critical, not idempotent by default), Inventory (critical, idempotent reads and reservations) and Recommendations (optional). Define what resilient means here: functional behaviour under failure and non-functional targets.</p>",
+   "hints": [
+    "Which dependencies can checkout succeed without?",
+    "What must never happen twice?"
+   ],
+   "reference": "<p><b>Functional</b>: checkout succeeds when Recommendations is down (show none); never double-charge (idempotency key per checkout attempt); inventory reservation retried safely; user gets a clear error, not a hang, when Payments is down.</p><p><b>Non-functional</b>: checkout p99 under 1.5 s; overall deadline 2 s; a slow optional dependency must not raise checkout latency or error rate; retry load on any dependency at most ~10% above normal during its outage; recover automatically within a minute of a dependency recovering.</p><p><b>Questions</b>: does Payments support idempotency keys? What are each dependency's latency percentiles and capacity? Which failures are worth retrying?</p>",
+   "rubric": [
+    "classifies dependencies as critical vs optional",
+    "requires idempotency for payments",
+    "sets an end-to-end deadline",
+    "bounds retry load",
+    "states automatic recovery"
+   ]
+  },
+  {
+   "title": "Capacity estimate",
+   "prompt": "<p>Assume 5,000 checkouts/s at peak over 25 instances. Payments p99 = 300 ms, Inventory p99 = 80 ms, Recommendations p99 = 120 ms. Size concurrency per dependency per instance, and estimate the retry load on Payments during a full outage with naive retries (3 attempts) vs a 10% retry budget. Show the arithmetic.</p>",
+   "hints": [
+    "Little's law: concurrency = rate x latency.",
+    "Naive retries multiply load by the attempt count when everything fails."
+   ],
+   "reference": "<p>Per instance: 5,000 / 25 = 200 checkouts/s.</p><p><b>Concurrency</b> (Little's law, using p99 for headroom): Payments 200 x 0.3 = 60, Inventory 200 x 0.08 = 16, Recommendations 200 x 0.12 = 24. Bulkheads of about 1.5x: 90, 25, 35.</p><p><b>Retry load on Payments in an outage</b>: naive 3 attempts = 3 x 5,000 = 15,000 calls/s hitting a service that is already down. With a 10% budget: 5,000 + 500 = 5,500 calls/s, and with an open breaker only half-open probes, a handful per second.</p><p><b>Without a timeout</b>: if Payments hangs, 200/s x 30 s default socket timeout = 6,000 stuck calls per instance, far above any thread pool.</p>",
+   "rubric": [
+    "applies Little's law per dependency",
+    "derives bulkhead sizes with headroom",
+    "computes naive retry load as attempts times traffic",
+    "shows the effect of a retry budget",
+    "shows what happens without timeouts"
+   ]
+  },
+  {
+   "title": "API and policy model",
+   "prompt": "<p>Define the resilience policy per dependency as configuration, and the request fields needed for safe retries.</p>",
+   "hints": [
+    "Policies change more often than code.",
+    "What does the server need to dedupe a retried charge?"
+   ],
+   "reference": "<p><b>Policy</b> per dependency: <code>{timeout_ms, max_attempts, backoff: {base_ms, cap_ms, jitter: full}, retry_on: [UNAVAILABLE, RESOURCE_EXHAUSTED, 503, 429], retry_budget_pct: 10, breaker: {window: 100 calls, min_calls: 20, failure_pct: 50, slow_call_ms: 1000, open_ms: 10000, half_open_calls: 5}, bulkhead: {max_concurrent: 90}, fallback: none | cached | default}</code>.</p><p>Payments: max_attempts 2, retry only with an idempotency key; Inventory: 3 attempts; Recommendations: 1 attempt, timeout 150 ms, fallback = empty list.</p><p><b>Request</b>: <code>Idempotency-Key: checkout-{id}-{n}</code>, deadline header (gRPC <code>grpc-timeout</code>), and attempt number for observability. The payments server stores key to result for 24 h and returns the stored result on a duplicate.</p><p>Rejected: hard-coding retries in each call site (inconsistent, retries at many layers).</p>",
+   "rubric": [
+    "per-dependency timeout, attempts, backoff and retryable errors",
+    "breaker and bulkhead parameters",
+    "idempotency key stored by the server",
+    "deadline propagated in the request",
+    "optional dependency gets a fallback and no retries"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Show the order in which the mechanisms wrap a call, and where each one lives (client library, sidecar, server).</p>",
+   "hints": [
+    "Does the breaker see each retry or only the final result?",
+    "Server-side shedding protects against all callers, not just yours."
+   ],
+   "reference": "<p>Client side, outermost first: <b>deadline check</b> (skip if not enough time left) -&gt; <b>retry</b> with backoff + budget -&gt; <b>circuit breaker</b> -&gt; <b>bulkhead</b> -&gt; <b>timeout</b> -&gt; network call. The breaker sits inside the retry so every attempt is counted and an open breaker stops further retries instantly; the bulkhead inside the breaker so rejected calls never take a slot. (Resilience4j's documented default aspect order is similar: Retry outermost, then CircuitBreaker, RateLimiter, TimeLimiter, Bulkhead.)</p><p>These can live in a library (Resilience4j) or a sidecar (Envoy: timeouts, retries with budgets, outlier detection, per-cluster limits), which gives one policy across languages.</p><p>Server side: <b>load shedding</b> at the entry point (bounded queue, drop requests past their deadline, priority classes), and per-tenant rate limits. Observability: per-dependency error rate, breaker state changes, retry rate, bulkhead rejections.</p>",
+   "rubric": [
+    "orders retry outside breaker outside bulkhead outside timeout, with a reason",
+    "places shedding on the server",
+    "mentions library vs sidecar",
+    "lists metrics for breaker state and retries"
+   ]
+  },
+  {
+   "title": "Deep dive: tuning the circuit breaker",
+   "prompt": "<p>Explain how you would choose the window type and size, minimum calls, threshold, slow-call rule, open duration and half-open trials for Payments. What goes wrong when each is too small or too large?</p>",
+   "hints": [
+    "Low-traffic instances and noisy statistics.",
+    "Slow calls are often the first symptom."
+   ],
+   "reference": "<ul><li><b>Window</b>: time-based (last 10 s) when traffic varies a lot, so the window means the same thing at night and at peak; count-based (last 100 calls) is simpler and O(1) with a ring buffer. Too small: noise trips it. Too large: slow to react and slow to forget.</li><li><b>Minimum calls</b>: about 20. Too small: 1 of 2 failing opens it at night. Too large: never opens on low-traffic instances.</li><li><b>Threshold</b>: 50% failures, plus a <b>slow-call</b> rule (for example 80% of calls slower than 1 s counts as failure) because a degrading dependency gets slow before it errors.</li><li><b>Open duration</b>: 5 to 30 s. Too short: hammers a recovering service. Too long: stays down after recovery. Some libraries increase it exponentially on repeated trips.</li><li><b>Half-open trials</b>: a handful (5). One trial is too noisy; many trials is a mini thundering herd.</li><li>Per host or per cluster: per-host breakers (or outlier detection) avoid cutting off a whole cluster for one bad replica.</li></ul>",
+   "rubric": [
+    "chooses count vs time window with a reason",
+    "explains minimum calls for low traffic",
+    "adds a slow-call rule",
+    "explains open duration trade-off",
+    "chooses a small number of half-open trials",
+    "considers per-host scope"
+   ]
+  },
+  {
+   "title": "Failure handling and verification",
+   "prompt": "<p>Walk through: Payments hard down for 5 minutes; Payments slow (p99 from 300 ms to 4 s); a deploy makes 1 of 20 Inventory hosts return errors; and recovery after the outage. Then say how you would test that these mechanisms work.</p>",
+   "hints": [
+    "Slow is worse than down.",
+    "Recovery can fail too: metastable states."
+   ],
+   "reference": "<ul><li><b>Payments down</b>: timeouts fire fast; the breaker opens after the minimum calls; checkout returns a clear \"try again shortly\" error at once; half-open probes every 10 s; the budget keeps retries near 10%.</li><li><b>Payments slow</b>: the slow-call rule opens the breaker; the bulkhead stops slow calls from using all threads; deadline propagation stops Payments working on abandoned requests.</li><li><b>One bad Inventory host</b>: per-host outlier detection ejects it; retries go to another host; the cluster breaker does not open.</li><li><b>Recovery</b>: half-open lets a few calls in, then CLOSED. Clients' jitter spreads the return of traffic, server-side shedding protects Payments from a backlog surge, and queued requests past their deadline are dropped instead of replayed.</li><li><b>Verification</b>: fault injection in staging and then in production with a small blast radius (Envoy fault filter, chaos experiments); game days; alerts on breaker state and retry rate; load tests that check goodput holds above capacity.</li></ul>",
+   "rubric": [
+    "distinguishes hard-down from slow",
+    "uses per-host ejection for a single bad host",
+    "addresses the recovery surge",
+    "drops requests past deadline",
+    "proposes fault injection or chaos testing"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why should the circuit breaker sit inside the retry loop rather than outside it?",
+   "rubric": [
+    "breaker counts each attempt",
+    "an open breaker makes remaining retries fail instantly",
+    "outside, the breaker sees only the final result and reacts slower",
+    "retries do not keep hitting a known-dead dependency"
+   ],
+   "model": "<p>Inside the retry, each attempt is a call the breaker records, so it learns about failures faster, and once it opens the remaining attempts fail immediately without network calls. Outside, the breaker only sees the final outcome after all retries, so a dead dependency still receives every retry until enough final failures accumulate.</p>"
+  },
+  {
+   "q": "What breaks if every client uses exponential backoff with no jitter and no retry budget?",
+   "rubric": [
+    "clients stay synchronised and retry in waves",
+    "total retry load still multiplies by attempts",
+    "waves can keep a recovering service overloaded",
+    "can create a metastable failure"
+   ],
+   "model": "<p>Clients that failed together retry together at each backoff step, producing spikes. Without a budget, total load during an outage is the attempt count times normal traffic. A recovering service can be pushed back over the edge by each wave, which is how a short incident turns into a long metastable outage.</p>"
+  },
+  {
+   "q": "When should you not retry at all?",
+   "rubric": [
+    "non-idempotent operations without an idempotency key",
+    "errors that will not succeed on retry (4xx validation, auth)",
+    "when the remaining deadline is too short",
+    "at lower layers when a higher layer already retries",
+    "when the dependency signals overload without a Retry-After"
+   ],
+   "model": "<p>Do not retry operations that could double an effect unless the server dedupes them; errors that are permanent (bad request, not found, forbidden); calls when the remaining deadline cannot fit another attempt; at a lower layer when an upper layer already owns retries; and when the dependency is shedding load, unless it tells you when to come back.</p>"
+  },
+  {
+   "q": "Why can serving requests newest-first improve a service under overload, even though it is unfair?",
+   "rubric": [
+    "oldest queued requests are likely already abandoned by callers",
+    "processing them is wasted work",
+    "newest have the most deadline left",
+    "goodput rises; fairness drops, so use only under overload"
+   ],
+   "model": "<p>When the queue is long, the oldest requests have often passed their caller's deadline, so serving them is wasted work and makes everyone late. The newest requests still have time left, so serving them first turns capacity into useful responses. It is unfair, so systems switch to LIFO only when the queue is building up, and use FIFO otherwise.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Implement the core resilience primitives with injected time and randomness so they are deterministic: <code>fullJitter</code> and <code>decorrelatedJitter</code> (overflow-safe), a gRPC-style <code>RetryThrottle</code> (failure -1, success +ratio, retry only while tokens &gt; max/2), a count-based <code>CircuitBreaker</code> with CLOSED, OPEN and HALF_OPEN states, minimum calls, a sliding ring-buffer window and a fixed number of half-open trials, and a semaphore <code>Bulkhead</code>. A final test drives 100k calls through a 20-second outage. Java 17 or later.</p>",
+  "filename": "ResilienceLab.java",
+  "run": "java ResilienceLab.java",
+  "starter": "import java.util.*;\nimport java.util.function.DoubleSupplier;\n\npublic class ResilienceLab {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        failed += check(\"full jitter: uniform in [0, min(cap, base * 2^attempt))\", () ->\n            fullJitter(0, 100, 5000, () -> 0.5) == 50\n            && fullJitter(3, 100, 5000, () -> 0.5) == 400\n            && fullJitter(10, 100, 5000, () -> 0.5) == 2500\n            && fullJitter(3, 100, 5000, () -> 0.0) == 0);\n\n        failed += check(\"full jitter: huge attempt numbers do not overflow\", () -> {\n            long a = fullJitter(62, 100, 5000, () -> 0.5), b = fullJitter(1000, 100, 5000, () -> 0.999);\n            return a == 2500 && b >= 0 && b < 5000;\n        });\n\n        failed += check(\"decorrelated jitter: min(cap, uniform(base, prev * 3))\", () ->\n            decorrelatedJitter(100, 100, 10_000, () -> 0.5) == 200\n            && decorrelatedJitter(100, 100, 10_000, () -> 0.0) == 100\n            && decorrelatedJitter(5000, 100, 10_000, () -> 0.99) == 10_000);\n\n        failed += check(\"retry throttle: starts full, blocks at half, recovers on successes\", () -> {\n            RetryThrottle t = new RetryThrottle(10, 0.1);\n            boolean start = t.allowRetry();\n            for (int i = 0; i < 5; i++) t.onFailure();     // 10 -> 5\n            boolean atHalf = t.allowRetry();               // must be strictly above half\n            for (int i = 0; i < 10; i++) t.onSuccess();    // 5 -> 6\n            boolean after = t.allowRetry();\n            return start && !atHalf && after;\n        });\n\n        failed += check(\"retry throttle: tokens stay within [0, max]\", () -> {\n            RetryThrottle t = new RetryThrottle(4, 0.5);\n            for (int i = 0; i < 100; i++) t.onFailure();\n            boolean floor = t.tokensMilli() == 0;\n            for (int i = 0; i < 100; i++) t.onSuccess();\n            return floor && t.tokensMilli() == 4000;\n        });\n\n        failed += check(\"breaker: stays CLOSED until minimum calls are seen\", () -> {\n            CircuitBreaker cb = new CircuitBreaker(10, 5, 50, 1000, 2);\n            for (int i = 0; i < 4; i++) { cb.tryAcquire(i); cb.record(i, false); }\n            return cb.state() == State.CLOSED && cb.tryAcquire(5);\n        });\n\n        failed += check(\"breaker: opens when failure rate reaches the threshold\", () -> {\n            CircuitBreaker cb = new CircuitBreaker(10, 5, 50, 1000, 2);\n            boolean[] ok = {true, false, true, false, false};   // 3 of 5 failed = 60%\n            for (int i = 0; i < 5; i++) { cb.tryAcquire(i); cb.record(i, ok[i]); }\n            return cb.state() == State.OPEN && !cb.tryAcquire(10);\n        });\n\n        failed += check(\"breaker: OPEN fails fast, then HALF_OPEN admits exactly N trial calls\", () -> {\n            CircuitBreaker cb = openBreaker(100);           // opened at t=100, openMs 1000, 2 permits\n            boolean early = cb.tryAcquire(1099);\n            boolean t1 = cb.tryAcquire(1100), t2 = cb.tryAcquire(1100), t3 = cb.tryAcquire(1101);\n            return !early && cb.state() == State.HALF_OPEN && t1 && t2 && !t3;\n        });\n\n        failed += check(\"breaker: successful trials close it with a fresh window\", () -> {\n            CircuitBreaker cb = openBreaker(100);\n            cb.tryAcquire(1100); cb.tryAcquire(1100);\n            cb.record(1150, true); cb.record(1160, true);\n            boolean closed = cb.state() == State.CLOSED;\n            cb.tryAcquire(1200); cb.record(1200, false);    // one failure in a fresh window: below min calls\n            return closed && cb.state() == State.CLOSED;\n        });\n\n        failed += check(\"breaker: failed trials re-open it and restart the open timer\", () -> {\n            CircuitBreaker cb = openBreaker(100);\n            cb.tryAcquire(1100); cb.tryAcquire(1100);\n            cb.record(1150, true); cb.record(1170, false);  // 50% >= 50%\n            boolean reopened = cb.state() == State.OPEN;\n            boolean stillOpen = !cb.tryAcquire(2169);\n            boolean half = cb.tryAcquire(2170) && cb.state() == State.HALF_OPEN;\n            return reopened && stillOpen && half;\n        });\n\n        failed += check(\"breaker: count-based window slides; old failures roll out\", () -> {\n            CircuitBreaker cb = new CircuitBreaker(4, 4, 50, 1000, 1);\n            boolean[] seq = {false, true, true, true, false};\n            for (int i = 0; i < seq.length; i++) { cb.tryAcquire(i); cb.record(i, seq[i]); }\n            boolean closed = cb.state() == State.CLOSED;     // window S,S,S,F = 25%\n            cb.tryAcquire(9); cb.record(9, false);           // window S,S,F,F = 50%\n            return closed && cb.state() == State.OPEN;\n        });\n\n        failed += check(\"breaker: results recorded while OPEN are ignored\", () -> {\n            CircuitBreaker cb = openBreaker(100);\n            for (int i = 0; i < 10; i++) cb.record(200 + i, true);   // stragglers from before it opened\n            return cb.state() == State.OPEN && !cb.tryAcquire(500);\n        });\n\n        failed += check(\"bulkhead: caps concurrency and rejects unmatched release\", () -> {\n            Bulkhead b = new Bulkhead(2);\n            boolean a = b.tryEnter(), c = b.tryEnter(), d = b.tryEnter();\n            b.release();\n            boolean e = b.tryEnter();\n            Bulkhead z = new Bulkhead(0);\n            boolean threw = false;\n            try { new Bulkhead(1).release(); } catch (IllegalStateException ex) { threw = true; }\n            return a && c && !d && e && !z.tryEnter() && threw && b.inUse() == 2;\n        });\n\n        failed += check(\"large: 100k calls through a 20 s outage\", () -> {\n            CircuitBreaker cb = new CircuitBreaker(100, 100, 50, 1000, 10);\n            long reachedDuringOutage = 0, rejected = 0;\n            for (long t = 0; t < 100_000; t++) {\n                boolean down = t >= 20_000 && t < 40_000;\n                if (!cb.tryAcquire(t)) { rejected++; continue; }\n                if (down) reachedDuringOutage++;\n                cb.record(t, !down);\n            }\n            return reachedDuringOutage < 600 && rejected > 19_000 && cb.state() == State.CLOSED;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    interface Case { boolean run() throws Exception; }\n\n    static int check(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n\n    // Breaker with window 10, min calls 5, threshold 50%, open 1000 ms, 2 half-open permits, opened at time t.\n    static CircuitBreaker openBreaker(long t) {\n        CircuitBreaker cb = new CircuitBreaker(10, 5, 50, 1000, 2);\n        for (int i = 0; i < 5; i++) { cb.tryAcquire(t); cb.record(t, false); }\n        return cb;\n    }\n\n    // \"Full jitter\": sleep = floor(rnd * min(cap, base * 2^attempt)), rnd in [0, 1).\n    // Must not overflow for large attempts.\n    static long fullJitter(int attempt, long baseMs, long capMs, DoubleSupplier rnd) {\n        throw new UnsupportedOperationException(\"TODO fullJitter\");\n    }\n\n    // \"Decorrelated jitter\": sleep = min(cap, base + floor(rnd * (prev * 3 - base))).\n    static long decorrelatedJitter(long prevMs, long baseMs, long capMs, DoubleSupplier rnd) {\n        throw new UnsupportedOperationException(\"TODO decorrelatedJitter\");\n    }\n\n    // Client-side retry throttling in the style of gRPC's retry policy:\n    // tokens start at max; each failure -1 (floor 0); each success +ratio (cap max);\n    // a retry is allowed only while tokens > max / 2. Keep tokens in thousandths to stay exact.\n    static class RetryThrottle {\n        final long maxMilli, ratioMilli;\n        long tokensMilli;\n\n        RetryThrottle(int maxTokens, double tokenRatio) {\n            this.maxMilli = maxTokens * 1000L;\n            this.ratioMilli = Math.round(tokenRatio * 1000);\n            this.tokensMilli = maxMilli;\n        }\n\n        long tokensMilli() { return tokensMilli; }\n\n        void onFailure() {\n            throw new UnsupportedOperationException(\"TODO onFailure\");\n        }\n\n        void onSuccess() {\n            throw new UnsupportedOperationException(\"TODO onSuccess\");\n        }\n\n        boolean allowRetry() {\n            throw new UnsupportedOperationException(\"TODO allowRetry\");\n        }\n    }\n\n    enum State { CLOSED, OPEN, HALF_OPEN }\n\n    // Count-based circuit breaker (Resilience4j-style semantics):\n    //  CLOSED: every call is permitted. Outcomes go into a ring buffer of the last `windowSize` calls.\n    //          After each record, if at least `minCalls` outcomes are in the window and\n    //          failures * 100 >= failureRatePct * calls -> OPEN (remember the time, clear the window).\n    //  OPEN: tryAcquire returns false until now - openedAt >= openMs; then the breaker moves to HALF_OPEN.\n    //        Outcomes recorded while OPEN are ignored.\n    //  HALF_OPEN: permit exactly `halfOpenPermits` calls. When that many outcomes are recorded, apply the\n    //        same threshold to them: OPEN again (openedAt = time of the last record) or CLOSED with an empty window.\n    static class CircuitBreaker {\n        final int windowSize, minCalls, failureRatePct, halfOpenPermits;\n        final long openMs;\n        State state = State.CLOSED;\n        long openedAt;\n        final ArrayDeque<Boolean> window = new ArrayDeque<>();\n        int failures;\n        int permitsLeft, trialCalls, trialFailures;\n\n        CircuitBreaker(int windowSize, int minCalls, int failureRatePct, long openMs, int halfOpenPermits) {\n            this.windowSize = windowSize; this.minCalls = minCalls; this.failureRatePct = failureRatePct;\n            this.openMs = openMs; this.halfOpenPermits = halfOpenPermits;\n        }\n\n        State state() { return state; }\n\n        boolean tryAcquire(long nowMs) {\n            throw new UnsupportedOperationException(\"TODO tryAcquire\");\n        }\n\n        void record(long nowMs, boolean success) {\n            throw new UnsupportedOperationException(\"TODO record\");\n        }\n\n        void open(long nowMs) {\n            state = State.OPEN;\n            openedAt = nowMs;\n            window.clear();\n            failures = 0;\n        }\n    }\n\n    // Bulkhead: at most maxConcurrent calls in flight to one dependency. release() without a matching enter\n    // throws IllegalStateException.\n    static class Bulkhead {\n        final int maxConcurrent;\n        int inUse;\n\n        Bulkhead(int maxConcurrent) { this.maxConcurrent = maxConcurrent; }\n\n        int inUse() { return inUse; }\n\n        boolean tryEnter() {\n            throw new UnsupportedOperationException(\"TODO tryEnter\");\n        }\n\n        void release() {\n            throw new UnsupportedOperationException(\"TODO release\");\n        }\n    }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.DoubleSupplier;\n\npublic class ResilienceLab {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        failed += check(\"full jitter: uniform in [0, min(cap, base * 2^attempt))\", () ->\n            fullJitter(0, 100, 5000, () -> 0.5) == 50\n            && fullJitter(3, 100, 5000, () -> 0.5) == 400\n            && fullJitter(10, 100, 5000, () -> 0.5) == 2500\n            && fullJitter(3, 100, 5000, () -> 0.0) == 0);\n\n        failed += check(\"full jitter: huge attempt numbers do not overflow\", () -> {\n            long a = fullJitter(62, 100, 5000, () -> 0.5), b = fullJitter(1000, 100, 5000, () -> 0.999);\n            return a == 2500 && b >= 0 && b < 5000;\n        });\n\n        failed += check(\"decorrelated jitter: min(cap, uniform(base, prev * 3))\", () ->\n            decorrelatedJitter(100, 100, 10_000, () -> 0.5) == 200\n            && decorrelatedJitter(100, 100, 10_000, () -> 0.0) == 100\n            && decorrelatedJitter(5000, 100, 10_000, () -> 0.99) == 10_000);\n\n        failed += check(\"retry throttle: starts full, blocks at half, recovers on successes\", () -> {\n            RetryThrottle t = new RetryThrottle(10, 0.1);\n            boolean start = t.allowRetry();\n            for (int i = 0; i < 5; i++) t.onFailure();     // 10 -> 5\n            boolean atHalf = t.allowRetry();               // must be strictly above half\n            for (int i = 0; i < 10; i++) t.onSuccess();    // 5 -> 6\n            boolean after = t.allowRetry();\n            return start && !atHalf && after;\n        });\n\n        failed += check(\"retry throttle: tokens stay within [0, max]\", () -> {\n            RetryThrottle t = new RetryThrottle(4, 0.5);\n            for (int i = 0; i < 100; i++) t.onFailure();\n            boolean floor = t.tokensMilli() == 0;\n            for (int i = 0; i < 100; i++) t.onSuccess();\n            return floor && t.tokensMilli() == 4000;\n        });\n\n        failed += check(\"breaker: stays CLOSED until minimum calls are seen\", () -> {\n            CircuitBreaker cb = new CircuitBreaker(10, 5, 50, 1000, 2);\n            for (int i = 0; i < 4; i++) { cb.tryAcquire(i); cb.record(i, false); }\n            return cb.state() == State.CLOSED && cb.tryAcquire(5);\n        });\n\n        failed += check(\"breaker: opens when failure rate reaches the threshold\", () -> {\n            CircuitBreaker cb = new CircuitBreaker(10, 5, 50, 1000, 2);\n            boolean[] ok = {true, false, true, false, false};   // 3 of 5 failed = 60%\n            for (int i = 0; i < 5; i++) { cb.tryAcquire(i); cb.record(i, ok[i]); }\n            return cb.state() == State.OPEN && !cb.tryAcquire(10);\n        });\n\n        failed += check(\"breaker: OPEN fails fast, then HALF_OPEN admits exactly N trial calls\", () -> {\n            CircuitBreaker cb = openBreaker(100);           // opened at t=100, openMs 1000, 2 permits\n            boolean early = cb.tryAcquire(1099);\n            boolean t1 = cb.tryAcquire(1100), t2 = cb.tryAcquire(1100), t3 = cb.tryAcquire(1101);\n            return !early && cb.state() == State.HALF_OPEN && t1 && t2 && !t3;\n        });\n\n        failed += check(\"breaker: successful trials close it with a fresh window\", () -> {\n            CircuitBreaker cb = openBreaker(100);\n            cb.tryAcquire(1100); cb.tryAcquire(1100);\n            cb.record(1150, true); cb.record(1160, true);\n            boolean closed = cb.state() == State.CLOSED;\n            cb.tryAcquire(1200); cb.record(1200, false);    // one failure in a fresh window: below min calls\n            return closed && cb.state() == State.CLOSED;\n        });\n\n        failed += check(\"breaker: failed trials re-open it and restart the open timer\", () -> {\n            CircuitBreaker cb = openBreaker(100);\n            cb.tryAcquire(1100); cb.tryAcquire(1100);\n            cb.record(1150, true); cb.record(1170, false);  // 50% >= 50%\n            boolean reopened = cb.state() == State.OPEN;\n            boolean stillOpen = !cb.tryAcquire(2169);\n            boolean half = cb.tryAcquire(2170) && cb.state() == State.HALF_OPEN;\n            return reopened && stillOpen && half;\n        });\n\n        failed += check(\"breaker: count-based window slides; old failures roll out\", () -> {\n            CircuitBreaker cb = new CircuitBreaker(4, 4, 50, 1000, 1);\n            boolean[] seq = {false, true, true, true, false};\n            for (int i = 0; i < seq.length; i++) { cb.tryAcquire(i); cb.record(i, seq[i]); }\n            boolean closed = cb.state() == State.CLOSED;     // window S,S,S,F = 25%\n            cb.tryAcquire(9); cb.record(9, false);           // window S,S,F,F = 50%\n            return closed && cb.state() == State.OPEN;\n        });\n\n        failed += check(\"breaker: results recorded while OPEN are ignored\", () -> {\n            CircuitBreaker cb = openBreaker(100);\n            for (int i = 0; i < 10; i++) cb.record(200 + i, true);   // stragglers from before it opened\n            return cb.state() == State.OPEN && !cb.tryAcquire(500);\n        });\n\n        failed += check(\"bulkhead: caps concurrency and rejects unmatched release\", () -> {\n            Bulkhead b = new Bulkhead(2);\n            boolean a = b.tryEnter(), c = b.tryEnter(), d = b.tryEnter();\n            b.release();\n            boolean e = b.tryEnter();\n            Bulkhead z = new Bulkhead(0);\n            boolean threw = false;\n            try { new Bulkhead(1).release(); } catch (IllegalStateException ex) { threw = true; }\n            return a && c && !d && e && !z.tryEnter() && threw && b.inUse() == 2;\n        });\n\n        failed += check(\"large: 100k calls through a 20 s outage\", () -> {\n            CircuitBreaker cb = new CircuitBreaker(100, 100, 50, 1000, 10);\n            long reachedDuringOutage = 0, rejected = 0;\n            for (long t = 0; t < 100_000; t++) {\n                boolean down = t >= 20_000 && t < 40_000;\n                if (!cb.tryAcquire(t)) { rejected++; continue; }\n                if (down) reachedDuringOutage++;\n                cb.record(t, !down);\n            }\n            return reachedDuringOutage < 600 && rejected > 19_000 && cb.state() == State.CLOSED;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    interface Case { boolean run() throws Exception; }\n\n    static int check(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n\n    // Breaker with window 10, min calls 5, threshold 50%, open 1000 ms, 2 half-open permits, opened at time t.\n    static CircuitBreaker openBreaker(long t) {\n        CircuitBreaker cb = new CircuitBreaker(10, 5, 50, 1000, 2);\n        for (int i = 0; i < 5; i++) { cb.tryAcquire(t); cb.record(t, false); }\n        return cb;\n    }\n\n    // \"Full jitter\": sleep = floor(rnd * min(cap, base * 2^attempt)), rnd in [0, 1).\n    // Must not overflow for large attempts.\n    static long fullJitter(int attempt, long baseMs, long capMs, DoubleSupplier rnd) {\n        long ceiling = capMs;\n        if (attempt < 62 && baseMs <= (capMs >> attempt)) ceiling = Math.min(capMs, baseMs << attempt);\n        return (long) Math.floor(rnd.getAsDouble() * ceiling);\n    }\n\n    // \"Decorrelated jitter\": sleep = min(cap, base + floor(rnd * (prev * 3 - base))).\n    static long decorrelatedJitter(long prevMs, long baseMs, long capMs, DoubleSupplier rnd) {\n        long hi = Math.max(baseMs, prevMs * 3);\n        return Math.min(capMs, baseMs + (long) Math.floor(rnd.getAsDouble() * (hi - baseMs)));\n    }\n\n    // Client-side retry throttling in the style of gRPC's retry policy:\n    // tokens start at max; each failure -1 (floor 0); each success +ratio (cap max);\n    // a retry is allowed only while tokens > max / 2. Keep tokens in thousandths to stay exact.\n    static class RetryThrottle {\n        final long maxMilli, ratioMilli;\n        long tokensMilli;\n\n        RetryThrottle(int maxTokens, double tokenRatio) {\n            this.maxMilli = maxTokens * 1000L;\n            this.ratioMilli = Math.round(tokenRatio * 1000);\n            this.tokensMilli = maxMilli;\n        }\n\n        long tokensMilli() { return tokensMilli; }\n\n        void onFailure() {\n            tokensMilli = Math.max(0, tokensMilli - 1000);\n        }\n\n        void onSuccess() {\n            tokensMilli = Math.min(maxMilli, tokensMilli + ratioMilli);\n        }\n\n        boolean allowRetry() {\n            return tokensMilli * 2 > maxMilli;\n        }\n    }\n\n    enum State { CLOSED, OPEN, HALF_OPEN }\n\n    // Count-based circuit breaker (Resilience4j-style semantics):\n    //  CLOSED: every call is permitted. Outcomes go into a ring buffer of the last `windowSize` calls.\n    //          After each record, if at least `minCalls` outcomes are in the window and\n    //          failures * 100 >= failureRatePct * calls -> OPEN (remember the time, clear the window).\n    //  OPEN: tryAcquire returns false until now - openedAt >= openMs; then the breaker moves to HALF_OPEN.\n    //        Outcomes recorded while OPEN are ignored.\n    //  HALF_OPEN: permit exactly `halfOpenPermits` calls. When that many outcomes are recorded, apply the\n    //        same threshold to them: OPEN again (openedAt = time of the last record) or CLOSED with an empty window.\n    static class CircuitBreaker {\n        final int windowSize, minCalls, failureRatePct, halfOpenPermits;\n        final long openMs;\n        State state = State.CLOSED;\n        long openedAt;\n        final ArrayDeque<Boolean> window = new ArrayDeque<>();\n        int failures;\n        int permitsLeft, trialCalls, trialFailures;\n\n        CircuitBreaker(int windowSize, int minCalls, int failureRatePct, long openMs, int halfOpenPermits) {\n            this.windowSize = windowSize; this.minCalls = minCalls; this.failureRatePct = failureRatePct;\n            this.openMs = openMs; this.halfOpenPermits = halfOpenPermits;\n        }\n\n        State state() { return state; }\n\n        boolean tryAcquire(long nowMs) {\n            if (state == State.OPEN) {\n                if (nowMs - openedAt < openMs) return false;\n                state = State.HALF_OPEN;\n                permitsLeft = halfOpenPermits; trialCalls = 0; trialFailures = 0;\n            }\n            if (state == State.HALF_OPEN) {\n                if (permitsLeft == 0) return false;\n                permitsLeft--;\n                return true;\n            }\n            return true;\n        }\n\n        void record(long nowMs, boolean success) {\n            switch (state) {\n                case OPEN -> { }\n                case CLOSED -> {\n                    window.addLast(success);\n                    if (!success) failures++;\n                    if (window.size() > windowSize && !window.pollFirst()) failures--;\n                    if (window.size() >= minCalls && failures * 100L >= (long) failureRatePct * window.size()) open(nowMs);\n                }\n                case HALF_OPEN -> {\n                    trialCalls++;\n                    if (!success) trialFailures++;\n                    if (trialCalls >= halfOpenPermits) {\n                        if (trialFailures * 100L >= (long) failureRatePct * trialCalls) open(nowMs);\n                        else { state = State.CLOSED; window.clear(); failures = 0; }\n                    }\n                }\n            }\n        }\n\n        void open(long nowMs) {\n            state = State.OPEN;\n            openedAt = nowMs;\n            window.clear();\n            failures = 0;\n        }\n    }\n\n    // Bulkhead: at most maxConcurrent calls in flight to one dependency. release() without a matching enter\n    // throws IllegalStateException.\n    static class Bulkhead {\n        final int maxConcurrent;\n        int inUse;\n\n        Bulkhead(int maxConcurrent) { this.maxConcurrent = maxConcurrent; }\n\n        int inUse() { return inUse; }\n\n        boolean tryEnter() {\n            if (inUse >= maxConcurrent) return false;\n            inUse++;\n            return true;\n        }\n\n        void release() {\n            if (inUse == 0) throw new IllegalStateException(\"release without enter\");\n            inUse--;\n        }\n    }\n}\n",
+  "rubric": [
+   "full jitter uses min(cap, base x 2^attempt) without overflow",
+   "retry throttle clamps tokens to [0, max] and allows retries only above half",
+   "breaker needs minimum calls before opening",
+   "window slides so old failures roll out",
+   "OPEN fails fast until the wait elapses",
+   "HALF_OPEN permits exactly N trials and decides on their failure rate",
+   "outcomes recorded while OPEN are ignored",
+   "bulkhead rejects when full and rejects unmatched release"
+  ]
+ },
+ "test": [
+  {
+   "q": "Three tiers each make up to 4 attempts. Worst-case calls to the bottom tier per user request?",
+   "options": [
+    "12",
+    "4",
+    "64",
+    "81"
+   ],
+   "answer": 2,
+   "why": "4 x 4 x 4 = 64. Amplification multiplies across layers, which is why only one layer should retry."
+  },
+  {
+   "q": "Full jitter, base 50 ms, cap 1 s, attempt 4. What range is the sleep drawn from?",
+   "options": [
+    "[0, 800) ms",
+    "[400, 800) ms",
+    "[0, 1000) ms",
+    "Exactly 800 ms"
+   ],
+   "answer": 0,
+   "why": "min(1000, 50 x 2^4 = 800) = 800, and full jitter draws uniformly from 0 up to that."
+  },
+  {
+   "q": "A dependency's latency jumps from 20 ms to 2 s at 500 calls/s. By Little's law, roughly how many calls are in flight?",
+   "options": [
+    "10",
+    "100",
+    "25",
+    "1,000"
+   ],
+   "answer": 3,
+   "why": "500 x 2 s = 1,000 in flight, up from 10. Without a bulkhead and a sensible timeout this exhausts threads or connections."
+  },
+  {
+   "q": "Which statements about a circuit breaker in HALF_OPEN are true?",
+   "options": [
+    "It lets a limited number of trial calls through",
+    "If the trials succeed it closes with a fresh window",
+    "It rejects every call until a human resets it",
+    "If the trials fail it opens again and restarts the wait"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Half-open probes with a few calls and closes or re-opens based on them; it resets itself without an operator."
+  },
+  {
+   "q": "Why must a payment request carry an idempotency key before it is retried?",
+   "options": [
+    "To make it faster",
+    "A timeout does not reveal whether the charge happened, so the server must recognise the retry and return the first result",
+    "So the circuit breaker can count it",
+    "Retries are illegal without it"
+   ],
+   "answer": 1,
+   "why": "The client cannot tell 'request lost' from 'response lost'. The server dedupes on the key, making the retry safe."
+  },
+  {
+   "q": "A retry budget of 10% means that during a total outage the backend sees about:",
+   "options": [
+    "3x normal load",
+    "0.1x normal load",
+    "Unbounded load",
+    "1.1x normal load"
+   ],
+   "answer": 3,
+   "why": "Original requests plus at most 10% retries is about 1.1x, compared with 3x for naive 3-attempt retries."
+  },
+  {
+   "q": "In Envoy, what does outlier detection do?",
+   "options": [
+    "Ejects individual hosts that misbehave (for example consecutive 5xx) from the load-balancing pool for a time",
+    "Caps total connections per cluster",
+    "Retries every request three times",
+    "Compresses responses"
+   ],
+   "answer": 0,
+   "why": "Outlier detection is per-host ejection; per-cluster caps are what Envoy calls circuit breaking."
+  },
+  {
+   "q": "Which failure is usually the most dangerous for a caller without good timeouts?",
+   "options": [
+    "The dependency returns 500 immediately",
+    "The dependency returns 404",
+    "The dependency becomes very slow but still answers",
+    "The dependency refuses connections at once"
+   ],
+   "answer": 2,
+   "why": "Fast failures release resources at once; slow responses hold threads and connections, and that is how one slow dependency takes down its callers."
+  },
+  {
+   "q": "Under overload, which request should a server drop first?",
+   "options": [
+    "The newest checkout request",
+    "A health check",
+    "A request with an idempotency key",
+    "A request whose caller deadline has already passed"
+   ],
+   "answer": 3,
+   "why": "Work for a caller who has given up is pure waste; dropping it frees capacity for requests that can still succeed."
+  },
+  {
+   "q": "What defines a metastable failure?",
+   "options": [
+    "A failure that persists after its trigger is removed, sustained by the system's own retries or queueing",
+    "A failure that only happens at night",
+    "A failure fixed by restarting one host",
+    "A disk corruption"
+   ],
+   "answer": 0,
+   "why": "The feedback loop (retries, queues, cache misses) keeps the system overloaded even though the original cause is gone."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Full jitter formula?",
+   "a": "<p><code>sleep = random(0, min(cap, base x 2^attempt))</code>.</p>"
+  },
+  {
+   "q": "What does a retry budget bound that backoff does not?",
+   "a": "<p>Total retry volume across all requests (for example retries under 10% of requests), so a full outage multiplies load by about 1.1x, not by the attempt count.</p>"
+  },
+  {
+   "q": "Three breaker states and transitions?",
+   "a": "<p>CLOSED to OPEN when the failure rate is at or above the threshold with enough calls; OPEN to HALF_OPEN after the wait; HALF_OPEN to CLOSED or back to OPEN depending on the trial calls.</p>"
+  },
+  {
+   "q": "Why a minimum number of calls in a breaker?",
+   "a": "<p>So 1 failure in 2 calls (50%) at low traffic does not open it; statistics need a sample.</p>"
+  },
+  {
+   "q": "Semaphore vs thread-pool bulkhead?",
+   "a": "<p>Semaphore caps concurrent calls on the caller's thread (cheap). Thread pool isolates with its own threads and queue (stronger isolation, more overhead).</p>"
+  },
+  {
+   "q": "Deadline propagation, why?",
+   "a": "<p>Each hop knows how much time is left and stops work its caller has already abandoned.</p>"
+  },
+  {
+   "q": "Retry amplification rule of thumb?",
+   "a": "<p>Attempts multiply across layers (3 layers x 3 attempts = 27). Retry at one layer only.</p>"
+  },
+  {
+   "q": "Which errors to retry?",
+   "a": "<p>Transient ones: connection reset, 503 or UNAVAILABLE, 429 with Retry-After. Not 400, 401, 403 or 404, and not non-idempotent calls without an idempotency key.</p>"
+  }
+ ]
+}

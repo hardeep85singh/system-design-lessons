@@ -1,0 +1,509 @@
+{
+ "id": "sd-observability-metrics-logs-traces-v1",
+ "title": "Observability: metrics, logs and traces",
+ "kind": "system-design",
+ "level": "basic",
+ "category": "06-resilience-and-ops",
+ "minutes": 55,
+ "learner": "cloud engineer strong in distributed systems and OS internals, codes Java, preparing for L5/SD3 and building internals knowledge; angle: what each signal costs and answers, why cardinality and sampling decide the design, and how Prometheus, Dapper and OpenTelemetry do it",
+ "why": "<p>A request fails somewhere among 200 services. Without telemetry you are left with <code>ssh</code> and <code>grep</code> on whichever pods still exist. Collect everything, though, and the telemetry bill can rival the product's, and one careless label can take down the metrics system itself.</p><p>Observability design is choosing which signal answers which question at what cost: <b>metrics</b> tell you something is wrong and how much, <b>traces</b> tell you where in the call path, and <b>logs</b> tell you what exactly happened in one event.</p>",
+ "analogy": "<p>An OS gives you the same three things. <code>/proc/stat</code> and <code>vmstat</code> are metrics: cheap counters sampled over time. <code>dmesg</code> and syslog are logs: one line per event, rich but bulky. <code>perf</code> or eBPF stack traces are traces: one operation followed through layers. It breaks down at the network boundary: on one host the kernel sees every layer, but a distributed trace only exists if <i>every</i> service forwards the trace context. One service that drops the header splits the trace in two.</p>",
+ "steps": [
+  {
+   "title": "Three signals, three questions",
+   "body": "<table><tr><th></th><th>Metrics</th><th>Logs</th><th>Traces</th></tr><tr><td>Unit</td><td>a number per time series per interval</td><td>one record per event</td><td>a tree of spans per request</td></tr><tr><td>Answers</td><td>is it broken, how much, since when</td><td>what exactly happened here</td><td>where did the time or error come from</td></tr><tr><td>Cost grows with</td><td>number of series (cardinality), not traffic</td><td>traffic × verbosity</td><td>traffic × fan-out, cut by sampling</td></tr><tr><td>Good for alerting</td><td>yes</td><td>rarely</td><td>no</td></tr></table><p>Two checklists tell you which metrics to have:</p><ul><li><b>RED</b> for every request-serving service: <b>R</b>ate, <b>E</b>rrors, <b>D</b>uration (as a distribution).</li><li><b>USE</b> for every resource (CPU, disk, NIC, thread pool, connection pool): <b>U</b>tilization, <b>S</b>aturation (queue length, wait), <b>E</b>rrors.</li></ul><p>Google's SRE book names four golden signals: latency, traffic, errors, saturation. That is RED plus saturation.</p>",
+   "check": {
+    "q": "Checkout p99 latency doubled 10 minutes ago. Which statements are true?",
+    "options": [
+     "A latency histogram metric is what should have fired the alert",
+     "Traces of slow checkouts show which downstream span grew",
+     "Logs are the cheapest way to compute p99 across all requests",
+     "The USE metrics of the payment service's DB connection pool could show it saturated",
+     "Metric storage cost doubles when request traffic doubles"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Alerts belong on metrics: a histogram gives p99 cheaply. A trace breaks one request into spans, so a slow span stands out. Saturation of a pool (requests waiting for a connection) is a classic cause of tail latency. Computing p99 from logs means scanning every request line, far costlier than reading pre-aggregated buckets. Metric cost depends on the number of series; a counter costs the same at 10 or 10,000 requests per second."
+   }
+  },
+  {
+   "title": "Metrics: series, labels and the cardinality trap",
+   "body": "<p>A metric series is a name plus a set of labels: <code>http_requests_total{service=\"cart\", method=\"GET\", code=\"200\", pod=\"cart-7f\"}</code>. Every distinct label combination is its own series, with its own memory in the time-series DB.</p><p>Types: a <b>counter</b> only goes up (you graph <code>rate()</code>, which also handles a reset when the process restarts); a <b>gauge</b> goes up and down (queue depth, memory); a <b>histogram</b> counts observations into buckets (latency).</p><p><b>Cardinality</b> is the product of the label value counts: 5 methods × 50 routes × 10 status codes × 200 pods = <b>500,000 series</b> for one metric. Add <code>user_id</code> with 10 million users and the product becomes 5 trillion possible series. The TSDB's in-memory index runs out of RAM long before that. Rule: a label value set must be bounded and small. IDs of users, requests, orders or raw URLs go in logs or trace attributes, never in metric labels.</p><p>Prometheus <b>pulls</b>: it scrapes each target's <code>/metrics</code> page every 15 to 60 s. That makes \"target is down\" a fact Prometheus sees directly (the scrape fails and <code>up</code> goes to 0). Push-based systems (StatsD, OTLP push, Google's Monarch) suit short-lived jobs and firewalled clients.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n subgraph Pods\n A[\"cart pod: /metrics\"]\n B[\"payment pod: /metrics\"]\n end\n SD[\"service discovery (k8s API)\"] --> P[\"Prometheus: scrape every 15 s\"]\n P -->|pull| A\n P -->|pull| B\n P --> H[\"head block in RAM + WAL\"]\n H --> BL[\"2-hour blocks on disk, compacted\"]\n P --> R[\"rule evaluation\"]\n R --> AM[\"Alertmanager: dedupe, route, page\"]\n BL --> G[\"dashboards / PromQL\"]"
+   },
+   "check": {
+    "q": "A team adds the label customer_id (2 million values) to a request counter that already has 4,000 series. What happens?",
+    "options": [
+     "The series count can grow toward 8 billion, and the TSDB's memory for the in-memory index explodes",
+     "Nothing changes until a dashboard queries by customer_id",
+     "Prometheus compresses repeated label values, so cost stays near 4,000 series",
+     "Only the disk usage grows; RAM stays the same because samples are flushed every 2 hours",
+     "Request rate drops because the client library slows down"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "Each new customer_id value multiplies the series (4,000 × 2 million = 8 billion possible, limited only by which combinations actually occur), and each active series costs memory in the head block and index. Cost appears at write time, not query time. Compression shrinks samples, not the number of series. The head block lives in RAM, so RAM is the first thing to go. Client libraries do grow in memory too, but the request rate itself is not what fails."
+   }
+  },
+  {
+   "title": "Percentiles come from buckets, not averages",
+   "body": "<p>You cannot average percentiles. If 9 pods have p99 = 50 ms and one has p99 = 2 s, the mean of the p99s (245 ms) is not the fleet p99. The fix is to ship <b>bucket counts</b>, which add up across pods, and compute the percentile after summing.</p><p>Prometheus' <code>histogram_quantile</code> does this: cumulative counts per upper bound <code>le</code>, find the bucket holding rank <code>q × N</code>, and interpolate linearly inside it. The answer is only as precise as the bucket edges, so put edges near your SLO (if the SLO is 300 ms, have a 0.3 bucket).</p><p>Step through p90 for buckets <code>[0.1, 0.25, 0.5, 1, +Inf]</code> and counts <code>[50, 30, 15, 5, 0]</code> (100 requests).</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       50,
+       30,
+       15,
+       5,
+       0
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "le = [0.1, 0.25, 0.5, 1, +Inf]\nN = 100, q = 0.9, rank = 90",
+      "note": "Per-bucket counts. Rank 90 means: the latency below which 90 requests fall."
+     },
+     {
+      "cells": [
+       50,
+       30,
+       15,
+       5,
+       0
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "i": 0
+      },
+      "state": "cumulative = 50",
+      "note": "50 < 90: not in the first bucket."
+     },
+     {
+      "cells": [
+       50,
+       30,
+       15,
+       5,
+       0
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "i": 1
+      },
+      "state": "cumulative = 80",
+      "note": "80 < 90: keep going."
+     },
+     {
+      "cells": [
+       50,
+       30,
+       15,
+       5,
+       0
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "i": 2
+      },
+      "state": "cumulative = 95 >= 90",
+      "note": "Rank 90 is in bucket (0.25, 0.5], which holds ranks 81 to 95."
+     },
+     {
+      "cells": [
+       50,
+       30,
+       15,
+       5,
+       0
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "i": 2
+      },
+      "state": "p90 = 0.25 + 0.25 × (90 - 80) / 15 = 0.4167",
+      "note": "Linear interpolation assumes the 15 requests are spread evenly between 0.25 and 0.5 s. The real p90 could be anywhere in that bucket."
+     }
+    ]
+   },
+   "check": {
+    "q": "Same buckets. Ten more requests arrive, each taking 4 s. Which statements are true?",
+    "options": [
+     "They land in the +Inf bucket, since 4 > 1",
+     "Now N = 110 and p99 falls in the +Inf bucket, so histogram_quantile reports 1 s: the true 4 s is hidden",
+     "p99 is now exactly 4 s",
+     "Adding a 5 s bucket edge would let p99 show a value between 1 and 5 s",
+     "The p50 moves above 0.25 s"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Values above the largest finite bound go to +Inf. With 110 requests, rank 108.9 lies past the 100 finite observations, in +Inf, and histogram_quantile returns the highest finite bound (1 s) because it cannot interpolate to infinity. That is a classic way dashboards understate tail latency. A 5 s edge gives a finite bucket to interpolate in. p50 rank is 55, which sits in the (0.1, 0.25] bucket (cumulative 50 then 80), so p50 stays below 0.25 s."
+   }
+  },
+  {
+   "title": "Traces: spans and context propagation",
+   "body": "<p>A <b>trace</b> is one request's journey; a <b>span</b> is one timed operation inside it (an RPC, a DB query). Each span has the trace id, its own span id, its parent's span id, start, duration and attributes. The tree of parent links is what lets a UI draw the waterfall.</p><p>The hard part is not recording spans, it is <b>propagation</b>: every hop must pass the context on. The W3C <code>traceparent</code> header carries it:</p><pre>00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\nver  trace-id (16 bytes hex)          parent span id   flags</pre><p>Flags bit 0 is <b>sampled</b>. A service reads the header, starts a span as a child of that parent id, and sends a new header with the <i>same</i> trace id and <i>its own</i> span id. In-process, the context travels in a thread-local or async context. Queues need it too: put the header in Kafka record headers or message attributes, or the trace stops at the queue.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n participant C as Client\n participant G as Gateway\n participant O as Orders\n participant P as Payments\n C->>G: POST /checkout (no header)\n Note over G: new trace T, span g1, sampled=1\n G->>O: traceparent 00-T-g1-01\n Note over O: span o1, parent g1\n O->>P: traceparent 00-T-o1-01\n Note over P: span p1, parent o1\n P-->>O: 200 (p1 ends, 180 ms)\n O-->>G: 200 (o1 ends, 230 ms)\n G-->>C: 200 (g1 ends, 250 ms)"
+   },
+   "check": {
+    "q": "Orders calls Payments through a Kafka topic, and the consumer ignores message headers. Which statements are true?",
+    "options": [
+     "Payments' spans start a new trace id, so the waterfall for the checkout ends at the producer",
+     "Logs from both sides can still be joined if both log the same business key, such as the order id",
+     "Copying traceparent into the Kafka record headers and reading it in the consumer reconnects the trace",
+     "The trace is fine because span ids are globally unique",
+     "Payments' own spans are still recorded, just under a different trace id"
+    ],
+    "answer": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "why": "Without the header the consumer has no parent, so it starts a new trace. A shared business key in both services' logs still lets you join by hand. Carrying traceparent in record headers is the standard fix (OpenTelemetry's Kafka instrumentation does it, usually linking the consumer span to the producer span). Unique span ids do not help when no one records the parent. Payments still records its spans; they just belong to a separate, orphaned trace."
+   }
+  },
+  {
+   "title": "Sampling: deciding what to keep",
+   "body": "<p>At 100,000 requests/s with 20 spans each, keeping every span is 2 million spans/s. You sample.</p><ul><li><b>Head sampling</b>: decide at the first service and put the decision in the sampled flag; everyone downstream obeys. Cheap and consistent, but blind: at 1% you keep 1% of the errors too. Deciding by hashing the trace id (instead of a random number) lets any service reach the same decision without coordination.</li><li><b>Tail sampling</b>: keep all spans briefly, wait until the trace completes, then decide (keep all errors, all traces over 2 s, 1% of the rest). Much better data, but every span of one trace must reach the same collector, so collectors are sharded by trace id, and they buffer seconds of traffic in memory.</li></ul><p>Logs have their own levers: levels, sampling repetitive lines (keep the first N per minute per message), and dropping debug in production. Metrics are never sampled: they are already aggregates.</p><p>Link the signals so sampled data is findable: put the trace id in every log line, and attach <b>exemplars</b> (a trace id stored next to a histogram bucket) so a spike on a latency graph opens an actual slow trace.</p>",
+   "check": {
+    "q": "You need to keep every trace that has an error, and the error rate is 0.1%. Which statements are true?",
+    "options": [
+     "1% head sampling keeps about 1% of erroring traces, not all of them",
+     "Tail sampling can keep all erroring traces, because it decides after seeing the spans",
+     "Tail sampling needs every span of a trace routed to the same collector instance, e.g. by hashing the trace id",
+     "Head sampling at 100% plus dropping at the gateway is equivalent to tail sampling",
+     "Tail sampling uses less collector memory than head sampling"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "Head sampling decides before anything fails, so errors are kept at the base rate. Tail sampling waits for the whole trace, so it can keep any trace with an error status. For that it must see all spans of one trace in one place, which is why the OpenTelemetry Collector setup uses a load-balancing exporter keyed by trace id in front of the tail-sampling tier. The gateway cannot know about downstream errors when it decides, so dropping there is still head sampling. Tail sampling buffers whole traces, so it needs more memory, not less."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<ul><li><b>Dapper</b> (Google, 2010 paper): the origin of modern tracing. Instrumentation sat in shared RPC and threading libraries, so applications got traces almost for free. It sampled aggressively (the paper describes starting at 1 in 1,024 and adding adaptive sampling) and collected spans out of band: written to local log files, pulled by daemons, stored in Bigtable with one row per trace. Its lesson: low overhead and ubiquity beat completeness.</li><li><b>Prometheus TSDB</b>: recent samples sit in an in-memory head block backed by a write-ahead log; every 2 hours they are cut into immutable blocks, which are compacted into larger ones (an LSM-like design). Samples are compressed Gorilla-style: delta-of-delta timestamps and XOR-encoded float values, which the Gorilla paper (Facebook, 2015) reports at about 1.37 bytes per sample. An inverted index maps label pairs to series, which is why cardinality costs RAM.</li><li><b>Long-term and global</b>: one Prometheus is one node. Thanos, Cortex and Mimir add object-storage blocks and a global query layer. Google's Monarch (2020 paper) is push-based and in-memory, organised by zone with a global query layer.</li><li><b>OpenTelemetry</b>: one vendor-neutral API, SDK and wire protocol (OTLP) for all three signals. The Collector receives, batches, samples (including tail sampling) and exports to any backend.</li><li><b>Logs</b>: Elasticsearch builds a full inverted index of the text: fast search, costly ingest and storage. Grafana Loki indexes only a small set of labels and stores compressed chunks in object storage, then brute-force scans the chunks a query selects: cheap ingest, slower ad-hoc search. Same label-cardinality rule as Prometheus.</li></ul>",
+   "check": {
+    "q": "Which statements about these systems are true?",
+    "options": [
+     "Prometheus' head block keeps recent samples in RAM, with a WAL so they survive a crash",
+     "Gorilla-style compression works well because timestamps are nearly regular and consecutive values often change little",
+     "Loki is cheap to ingest because it indexes only labels, not the log text",
+     "Dapper stored every span of every request to make debugging complete",
+     "Prometheus alone replicates its data across a cluster for high availability"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "The head block is in memory and the WAL is replayed on restart. Regular scrape intervals make delta-of-delta timestamps mostly zero, and XOR of similar floats has many zero bits: hence about 1.4 bytes per sample. Loki skips full-text indexing, trading query speed for ingest cost. Dapper sampled heavily by design. A Prometheus server is a single node; HA is usually two identical servers scraping the same targets, and Thanos/Cortex/Mimir add durability and global views."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements",
+   "prompt": "<p>Design observability for a platform of 200 microservices, 10,000 pods, and 100,000 requests/s at peak. List functional and non-functional requirements. What must keep working while production is on fire?</p>",
+   "hints": [
+    "Who uses it: on-call (alerts, dashboards), developers (debugging), capacity planning.",
+    "Retention differs per signal.",
+    "The monitoring system must not fail at the same time and for the same reason as what it monitors."
+   ],
+   "reference": "<p><b>Functional</b>: RED metrics for every service and USE for every resource; alerting on SLOs with paging; dashboards; search logs by service, time, trace id; view a trace waterfall; jump from a latency spike to example traces and their logs.</p><p><b>Non-functional</b>: alert latency under 1 minute from symptom; metrics retained 15 days at full resolution and 1 year downsampled; logs 7 to 30 days; traces 7 days; collection overhead under ~2% CPU per pod; telemetry loss must degrade gracefully (drop debug logs first, never alerts).</p><p><b>Key point</b>: the alerting path must be independent of the system it watches: separate cluster, and a dead-man's-switch alert that fires if alerts stop arriving.</p>",
+   "rubric": [
+    "covers all three signals plus alerting",
+    "states retention per signal",
+    "states an overhead budget",
+    "requires monitoring to be isolated from what it monitors (meta-monitoring)"
+   ]
+  },
+  {
+   "title": "Capacity estimate (show the arithmetic)",
+   "prompt": "<p>Estimate ingest and daily storage for each signal. Assume: 2,000 active series per pod, 15 s scrape, ~1.5 bytes per compressed sample; 5 log lines of 500 bytes per request; 20 spans of 500 bytes per request.</p>",
+   "hints": [
+    "Series = pods × series per pod.",
+    "Samples/s = series / scrape interval.",
+    "Logs and traces scale with requests per second; one day is 86,400 s."
+   ],
+   "reference": "<ul><li><b>Metrics</b>: 10,000 × 2,000 = 20M active series. 20M / 15 s = 1.33M samples/s × 1.5 B = 2 MB/s ≈ <b>173 GB/day</b>. The binding constraint is RAM for 20M active series, not disk.</li><li><b>Logs</b>: 100,000 × 5 × 500 B = 250 MB/s ≈ <b>21.6 TB/day</b> raw (perhaps 2 to 4 TB compressed). By far the most expensive signal.</li><li><b>Traces</b>: 100,000 × 20 × 500 B = 1 GB/s = <b>86.4 TB/day</b> unsampled. At 1% head sampling, 864 GB/day.</li></ul><p>Conclusion: metrics are cheap per unit of insight, logs need levels and sampling, traces need sampling.</p>",
+   "rubric": [
+    "computes 20M series and 1.33M samples/s",
+    "computes ~173 GB/day metrics",
+    "computes 250 MB/s and 21.6 TB/day logs",
+    "computes 1 GB/s traces and the effect of 1% sampling",
+    "names RAM for active series as the metrics bottleneck"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the data model for each signal and the contract between services and the pipeline. What is in a metric series, a log record and a span? Which fields join them?</p>",
+   "hints": [
+    "OpenTelemetry defines all three.",
+    "The trace id is the join key.",
+    "Decide which fields are indexed and which are just stored."
+   ],
+   "reference": "<ul><li><b>Metric</b>: name, bounded labels (service, route template, method, code, pod, region), type, samples (timestamp, value). Histograms with fixed bucket edges shared across the fleet so they can be summed.</li><li><b>Log</b>: structured JSON: timestamp, level, service, pod, message, <code>trace_id</code>, <code>span_id</code>, plus free attributes. Index: service, level, time (and trace_id if the backend allows); the rest is stored, not indexed.</li><li><b>Span</b>: trace_id, span_id, parent_span_id, name, kind, start, duration, status, attributes (high cardinality is fine here: user id, order id).</li></ul><p>Contract: services emit OTLP to a local agent (DaemonSet), propagate W3C <code>traceparent</code> on every RPC and message. Rejected alternative: each team picking its own library and format. It saves no time and makes cross-service traces impossible.</p>",
+   "rubric": [
+    "keeps metric labels bounded and moves IDs to logs or spans",
+    "puts trace_id and span_id in every log line",
+    "requires shared histogram bucket edges",
+    "names traceparent as the propagation contract"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Draw the pipeline from pod to storage to query for all three signals. Where are the buffers, and what sits between the pods and the stores?</p>",
+   "hints": [
+    "A per-node agent absorbs bursts and adds metadata.",
+    "A durable queue between agents and stores decouples ingest from indexing.",
+    "Alerting reads from the metrics path only."
+   ],
+   "reference": "<p>Pods → per-node OpenTelemetry Collector agent (batching, adds k8s metadata, local disk buffer) → regional gateway collectors (tail sampling, sharded by trace id) → Kafka for logs and spans → indexers → stores: Prometheus-compatible TSDB (Mimir/Thanos on object storage) for metrics, Loki or Elasticsearch for logs, a trace store (e.g. Tempo or Jaeger on object storage, keyed by trace id) for spans. Query layer: Grafana linking the three by trace id and exemplars. Alerting: Prometheus rule evaluation per region → Alertmanager, kept off the Kafka path so a log backlog never delays a page.</p><p>Rejected alternative: services writing straight to the stores. A store hiccup then becomes back-pressure inside every service.</p>",
+   "rubric": [
+    "has a per-node agent and a gateway tier",
+    "uses a durable queue for logs and traces",
+    "keeps alerting independent of the log/trace pipeline",
+    "links signals via trace id and exemplars"
+   ]
+  },
+  {
+   "title": "Deep dive: cardinality control",
+   "prompt": "<p>One deploy adds <code>path=\"/users/8812/orders/99\"</code> as a label and active series jump from 20M to 300M. Design the defences, from code review to the TSDB.</p>",
+   "hints": [
+    "Which label value should replace a raw path?",
+    "Where can you enforce a limit per metric or per tenant?",
+    "What should happen to the excess data: drop, or fold into something?"
+   ],
+   "reference": "<ul><li><b>At the source</b>: client libraries label by <b>route template</b> (<code>/users/{id}/orders/{id}</code>), never raw path. Lint rules reject label names like <code>user_id</code>.</li><li><b>In the SDK/agent</b>: a per-metric series cap; new label sets beyond it are folded into an <code>overflow=\"true\"</code> series and counted (OpenTelemetry SDKs have a cardinality limit with an overflow attribute). The data is kept as a total, not silently lost.</li><li><b>At ingest</b>: per-tenant limits on active series and samples/s (Cortex/Mimir enforce these); reject with a clear error and alert the owning team.</li><li><b>Visibility</b>: track top series per metric and label, so the offending label is found in minutes.</li></ul><p>Rejected: raising TSDB memory. It postpones the outage and the cost grows with each new value.</p>",
+   "rubric": [
+    "replaces raw paths with route templates",
+    "caps series per metric with an overflow series",
+    "enforces per-tenant limits at ingest",
+    "monitors top cardinality contributors"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>What fails in the telemetry system itself, and what does each failure do to on-call? Cover: the metrics store is down, the log pipeline lags, a collector is overloaded, and a region is partitioned.</p>",
+   "hints": [
+    "Silence is the dangerous failure mode: no alerts looks like no problems.",
+    "Which data do you shed first under load?",
+    "Where does a pod's telemetry go when the agent cannot send?"
+   ],
+   "reference": "<ul><li><b>Metrics store or rule evaluator down</b>: alerts stop. A dead-man's-switch (an always-firing alert sent to an external service, which pages when it <i>stops</i>) catches it. Run two identical Prometheus servers; Alertmanager deduplicates their alerts.</li><li><b>Log pipeline lag</b>: Kafka absorbs it; dashboards show ingest lag so people know logs are behind. Alerts do not depend on logs.</li><li><b>Collector overload</b>: memory limiter drops data before the process dies; shed in order: debug logs → info logs → unsampled spans → never metrics. Export drop counters as metrics.</li><li><b>Agent cannot send</b>: bounded disk buffer on the node; when full, drop oldest and count it. Never block the application.</li><li><b>Region partition</b>: each region alerts on its own data; global views degrade, local paging keeps working.</li></ul>",
+   "rubric": [
+    "names a dead-man's-switch for silent alert failure",
+    "runs redundant alert evaluation with dedupe",
+    "defines a shedding order that protects metrics and alerts",
+    "never blocks the application on telemetry",
+    "keeps alerting regional during partitions"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why is it a mistake to alert on 'average latency > 300 ms'?",
+   "rubric": [
+    "average hides the tail that users feel",
+    "a small fraction of very slow requests barely moves the mean, while many fast cached responses can hide a slow path",
+    "proposes a percentile or SLO burn-rate alert from histograms"
+   ],
+   "model": "<p>The mean blends a 1% tail of 5-second requests with 99% fast ones and still looks fine, while 1 in 100 users waits 5 seconds. Alert on the user-facing objective instead: the fraction of requests slower than the SLO threshold (a histogram bucket ratio), ideally as an error-budget burn rate over a short and a long window so you page on fast burns and ticket on slow ones.</p>"
+  },
+  {
+   "q": "What breaks if one service in the middle of the call chain drops the traceparent header?",
+   "rubric": [
+    "the trace splits into two traces",
+    "downstream spans lose their parent and may get a different sampling decision",
+    "logs keyed by trace id no longer join across the split"
+   ],
+   "model": "<p>Downstream of the gap, the next service sees no context and starts a new trace with its own id and its own head-sampling decision. The waterfall shows two unrelated traces, downstream services may be sampled when upstream was not (or the reverse), and logs carrying the new trace id no longer join with the upstream ones. This is why propagation lives in shared RPC and HTTP libraries, as it did in Dapper, rather than in application code.</p>"
+  },
+  {
+   "q": "When would you choose logs over metrics for something you want to count?",
+   "rubric": [
+    "when the dimension is high cardinality (per user, per order)",
+    "when the count is rare and needs per-event context",
+    "notes you can derive metrics from logs at ingest for the bounded part"
+   ],
+   "model": "<p>When you need to slice by a high-cardinality field (which customers hit this error?) or when each occurrence needs its context (stack trace, request body). A metric would explode on the label or lose the detail. A common pattern does both: emit a log per event and derive a bounded metric from it at ingest (count by error class), keeping the per-customer detail in the log.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build three small pieces an observability SDK needs:</p><ul><li><code>TraceContext.parse</code> and <code>child</code> for the W3C <code>traceparent</code> header (reject bad versions, lengths, uppercase hex and all-zero ids), plus <code>sampleByTraceId</code>: a deterministic head-sampling decision every service reaches independently.</li><li><code>Histogram</code>: <code>observe</code> with inclusive <code>le</code> buckets and a +Inf slot, <code>merge</code> across instances, and <code>quantile</code> with the same linear interpolation as Prometheus' <code>histogram_quantile</code>.</li><li><code>CounterRegistry.inc</code>: a cardinality guard that keys series by name plus sorted labels and folds new series beyond the cap into an <code>overflow=\"true\"</code> series.</li></ul>",
+  "filename": "Telemetry.java",
+  "run": "java Telemetry.java",
+  "starter": "import java.util.*;\nimport java.util.function.Supplier;\n\npublic class Telemetry {\n\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // ---------- W3C traceparent ----------\n        String good = \"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\";\n        failed += check(\"traceparent parses a valid header\", () -> {\n            TraceContext c = TraceContext.parse(good);\n            return c != null && c.traceId().equals(\"4bf92f3577b34da6a3ce929d0e0e4736\")\n                && c.spanId().equals(\"00f067aa0ba902b7\") && c.sampled();\n        });\n        failed += check(\"traceparent round-trips\", () -> TraceContext.parse(good).toHeader().equals(good));\n        failed += check(\"traceparent unsampled flag\", () -> !TraceContext.parse(\"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00\").sampled());\n        failed += check(\"traceparent rejects bad input\", () ->\n            TraceContext.parse(null) == null\n            && TraceContext.parse(\"\") == null\n            && TraceContext.parse(\"00-00000000000000000000000000000000-00f067aa0ba902b7-01\") == null   // zero trace id\n            && TraceContext.parse(\"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01\") == null   // zero span id\n            && TraceContext.parse(\"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\") == null   // version ff\n            && TraceContext.parse(\"00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01\") == null   // uppercase\n            && TraceContext.parse(\"00-4bf92f3577b34da6a3ce929d0e0e473-00f067aa0ba902b7-01\") == null);  // short id\n        failed += check(\"child span keeps trace id and flag, new span id\", () -> {\n            TraceContext parent = TraceContext.parse(good);\n            TraceContext child = parent.child(() -> \"b7ad6b7169203331\");\n            return child.traceId().equals(parent.traceId()) && child.spanId().equals(\"b7ad6b7169203331\")\n                && child.sampled() == parent.sampled();\n        });\n        failed += check(\"sampling: rate 0 and 1\", () ->\n            !TraceContext.sampleByTraceId(\"4bf92f3577b34da6a3ce929d0e0e4736\", 0.0)\n            && TraceContext.sampleByTraceId(\"4bf92f3577b34da6a3ce929d0e0e4736\", 1.0));\n        failed += check(\"sampling: same trace id, same decision everywhere; ~10% overall\", () -> {\n            SplittableRandom r = new SplittableRandom(42);\n            int hits = 0;\n            for (int i = 0; i < 20_000; i++) {\n                String id = String.format(\"%016x%016x\", r.nextLong(), r.nextLong());\n                boolean a = TraceContext.sampleByTraceId(id, 0.10);   // service A\n                boolean b = TraceContext.sampleByTraceId(id, 0.10);   // service B, same rule\n                if (a != b) return false;\n                if (a) hits++;\n            }\n            return hits > 1_700 && hits < 2_300;\n        });\n\n        // ---------- Histogram ----------\n        double[] bounds = {0.1, 0.25, 0.5, 1.0};\n        failed += check(\"histogram empty quantile is NaN\", () -> Double.isNaN(new Histogram(bounds).quantile(0.99)));\n        failed += check(\"histogram le is inclusive\", () -> {\n            Histogram h = new Histogram(bounds);\n            h.observe(0.25);\n            return h.bucketCounts()[1] == 1 && h.count() == 1;\n        });\n        failed += check(\"histogram quantiles interpolate within bucket\", () -> {\n            Histogram h = latencyMix(bounds);\n            return close(h.quantile(0.50), 0.1) && close(h.quantile(0.90), 0.25 + 0.25 * 10 / 15.0)\n                && close(h.quantile(0.99), 0.9);\n        });\n        failed += check(\"histogram +Inf bucket reports last finite bound\", () -> {\n            Histogram h = new Histogram(bounds);\n            for (int i = 0; i < 10; i++) h.observe(5.0);\n            return close(h.quantile(0.99), 1.0);\n        });\n        failed += check(\"histogram merge adds buckets (not averaging p99s)\", () -> {\n            Histogram fast = new Histogram(bounds), slow = new Histogram(bounds);\n            for (int i = 0; i < 900; i++) fast.observe(0.05);\n            for (int i = 0; i < 100; i++) slow.observe(0.8);\n            Histogram all = new Histogram(bounds);\n            all.merge(fast); all.merge(slow);\n            // 1000 requests, slowest 10% are 0.8 s: fleet p95 lands in (0.5, 1.0]\n            return all.count() == 1000 && all.quantile(0.95) > 0.5 && all.quantile(0.95) <= 1.0\n                && close(all.sum(), 900 * 0.05 + 100 * 0.8);\n        });\n\n        // ---------- Cardinality guard ----------\n        failed += check(\"registry: label order does not create a new series\", () -> {\n            CounterRegistry reg = new CounterRegistry(10);\n            reg.inc(\"http_requests_total\", Map.of(\"method\", \"GET\", \"code\", \"200\"));\n            reg.inc(\"http_requests_total\", new TreeMap<>(Map.of(\"code\", \"200\", \"method\", \"GET\")));\n            return reg.seriesCount() == 1 && reg.get(\"http_requests_total\", Map.of(\"code\", \"200\", \"method\", \"GET\")) == 2;\n        });\n        failed += check(\"registry: caps series and counts overflow\", () -> {\n            CounterRegistry reg = new CounterRegistry(3);\n            for (int u = 0; u < 1000; u++) reg.inc(\"logins_total\", Map.of(\"user_id\", \"u\" + u));\n            long overflow = reg.get(\"logins_total\", Map.of(\"overflow\", \"true\"));\n            return reg.seriesCount() <= 3 && overflow == 998 && reg.dropped() == 998\n                && reg.get(\"logins_total\", Map.of(\"user_id\", \"u0\")) == 1;\n        });\n        failed += check(\"registry: empty labels are a valid series\", () -> {\n            CounterRegistry reg = new CounterRegistry(2);\n            reg.inc(\"up\", Map.of()); reg.inc(\"up\", Map.of());\n            return reg.get(\"up\", Map.of()) == 2 && reg.seriesCount() == 1;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static Histogram latencyMix(double[] bounds) {\n        Histogram h = new Histogram(bounds);\n        for (int i = 0; i < 50; i++) h.observe(0.05);\n        for (int i = 0; i < 30; i++) h.observe(0.2);\n        for (int i = 0; i < 15; i++) h.observe(0.4);\n        for (int i = 0; i < 5; i++) h.observe(0.8);\n        return h;\n    }\n\n    static boolean close(double a, double b) { return Math.abs(a - b) < 1e-9; }\n\n    interface Case { boolean run(); }\n\n    static int check(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n\n    // ---------------------------------------------------------------\n    // traceparent: version(2 hex)-trace-id(32 hex)-parent-id(16 hex)-flags(2 hex), lowercase.\n    record TraceContext(String traceId, String spanId, boolean sampled) {\n\n        static TraceContext parse(String h) {\n            // TODO: split on '-' into exactly 4 parts; use hex(s, len) to check each part.\n            // Reject version \"ff\", an all-zero trace id and an all-zero span id. Sampled = flags & 0x01.\n            return null;\n        }\n\n        static boolean hex(String s, int len) {\n            if (s.length() != len) return false;\n            for (int i = 0; i < len; i++) {\n                char c = s.charAt(i);\n                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;\n            }\n            return true;\n        }\n\n        String toHeader() {\n            return \"00-\" + traceId + \"-\" + spanId + \"-\" + (sampled ? \"01\" : \"00\");\n        }\n\n        // The outgoing call carries the same trace id and flag, and this hop's new span id as parent.\n        TraceContext child(Supplier<String> newSpanId) {\n            // TODO: same trace id and sampled flag, new span id\n            return null;\n        }\n\n        // Deterministic head sampling: every service hashes the same trace id to the same decision.\n        static boolean sampleByTraceId(String traceId, double rate) {\n            // TODO: map the low 64 bits of the trace id to a number in [0, 1) and compare with rate.\n            // Handle rate <= 0 and rate >= 1 directly.\n            return false;\n        }\n    }\n\n    // ---------------------------------------------------------------\n    // Prometheus-style histogram: fixed upper bounds (le, inclusive) plus an implicit +Inf bucket.\n    static class Histogram {\n        final double[] bounds;\n        final long[] counts;     // per bucket, not cumulative; last slot is +Inf\n        double sum;\n\n        Histogram(double[] bounds) {\n            this.bounds = bounds.clone();\n            this.counts = new long[bounds.length + 1];\n        }\n\n        void observe(double v) {\n            // TODO: first bucket with v <= bound (le is inclusive), else the +Inf slot; add v to sum\n        }\n\n        long[] bucketCounts() { return counts.clone(); }\n        long count() { long c = 0; for (long x : counts) c += x; return c; }\n        double sum() { return sum; }\n\n        void merge(Histogram o) {\n            if (!Arrays.equals(bounds, o.bounds)) throw new IllegalArgumentException(\"bucket layout differs\");\n            // TODO: add bucket counts and sums\n        }\n\n        // Like histogram_quantile(): find the bucket holding rank q*N and interpolate linearly inside it.\n        double quantile(double q) {\n            // TODO: NaN when empty. rank = q * total. Walk buckets keeping a cumulative count; in the\n            // first non-empty bucket where cumulative >= rank, interpolate between its lower bound\n            // (previous bound, or 0) and its upper bound. If that is the +Inf bucket, return the last bound.\n            return Double.NaN;\n        }\n    }\n\n    // ---------------------------------------------------------------\n    // Counters keyed by name + sorted labels, with a cap on distinct series.\n    static class CounterRegistry {\n        final int maxSeries;\n        final Map<String, Long> series = new HashMap<>();\n        long dropped;\n        int realSeries;\n\n        CounterRegistry(int maxSeries) { this.maxSeries = maxSeries; }\n\n        static String key(String name, Map<String, String> labels) {\n            return name + new TreeMap<>(labels);\n        }\n\n        // One slot is reserved for the overflow series, so at most maxSeries - 1 real series are admitted.\n        void inc(String name, Map<String, String> labels) {\n            // TODO: key(name, labels); a NEW series is admitted only while realSeries < maxSeries - 1,\n            // otherwise count it in name{overflow=\"true\"} and increment dropped.\n        }\n\n        long get(String name, Map<String, String> labels) { return series.getOrDefault(key(name, labels), 0L); }\n        int seriesCount() { return series.size(); }\n        long dropped() { return dropped; }\n    }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.Supplier;\n\npublic class Telemetry {\n\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // ---------- W3C traceparent ----------\n        String good = \"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\";\n        failed += check(\"traceparent parses a valid header\", () -> {\n            TraceContext c = TraceContext.parse(good);\n            return c != null && c.traceId().equals(\"4bf92f3577b34da6a3ce929d0e0e4736\")\n                && c.spanId().equals(\"00f067aa0ba902b7\") && c.sampled();\n        });\n        failed += check(\"traceparent round-trips\", () -> TraceContext.parse(good).toHeader().equals(good));\n        failed += check(\"traceparent unsampled flag\", () -> !TraceContext.parse(\"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00\").sampled());\n        failed += check(\"traceparent rejects bad input\", () ->\n            TraceContext.parse(null) == null\n            && TraceContext.parse(\"\") == null\n            && TraceContext.parse(\"00-00000000000000000000000000000000-00f067aa0ba902b7-01\") == null   // zero trace id\n            && TraceContext.parse(\"00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01\") == null   // zero span id\n            && TraceContext.parse(\"ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\") == null   // version ff\n            && TraceContext.parse(\"00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01\") == null   // uppercase\n            && TraceContext.parse(\"00-4bf92f3577b34da6a3ce929d0e0e473-00f067aa0ba902b7-01\") == null);  // short id\n        failed += check(\"child span keeps trace id and flag, new span id\", () -> {\n            TraceContext parent = TraceContext.parse(good);\n            TraceContext child = parent.child(() -> \"b7ad6b7169203331\");\n            return child.traceId().equals(parent.traceId()) && child.spanId().equals(\"b7ad6b7169203331\")\n                && child.sampled() == parent.sampled();\n        });\n        failed += check(\"sampling: rate 0 and 1\", () ->\n            !TraceContext.sampleByTraceId(\"4bf92f3577b34da6a3ce929d0e0e4736\", 0.0)\n            && TraceContext.sampleByTraceId(\"4bf92f3577b34da6a3ce929d0e0e4736\", 1.0));\n        failed += check(\"sampling: same trace id, same decision everywhere; ~10% overall\", () -> {\n            SplittableRandom r = new SplittableRandom(42);\n            int hits = 0;\n            for (int i = 0; i < 20_000; i++) {\n                String id = String.format(\"%016x%016x\", r.nextLong(), r.nextLong());\n                boolean a = TraceContext.sampleByTraceId(id, 0.10);   // service A\n                boolean b = TraceContext.sampleByTraceId(id, 0.10);   // service B, same rule\n                if (a != b) return false;\n                if (a) hits++;\n            }\n            return hits > 1_700 && hits < 2_300;\n        });\n\n        // ---------- Histogram ----------\n        double[] bounds = {0.1, 0.25, 0.5, 1.0};\n        failed += check(\"histogram empty quantile is NaN\", () -> Double.isNaN(new Histogram(bounds).quantile(0.99)));\n        failed += check(\"histogram le is inclusive\", () -> {\n            Histogram h = new Histogram(bounds);\n            h.observe(0.25);\n            return h.bucketCounts()[1] == 1 && h.count() == 1;\n        });\n        failed += check(\"histogram quantiles interpolate within bucket\", () -> {\n            Histogram h = latencyMix(bounds);\n            return close(h.quantile(0.50), 0.1) && close(h.quantile(0.90), 0.25 + 0.25 * 10 / 15.0)\n                && close(h.quantile(0.99), 0.9);\n        });\n        failed += check(\"histogram +Inf bucket reports last finite bound\", () -> {\n            Histogram h = new Histogram(bounds);\n            for (int i = 0; i < 10; i++) h.observe(5.0);\n            return close(h.quantile(0.99), 1.0);\n        });\n        failed += check(\"histogram merge adds buckets (not averaging p99s)\", () -> {\n            Histogram fast = new Histogram(bounds), slow = new Histogram(bounds);\n            for (int i = 0; i < 900; i++) fast.observe(0.05);\n            for (int i = 0; i < 100; i++) slow.observe(0.8);\n            Histogram all = new Histogram(bounds);\n            all.merge(fast); all.merge(slow);\n            // 1000 requests, slowest 10% are 0.8 s: fleet p95 lands in (0.5, 1.0]\n            return all.count() == 1000 && all.quantile(0.95) > 0.5 && all.quantile(0.95) <= 1.0\n                && close(all.sum(), 900 * 0.05 + 100 * 0.8);\n        });\n\n        // ---------- Cardinality guard ----------\n        failed += check(\"registry: label order does not create a new series\", () -> {\n            CounterRegistry reg = new CounterRegistry(10);\n            reg.inc(\"http_requests_total\", Map.of(\"method\", \"GET\", \"code\", \"200\"));\n            reg.inc(\"http_requests_total\", new TreeMap<>(Map.of(\"code\", \"200\", \"method\", \"GET\")));\n            return reg.seriesCount() == 1 && reg.get(\"http_requests_total\", Map.of(\"code\", \"200\", \"method\", \"GET\")) == 2;\n        });\n        failed += check(\"registry: caps series and counts overflow\", () -> {\n            CounterRegistry reg = new CounterRegistry(3);\n            for (int u = 0; u < 1000; u++) reg.inc(\"logins_total\", Map.of(\"user_id\", \"u\" + u));\n            long overflow = reg.get(\"logins_total\", Map.of(\"overflow\", \"true\"));\n            return reg.seriesCount() <= 3 && overflow == 998 && reg.dropped() == 998\n                && reg.get(\"logins_total\", Map.of(\"user_id\", \"u0\")) == 1;\n        });\n        failed += check(\"registry: empty labels are a valid series\", () -> {\n            CounterRegistry reg = new CounterRegistry(2);\n            reg.inc(\"up\", Map.of()); reg.inc(\"up\", Map.of());\n            return reg.get(\"up\", Map.of()) == 2 && reg.seriesCount() == 1;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static Histogram latencyMix(double[] bounds) {\n        Histogram h = new Histogram(bounds);\n        for (int i = 0; i < 50; i++) h.observe(0.05);\n        for (int i = 0; i < 30; i++) h.observe(0.2);\n        for (int i = 0; i < 15; i++) h.observe(0.4);\n        for (int i = 0; i < 5; i++) h.observe(0.8);\n        return h;\n    }\n\n    static boolean close(double a, double b) { return Math.abs(a - b) < 1e-9; }\n\n    interface Case { boolean run(); }\n\n    static int check(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n\n    // ---------------------------------------------------------------\n    // traceparent: version(2 hex)-trace-id(32 hex)-parent-id(16 hex)-flags(2 hex), lowercase.\n    record TraceContext(String traceId, String spanId, boolean sampled) {\n\n        static TraceContext parse(String h) {\n            if (h == null) return null;\n            String[] p = h.split(\"-\", -1);\n            if (p.length != 4) return null;\n            if (!hex(p[0], 2) || p[0].equals(\"ff\")) return null;\n            if (!hex(p[1], 32) || p[1].chars().allMatch(ch -> ch == '0')) return null;\n            if (!hex(p[2], 16) || p[2].chars().allMatch(ch -> ch == '0')) return null;\n            if (!hex(p[3], 2)) return null;\n            int flags = Integer.parseInt(p[3], 16);\n            return new TraceContext(p[1], p[2], (flags & 0x01) != 0);\n        }\n\n        static boolean hex(String s, int len) {\n            if (s.length() != len) return false;\n            for (int i = 0; i < len; i++) {\n                char c = s.charAt(i);\n                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;\n            }\n            return true;\n        }\n\n        String toHeader() {\n            return \"00-\" + traceId + \"-\" + spanId + \"-\" + (sampled ? \"01\" : \"00\");\n        }\n\n        // The outgoing call carries the same trace id and flag, and this hop's new span id as parent.\n        TraceContext child(Supplier<String> newSpanId) {\n            return new TraceContext(traceId, newSpanId.get(), sampled);\n        }\n\n        // Deterministic head sampling: every service hashes the same trace id to the same decision.\n        static boolean sampleByTraceId(String traceId, double rate) {\n            if (rate <= 0) return false;\n            if (rate >= 1) return true;\n            long x = Long.parseUnsignedLong(traceId.substring(16), 16);   // low 64 bits\n            double u = (x >>> 11) * 0x1.0p-53;                             // uniform in [0, 1)\n            return u < rate;\n        }\n    }\n\n    // ---------------------------------------------------------------\n    // Prometheus-style histogram: fixed upper bounds (le, inclusive) plus an implicit +Inf bucket.\n    static class Histogram {\n        final double[] bounds;\n        final long[] counts;     // per bucket, not cumulative; last slot is +Inf\n        double sum;\n\n        Histogram(double[] bounds) {\n            this.bounds = bounds.clone();\n            this.counts = new long[bounds.length + 1];\n        }\n\n        void observe(double v) {\n            int i = 0;\n            while (i < bounds.length && v > bounds[i]) i++;\n            counts[i]++;\n            sum += v;\n        }\n\n        long[] bucketCounts() { return counts.clone(); }\n        long count() { long c = 0; for (long x : counts) c += x; return c; }\n        double sum() { return sum; }\n\n        void merge(Histogram o) {\n            if (!Arrays.equals(bounds, o.bounds)) throw new IllegalArgumentException(\"bucket layout differs\");\n            for (int i = 0; i < counts.length; i++) counts[i] += o.counts[i];\n            sum += o.sum;\n        }\n\n        // Like histogram_quantile(): find the bucket holding rank q*N and interpolate linearly inside it.\n        double quantile(double q) {\n            long total = count();\n            if (total == 0) return Double.NaN;\n            double rank = q * total;\n            long cum = 0;\n            for (int i = 0; i < counts.length; i++) {\n                long prev = cum;\n                cum += counts[i];\n                if (cum >= rank && counts[i] > 0) {\n                    if (i == bounds.length) return bounds[bounds.length - 1];   // +Inf bucket\n                    double lower = i == 0 ? 0.0 : bounds[i - 1];\n                    double upper = bounds[i];\n                    return lower + (upper - lower) * (rank - prev) / counts[i];\n                }\n            }\n            return bounds[bounds.length - 1];\n        }\n    }\n\n    // ---------------------------------------------------------------\n    // Counters keyed by name + sorted labels, with a cap on distinct series.\n    static class CounterRegistry {\n        final int maxSeries;\n        final Map<String, Long> series = new HashMap<>();\n        long dropped;\n        int realSeries;\n\n        CounterRegistry(int maxSeries) { this.maxSeries = maxSeries; }\n\n        static String key(String name, Map<String, String> labels) {\n            return name + new TreeMap<>(labels);\n        }\n\n        // One slot is reserved for the overflow series, so at most maxSeries - 1 real series are admitted.\n        void inc(String name, Map<String, String> labels) {\n            String k = key(name, labels);\n            if (!series.containsKey(k) && realSeries >= maxSeries - 1) {\n                dropped++;\n                k = key(name, Map.of(\"overflow\", \"true\"));\n            } else if (!series.containsKey(k)) {\n                realSeries++;\n            }\n            series.merge(k, 1L, Long::sum);\n        }\n\n        long get(String name, Map<String, String> labels) { return series.getOrDefault(key(name, labels), 0L); }\n        int seriesCount() { return series.size(); }\n        long dropped() { return dropped; }\n    }\n}\n",
+  "rubric": [
+   "traceparent parsing rejects all-zero ids, version ff, wrong lengths and uppercase",
+   "child keeps trace id and flag with a new span id",
+   "sampling decision depends only on trace id and rate",
+   "histogram le is inclusive and +Inf quantile returns the last finite bound",
+   "merge adds buckets instead of averaging percentiles",
+   "registry treats label order as irrelevant and counts overflow"
+  ]
+ },
+ "test": [
+  {
+   "q": "Which RED metric is missing from a dashboard that shows requests/s and p99 latency?",
+   "options": [
+    "Utilization",
+    "Errors",
+    "Saturation",
+    "Retention"
+   ],
+   "answer": 1,
+   "why": "RED is Rate, Errors, Duration. Utilization and saturation belong to USE, for resources."
+  },
+  {
+   "q": "Which label is safe on a Prometheus counter for an HTTP API?",
+   "options": [
+    "request_id",
+    "route template such as /users/{id}",
+    "raw URL path",
+    "client IP address"
+   ],
+   "answer": 1,
+   "why": "A route template has a small, fixed set of values. The others are unbounded and explode cardinality."
+  },
+  {
+   "q": "A counter reads 1,000 then 1,030 fifteen seconds later, then the process restarts and it reads 12. What does rate() do with the restart?",
+   "options": [
+    "Reports a large negative rate",
+    "Treats the drop as a counter reset and counts 12 as new increments",
+    "Drops the whole series",
+    "Averages the two values"
+   ],
+   "answer": 1,
+   "why": "A decrease in a counter means it was reset, so rate() adds the post-reset value instead of subtracting."
+  },
+  {
+   "q": "Buckets le = [0.1, 0.5, 1, +Inf], counts per bucket [60, 30, 10, 0]. What does histogram_quantile give for p95?",
+   "options": [
+    "0.5",
+    "0.75",
+    "0.95",
+    "1.0"
+   ],
+   "answer": 1,
+   "why": "Rank 95. Cumulative counts are 60, 90, 100, so rank 95 is in (0.5, 1]. 0.5 + 0.5 × (95 - 90) / 10 = 0.75."
+  },
+  {
+   "q": "traceparent 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00 arrives. What should the service do?",
+   "options": [
+    "Start a new trace because the flag is 00",
+    "Continue the trace as a child of 00f067aa0ba902b7 but not record (not sampled), and forward the same trace id with flag 00",
+    "Reject the request",
+    "Record it anyway at 100%"
+   ],
+   "answer": 1,
+   "why": "Flag 00 means the upstream decided not to sample. The context is still valid and must be propagated, so downstream services make the same decision."
+  },
+  {
+   "q": "Which statements about tail sampling are true? Select all that apply.",
+   "options": [
+    "It can keep all traces with errors",
+    "It needs all spans of a trace at one collector",
+    "It adds no memory cost",
+    "It decides after the trace has finished (or a timeout)"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Tail sampling waits for the trace, buffers it in one place and then decides, so it can keep errors and slow traces. Buffering costs memory."
+  },
+  {
+   "q": "Why does Prometheus' pull model make 'is the target down?' easy?",
+   "options": [
+    "Targets send a heartbeat to Prometheus",
+    "Each scrape either succeeds or fails, and the up series records that",
+    "Kubernetes reports it",
+    "Pull is faster than push"
+   ],
+   "answer": 1,
+   "why": "Prometheus records up = 1 or 0 for every scrape, so a dead target is directly observable."
+  },
+  {
+   "q": "Loki and Elasticsearch both store logs. What is the main design difference?",
+   "options": [
+    "Loki indexes only labels and scans compressed chunks; Elasticsearch indexes the full text",
+    "Loki cannot store JSON",
+    "Elasticsearch has no retention policy",
+    "Loki requires a schema per service"
+   ],
+   "answer": 0,
+   "why": "Loki trades query speed for cheap ingest and storage by not building a full-text index."
+  },
+  {
+   "q": "Nine pods report p99 = 50 ms and one reports p99 = 2 s, each with equal traffic. What is the fleet p99?",
+   "options": [
+    "245 ms, the average",
+    "2 s, the max",
+    "Cannot be computed from these numbers; sum the histogram buckets and compute it",
+    "50 ms, the median"
+   ],
+   "answer": 2,
+   "why": "Percentiles do not compose. The fleet p99 depends on the full distributions; bucket counts add, percentiles do not."
+  }
+ ],
+ "recall": [
+  {
+   "q": "What question does each signal answer?",
+   "a": "<p>Metrics: is it broken, how much, since when. Traces: where in the call path. Logs: what exactly happened in this event.</p>"
+  },
+  {
+   "q": "RED and USE?",
+   "a": "<p>RED for services: Rate, Errors, Duration. USE for resources: Utilization, Saturation, Errors.</p>"
+  },
+  {
+   "q": "What is cardinality and why does it matter?",
+   "a": "<p>The number of distinct label combinations, each a series with its own RAM in the TSDB. Unbounded labels (user id, raw path) explode it.</p>"
+  },
+  {
+   "q": "Why ship histogram buckets instead of percentiles?",
+   "a": "<p>Bucket counts add across pods; percentiles do not. Compute the percentile after summing.</p>"
+  },
+  {
+   "q": "The four fields of traceparent?",
+   "a": "<p>version - trace id (32 hex) - parent span id (16 hex) - flags (bit 0 = sampled).</p>"
+  },
+  {
+   "q": "Head vs tail sampling?",
+   "a": "<p>Head decides at the first hop (cheap, blind to errors). Tail decides after the trace completes (keeps errors and slow ones, needs all spans in one collector and memory to buffer).</p>"
+  },
+  {
+   "q": "How does Prometheus store samples?",
+   "a": "<p>In-memory head block with a WAL, cut into 2-hour immutable blocks and compacted; Gorilla-style delta-of-delta and XOR compression, about 1 to 2 bytes per sample.</p>"
+  },
+  {
+   "q": "What catches the failure 'monitoring is down, so no alerts'?",
+   "a": "<p>A dead-man's-switch: an always-firing alert sent to an external system that pages when it stops arriving.</p>"
+  }
+ ]
+}

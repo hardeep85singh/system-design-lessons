@@ -1,0 +1,702 @@
+{
+ "id": "sd-probabilistic-bloom-hll-cms-v1",
+ "title": "Probabilistic structures: Bloom filter, HyperLogLog, Count-Min sketch",
+ "kind": "system-design",
+ "level": "medium",
+ "category": "06-resilience-and-ops",
+ "minutes": 70,
+ "learner": "cloud engineer strong in distributed storage (LSM, file systems), codes Java, preparing for L5/SD3 and wanting internals; angle: trade a small, bounded error for orders-of-magnitude less memory, and see exactly where Bigtable, Cassandra, RocksDB and Redis do it",
+ "why": "<p>Three questions keep showing up at scale: <b>is this key present?</b> (an LSM read for a row that does not exist), <b>how many distinct things?</b> (unique visitors per page per day), and <b>how often has this appeared?</b> (trending hashtags, hot keys). Exact answers need memory that grows with the data: a set of 1 billion keys, a counter per item. Across millions of pages or thousands of SSTables, that memory does not fit.</p><p>Probabilistic structures answer the same questions in fixed, tiny memory, with an error you choose up front and can prove a bound for. The skill is knowing <i>which direction</i> each one is wrong in, and whether your use case can live with that.</p>",
+ "analogy": "<p>A Bloom filter is like the <b>directory entry cache with negative entries</b> in a kernel, but lossy: a quick in-memory check lets most lookups for missing files skip the disk. The difference: a Bloom filter compresses many keys into shared bits, so it can say \"maybe\" for a key it never saw (a false positive), and you cannot evict one key, because its bits are shared with others. A real negative dentry is exact and evictable.</p>",
+ "steps": [
+  {
+   "title": "Why exact answers stop scaling",
+   "body": "<p>Take an LSM store (Bigtable, Cassandra, RocksDB). A <code>get(k)</code> checks the memtable, then each SSTable that might hold <code>k</code>, newest first. If <code>k</code> does not exist, every SSTable is checked: with 20 SSTables on disk that is up to 20 random reads for a key that is not there.</p><p>Fix it exactly and you keep every key of every SSTable in memory. With 1 billion 16-byte keys that is 16 GB of raw bytes before any per-entry overhead (a Java <code>HashSet&lt;String&gt;</code> costs several times more).</p><p>The other two questions have the same shape. Exact distinct counts need a set per page per day. Exact frequencies need a counter per item, and the item space (URLs, IPs, hashtags) is unbounded.</p>",
+   "check": {
+    "q": "A node stores 1 billion keys across 20 SSTables, and 30% of reads are for keys that do not exist. Which statements are true?",
+    "options": [
+     "Without any filter, each missing-key read can cost up to 20 disk reads",
+     "An exact in-memory set of all keys needs at least 16 GB for 16-byte keys, before overhead",
+     "A structure that can say \"definitely absent\" for most missing keys removes most of those 20 reads",
+     "A structure that sometimes says \"absent\" for a present key would be fine here",
+     "Sorting each SSTable already makes a missing-key check free, with no I/O"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "Missing keys must be checked in every SSTable whose key range covers them, so up to 20 reads. 1e9 × 16 bytes is 16 GB of raw key bytes. A filter that rules out most absent keys skips most of those reads. A false negative would be a correctness bug: the store would report a row as missing when it exists, so that kind of error is not acceptable. Sorting lets you binary-search an index, but you still read the index block or data block from disk (or cache) per SSTable, so it is not free."
+   }
+  },
+  {
+   "title": "Bloom filter: k bits per key in a shared array",
+   "body": "<p>Keep <code>m</code> bits, all 0, and <code>k</code> hash functions. <b>Add</b> a key: set the <code>k</code> bits it hashes to. <b>Query</b>: if any of its <code>k</code> bits is 0, the key was never added. If all are 1, it was <i>probably</i> added: other keys may have set those bits.</p><p>The math, for <code>n</code> keys:</p><ul><li>False-positive rate <code>p ≈ (1 - e^(-kn/m))^k</code>.</li><li>Best <code>k = (m/n) ln 2</code>, which leaves about half the bits set.</li><li>Bits per key for a target <code>p</code>: <code>m/n = -ln p / (ln 2)^2 ≈ 1.44 log2(1/p)</code>. That is about <b>9.6 bits per key for 1%</b> (k = 7), and each extra ~4.8 bits per key divides <code>p</code> by 10.</li></ul><p>The size of the key does not matter: a 16-byte key and a 1 KB key both cost 9.6 bits. Implementations do not run <code>k</code> separate hashes either: with two hashes, <code>h1 + i·h2</code> gives <code>k</code> indices that are good enough (Kirsch and Mitzenmacher).</p><p>Step through a 12-bit filter with k = 3.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "m = 12, k = 3, empty",
+      "note": "All bits are 0. Any query returns 'definitely absent'."
+     },
+     {
+      "cells": [
+       0,
+       1,
+       0,
+       0,
+       1,
+       0,
+       0,
+       0,
+       0,
+       1,
+       0,
+       0
+      ],
+      "hot": [
+       1,
+       4,
+       9
+      ],
+      "pointers": {
+       "a": 4
+      },
+      "state": "add a -> {1, 4, 9}",
+      "note": "Adding 'a' sets bits 1, 4 and 9."
+     },
+     {
+      "cells": [
+       0,
+       1,
+       0,
+       0,
+       1,
+       0,
+       0,
+       1,
+       0,
+       1,
+       0,
+       1
+      ],
+      "hot": [
+       4,
+       7,
+       11
+      ],
+      "pointers": {
+       "b": 7
+      },
+      "state": "add b -> {4, 7, 11}",
+      "note": "Adding 'b' sets 4 (already 1), 7 and 11. Bit 4 is now shared by two keys."
+     },
+     {
+      "cells": [
+       0,
+       1,
+       0,
+       0,
+       1,
+       0,
+       0,
+       1,
+       0,
+       1,
+       0,
+       1
+      ],
+      "hot": [
+       2,
+       7,
+       9
+      ],
+      "pointers": {
+       "d": 2
+      },
+      "state": "query d -> {2, 7, 9}",
+      "note": "Bit 2 is 0, so 'd' was never added. This answer is certain."
+     },
+     {
+      "cells": [
+       0,
+       1,
+       0,
+       0,
+       1,
+       0,
+       0,
+       1,
+       0,
+       1,
+       0,
+       1
+      ],
+      "hot": [
+       1,
+       7,
+       11
+      ],
+      "pointers": {
+       "c": 1
+      },
+      "state": "query c -> {1, 7, 11}",
+      "note": "All three bits are 1, set by 'a' and 'b'. The filter says 'maybe', but 'c' was never added: a false positive."
+     },
+     {
+      "cells": [
+       0,
+       1,
+       0,
+       0,
+       1,
+       0,
+       0,
+       1,
+       0,
+       1,
+       0,
+       1
+      ],
+      "hot": [
+       4
+      ],
+      "pointers": {
+       "a": 4
+      },
+      "state": "delete a?",
+      "note": "Clearing a's bits would clear bit 4, which 'b' also needs. 'b' would then read as absent: a false negative. A plain Bloom filter cannot delete."
+     }
+    ]
+   },
+   "check": {
+    "q": "You size a filter for 1 million keys at 1% and then insert 3 million. Which statements are true?",
+    "options": [
+     "Every key that was inserted still answers 'maybe present'",
+     "The false-positive rate climbs far above 1%, because more than half of the bits are now set",
+     "The filter starts returning false negatives once it is over capacity",
+     "The filter detects it is full and refuses new inserts",
+     "Doubling the bits after the fact fixes it without re-inserting the keys"
+    ],
+    "answer": [
+     0,
+     1
+    ],
+    "why": "Bits only go from 0 to 1, so an inserted key always finds its bits set: no false negatives, ever. With 3× the design load, kn/m triples from 0.73 to 2.19, about 89% of the bits become 1, and p = 0.89^7 ≈ 43%. A plain Bloom filter has no idea how many keys it holds, so it never refuses inserts. You cannot resize it: the bit positions depend on m, so a bigger filter needs the original keys re-inserted (or a scalable Bloom filter that chains new layers)."
+   }
+  },
+  {
+   "title": "Count-Min sketch: frequencies that only err upward",
+   "body": "<p>For \"how many times has <code>x</code> appeared?\" keep a <code>d × w</code> table of counters and one hash per row. <b>Add</b> <code>x</code>: increment one counter in each row. <b>Estimate</b>: take the <b>minimum</b> of those <code>d</code> counters.</p><p>Every counter for <code>x</code> holds <code>x</code>'s true count plus whatever collided into it, so each is ≥ the truth. The minimum is the least-polluted one. With <code>w = ⌈e/ε⌉</code> and <code>d = ⌈ln(1/δ)⌉</code>, the estimate is at most <code>true + ε·N</code> (N = total of all counts) with probability at least <code>1 - δ</code>.</p><p>Note what that bound means: the error is relative to the <i>whole stream</i>, not to the item. Heavy items are estimated well; a rare item can be swamped by the collisions. That is why Count-Min fits heavy hitters and top-K, and is poor at telling apart items seen 3 times from items seen 30 times in a stream of a billion.</p><p>For top-K, pair it with a min-heap of size K: after each add, if the item's estimate beats the heap's minimum, put it in the heap.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n X[\"add('#cats')\"] --> H1[\"h1 -> row 0, col 5\"]\n X --> H2[\"h2 -> row 1, col 2\"]\n X --> H3[\"h3 -> row 2, col 7\"]\n H1 --> C1[\"counter = 41\"]\n H2 --> C2[\"counter = 38\"]\n H3 --> C3[\"counter = 52\"]\n C1 --> M[\"estimate = min = 38\"]\n C2 --> M\n C3 --> M"
+   },
+   "check": {
+    "q": "A Count-Min sketch has d = 4, w = 1000, and has seen N = 10 million events. Item q was never added. What can its estimate be?",
+    "options": [
+     "Exactly 0, always, because q was never added",
+     "The minimum of q's four counters: a value ≥ 0 made only of other items' collisions, typically on the order of N/w = 10,000",
+     "A negative number, if other items' counters were decremented",
+     "Exactly N/w = 10,000, because every counter averages that",
+     "Larger than every one of q's four counters"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "The estimate is the minimum of q's four counters, which hold only collisions from other items. Each row's counters sum to N, so a random counter averages N/w = 10,000, but the minimum of four can be smaller (even 0 if a row slot is empty). It is not always 0: collisions make it positive. It cannot be negative with non-negative updates, and it is not fixed at N/w because counters are uneven. The minimum can never exceed any of the counters it is the minimum of."
+   }
+  },
+  {
+   "title": "HyperLogLog: count distinct by watching rare bit patterns",
+   "body": "<p>Hash each item to 64 uniform bits. The chance a hash starts with <code>r</code> zeros is <code>2^-r</code>. So if the longest run of leading zeros you have seen is 20, you have probably seen about 2^20 distinct items. Duplicates hash the same, so they cannot move the maximum.</p><p>One maximum is far too noisy. HyperLogLog splits the stream: the first <code>p</code> bits pick one of <code>m = 2^p</code> registers, and each register keeps the largest <code>ρ</code> (position of the first 1 bit in the rest). The estimate combines the registers with a <b>harmonic mean</b> (which damps the outliers a few lucky registers create), times a bias constant: <code>E = α·m² / Σ 2^-M[j]</code>. For small counts, when many registers are still 0, it switches to linear counting: <code>m·ln(m / zeros)</code>.</p><p>Standard error is <code>1.04/√m</code>. With m = 16,384 that is 0.81%, in 16,384 registers × 6 bits = 12 KB, whether you count a thousand or a billion items.</p><p>Merging is free: the register-wise <b>max</b> of two HLLs is exactly the HLL of the union. So you can keep one per shard or per hour and combine them later.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "p = 3 -> m = 8 registers",
+      "note": "Each cell is one register: the largest rho seen for items routed there."
+     },
+     {
+      "cells": [
+       0,
+       0,
+       0,
+       0,
+       0,
+       4,
+       0,
+       0
+      ],
+      "hot": [
+       5
+      ],
+      "pointers": {
+       "alice": 5
+      },
+      "state": "hash(alice) = 101 | 0001...",
+      "note": "First 3 bits 101 pick register 5. The rest starts 0001, so rho = 4. Register 5 becomes 4."
+     },
+     {
+      "cells": [
+       0,
+       0,
+       1,
+       0,
+       0,
+       4,
+       0,
+       0
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "bob": 2
+      },
+      "state": "hash(bob) = 010 | 1...",
+      "note": "Register 2, rho = 1 (the first bit is already 1)."
+     },
+     {
+      "cells": [
+       0,
+       0,
+       1,
+       0,
+       0,
+       4,
+       0,
+       0
+      ],
+      "hot": [
+       5
+      ],
+      "pointers": {
+       "carol": 5
+      },
+      "state": "hash(carol) = 101 | 01...",
+      "note": "Register 5 again, rho = 2. The register keeps max(4, 2) = 4: nothing changes."
+     },
+     {
+      "cells": [
+       0,
+       0,
+       1,
+       0,
+       0,
+       4,
+       0,
+       0
+      ],
+      "hot": [
+       5
+      ],
+      "pointers": {
+       "alice": 5
+      },
+      "state": "hash(alice) again",
+      "note": "A duplicate gives the same hash, same register, same rho. Duplicates can never change an HLL."
+     },
+     {
+      "cells": [
+       0,
+       3,
+       1,
+       0,
+       0,
+       4,
+       0,
+       2
+      ],
+      "hot": [
+       1,
+       7
+      ],
+      "pointers": {},
+      "state": "merge with B = [0,3,0,0,0,2,0,2]",
+      "note": "Union = register-wise max. Items counted in both A and B are not double-counted."
+     }
+    ]
+   },
+   "check": {
+    "q": "You keep one HLL per hour of unique users for a site. Which statements are true?",
+    "options": [
+     "Unique users for a day = estimate of the register-wise max of the 24 hourly HLLs",
+     "Unique users for a day = sum of the 24 hourly estimates",
+     "Users present in both hour 9 and hour 10 can be estimated as |A| + |B| - |A ∪ B|, but the error can be larger than the answer when the overlap is small",
+     "Each hourly HLL with m = 16,384 needs about 12 KB, however many users it saw",
+     "Raising m from 16,384 to 65,536 halves the standard error"
+    ],
+    "answer": [
+     0,
+     2,
+     3,
+     4
+    ],
+    "why": "Max-merge gives the union exactly as if one HLL had seen everything, so the daily distinct count is the merged estimate. Summing hourly estimates counts a user active in many hours many times. Intersections come from inclusion-exclusion; each term carries ~0.8% of a large number, so a small overlap can be buried under the error. Size depends only on m (6 bits per register). Error is 1.04/√m, so 4× the registers gives half the error."
+   }
+  },
+  {
+   "title": "Trade-offs and failure modes",
+   "body": "<table><tr><th></th><th>Bloom</th><th>Count-Min</th><th>HyperLogLog</th></tr><tr><td>Question</td><td>is x in the set?</td><td>how often x?</td><td>how many distinct?</td></tr><tr><td>Error direction</td><td>false positives only</td><td>overestimates only</td><td>either way, ±1.04/√m</td></tr><tr><td>Merge (same parameters and hashes)</td><td>bitwise OR</td><td>add tables</td><td>register max</td></tr><tr><td>Delete</td><td>no (counting Bloom or cuckoo filter can)</td><td>decrement works only if the item was really added (no conservative update)</td><td>no</td></tr><tr><td>Memory</td><td>~9.6 bits/key at 1%</td><td>d·w counters</td><td>12 KB at 0.81%</td></tr></table><p>What goes wrong in production:</p><ul><li><b>Saturation.</b> A Bloom filter sized for n silently degrades past n. Size from the real key count (LSM stores know it at flush time), or chain new layers (scalable Bloom filters).</li><li><b>Parameter drift.</b> Merging sketches with a different m, k, w, d or hash seed gives garbage without an error. Version the parameters with the data.</li><li><b>Adversarial keys.</b> If an attacker knows your hash, they can craft keys that all collide (inflate a Count-Min counter, saturate a Bloom filter). Use a keyed or seeded hash.</li><li><b>Wrong question.</b> Count-Min for exact billing, or HLL to decide if <i>this</i> user is new: both are misuse. A sketch answers aggregate questions.</li></ul><p>Cuckoo filters are the usual answer when you need deletes: they store short fingerprints in a cuckoo hash table, support removal, and at low false-positive rates use less space than a Bloom filter.</p>",
+   "check": {
+    "q": "Which designs are sound?",
+    "options": [
+     "A shared Bloom filter in front of a database to reject reads for usernames that are not taken, then confirming 'maybe' answers in the database",
+     "Using a Count-Min sketch to charge each customer per API call",
+     "Merging per-shard Bloom filters built with different m into one by OR-ing the shorter one into the longer one",
+     "Per-minute Count-Min sketches summed into an hourly sketch to find the hour's heavy hitters",
+     "Deleting from a plain Bloom filter by clearing the key's k bits when a user is removed"
+    ],
+    "answer": [
+     0,
+     3
+    ],
+    "why": "Bloom then confirm is the classic pattern: 'no' is final, 'maybe' costs one real lookup. Count-Min sums counters of same-shaped tables, so per-minute sketches add into an hourly one. Billing needs exact counts, and Count-Min only bounds the overcount. Bloom filters with different m map keys to different positions, so OR-ing them is meaningless. Clearing bits can clear bits shared with other keys and produce false negatives."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<ul><li><b>Bigtable</b> (2006 paper): clients can ask for Bloom filters on the SSTables of a locality group. A read for a row/column pair that does not exist then usually touches no disk. The paper calls out that most lookups for non-existent rows or columns skip the disk entirely.</li><li><b>Cassandra</b>: one Bloom filter per SSTable, held off-heap, checked before the partition index. The table option <code>bloom_filter_fp_chance</code> trades memory for wasted reads; the docs give a default of 0.01, and a higher value (0.1) under LeveledCompactionStrategy, because LCS already keeps the number of SSTables a read touches small. Setting it to 1.0 disables the filter.</li><li><b>HBase</b>: per-HFile Bloom filters at <code>ROW</code> or <code>ROWCOL</code> granularity.</li><li><b>LevelDB / RocksDB</b>: a pluggable filter policy, typically ~10 bits per key (about 1%). RocksDB builds a filter per SST file (optionally partitioned so it is not loaded whole) and also offers Ribbon filters, which reach the same false-positive rate in about 30% less memory at more CPU.</li><li><b>Redis HyperLogLog</b>: <code>PFADD</code>, <code>PFCOUNT</code>, <code>PFMERGE</code>. Dense form is 16,384 six-bit registers = 12 KB with 0.81% standard error; small sets use a sparse run-length encoding that is much smaller and is promoted to dense when it grows. <code>PFCOUNT</code> on several keys merges them on the fly.</li><li><b>Redis probabilistic types</b> (the RedisBloom module, shipped in Redis Stack and in Redis 8): <code>BF.*</code> Bloom (scalable, adds layers as it fills), <code>CF.*</code> cuckoo (supports delete), <code>CMS.*</code> Count-Min, <code>TOPK.*</code> and t-digest.</li><li><b>Caffeine</b> (the Java cache): TinyLFU admission uses a Count-Min-style frequency sketch with 4-bit counters, and halves all counters periodically so old popularity fades.</li><li><b>Analytics</b>: BigQuery <code>APPROX_COUNT_DISTINCT</code> and the HLL_COUNT functions use HyperLogLog++ (Google's version with 64-bit hashes, bias correction and a sparse mode).</li></ul>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart TD\n R[\"get(row k)\"] --> MT{\"in memtable?\"}\n MT -- yes --> RET[\"return value\"]\n MT -- no --> S1{\"SSTable 1 Bloom: maybe?\"}\n S1 -- no --> S2{\"SSTable 2 Bloom: maybe?\"}\n S1 -- maybe --> D1[\"read index + data block\"]\n D1 -- found --> RET\n D1 -- \"not found (false positive)\" --> S2\n S2 -- no --> S3[\"... next SSTable\"]\n S2 -- maybe --> D2[\"read index + data block\"]\n S3 --> NF[\"not found: almost no disk reads\"]"
+   },
+   "check": {
+    "q": "In an LSM store, which of these correctly explain the design choices?",
+    "options": [
+     "Filters are built per SSTable at flush or compaction time, when the exact key count n is known, so they are sized right and never saturate",
+     "SSTables are immutable, so a per-SSTable filter never needs a delete",
+     "Bloom filters also speed up range scans, because each SSTable can be skipped for the whole range",
+     "Cassandra can afford a higher fp_chance under leveled compaction because fewer SSTables are candidates for each read",
+     "A per-SSTable Bloom filter removes the need for the SSTable's index"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Building at flush/compaction gives an exact n and an immutable key set, which removes the two classic Bloom problems (sizing and deletion). Under LCS a read touches about one SSTable per level, so a false positive costs less overall. A point-key Bloom filter hashes whole keys; it says nothing about a range, so scans still hit every overlapping SSTable (RocksDB's prefix Bloom filters help only for scans within one prefix). A 'maybe' still needs the index to find the block."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements: match each question to a structure",
+   "prompt": "<p>You own three features on a social feed with 500M daily users and 10M pages:</p><ol><li>Do not show a user a post they already dismissed (per-user check across ~2,000 dismissals each).</li><li>Show \"unique viewers today\" on every page.</li><li>Show the top 100 trending hashtags of the last hour.</li></ol><p>For each, say: exact or approximate, which structure, and which error direction is acceptable. State what would make you reject the approximate one.</p>",
+   "hints": [
+    "For each feature ask: which error does the user notice, a missed item or an extra one?",
+    "A false positive on 'already dismissed' hides a post. Is that worse than showing a dismissed one?",
+    "Unique viewers: duplicates must not count, ±1% is invisible. Trending: heavy items matter, the long tail does not."
+   ],
+   "reference": "<ul><li><b>Dismissed posts</b>: per-user Bloom filter (2,000 keys at 1% ≈ 2.4 KB). A false positive hides a post the user did not dismiss: mildly bad, and rare. A false negative would re-show a dismissed post, which users notice; a Bloom filter never does that. Reject it if hiding a post had a cost (e.g. a paid ad you must deliver): then use an exact set.</li><li><b>Unique viewers</b>: one HLL per page per day. ±0.81% is invisible on a counter. Reject if the number is used for billing.</li><li><b>Trending</b>: Count-Min sketch plus a top-100 min-heap per hour window. Overestimates only affect the tail, which is not shown. Reject if you need exact counts for low-frequency items.</li></ul>",
+   "rubric": [
+    "picks Bloom for dismissals, HLL for unique viewers, Count-Min plus heap for trending",
+    "states the error direction of each",
+    "says when an exact structure is required instead"
+   ]
+  },
+  {
+   "title": "Capacity estimate (show the arithmetic)",
+   "prompt": "<p>Size each structure. Assume: dismissals 2,000 per user at 1% false positives; HLL with 0.81% error; Count-Min with ε = 0.1% of the hour's events and δ = 1%. How much memory in total? Compare with exact.</p>",
+   "hints": [
+    "Bloom bits per key at 1% ≈ 9.6.",
+    "HLL at 0.81% is m = 16,384 six-bit registers.",
+    "Count-Min: w = ⌈e/ε⌉, d = ⌈ln(1/δ)⌉, 8-byte counters."
+   ],
+   "reference": "<ul><li><b>Bloom</b>: 2,000 × 9.6 bits = 19,200 bits = 2.4 KB per user. 500M users × 2.4 KB = <b>1.2 TB</b>. Exact with 8-byte post IDs: 2,000 × 8 B = 16 KB per user = 8 TB raw, more with set overhead. So about 7× smaller, and it only works because each user's filter is loaded on demand from a KV store, not all in RAM.</li><li><b>HLL</b>: 12 KB dense × 10M pages = <b>120 GB</b> worst case. Most pages have few viewers, and a sparse encoding (as Redis and HLL++ use) keeps those to a few hundred bytes, so real use is far lower. Exact sets of user IDs for a page with 1M viewers would be 8 MB for that page alone.</li><li><b>Count-Min</b>: w = ⌈2.718/0.001⌉ = 2,719, d = ⌈ln 100⌉ = ⌈4.6⌉ = 5. 13,595 counters × 8 B ≈ <b>106 KB</b> per hour window. Exact: one counter per distinct hashtag, possibly millions.</li></ul>",
+   "rubric": [
+    "computes Bloom per user ≈ 2.4 KB and total ≈ 1.2 TB",
+    "computes HLL 12 KB per page and notes sparse encoding",
+    "computes w = 2,719 and d = 5 for Count-Min",
+    "compares each with the exact cost"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the operations each feature calls and where each sketch lives (key naming, TTL, which service owns it). Think about how a sketch is read and written by many app servers at once.</p>",
+   "hints": [
+    "Redis already has PFADD/PFCOUNT and BF.*/CMS.* commands.",
+    "Time-bucket the key: page id plus date, hashtag sketch per hour.",
+    "A Bloom filter of 2.4 KB can be a value in a KV store, read once per session."
+   ],
+   "reference": "<ul><li><code>dismiss(user, post)</code> → <code>BF.ADD dismissed:{user} post</code>; <code>isDismissed(user, post)</code> → <code>BF.EXISTS</code>. Key per user, no TTL (or rebuild yearly).</li><li><code>view(page, user)</code> → <code>PFADD uv:{page}:{yyyymmdd} user</code>, TTL 7 days; <code>uniqueViewers(page, day)</code> → <code>PFCOUNT</code>; weekly = <code>PFCOUNT</code> over 7 keys (merge on read).</li><li><code>tag(h)</code> → <code>CMS.INCRBY cms:{hour} h 1</code> and <code>TOPK.ADD topk:{hour} h</code>; <code>trending()</code> → <code>TOPK.LIST topk:{hour}</code>.</li></ul><p>Rejected alternative: writing every view to a table and running <code>COUNT(DISTINCT)</code> on read. It is exact but costs a scan per page view, and storage grows with traffic.</p>",
+   "rubric": [
+    "names an add and a query operation for each structure",
+    "time-buckets HLL and Count-Min keys and sets TTLs",
+    "uses merge-on-read for multi-day unique counts",
+    "names a rejected exact alternative and why"
+   ]
+  },
+  {
+   "title": "High-level design: where sketches are updated and merged",
+   "prompt": "<p>Views arrive at 2M events/s. A single Redis key per hot page would become a hotspot. Design the write path and the read path so the sketches scale out.</p>",
+   "hints": [
+    "All three structures are mergeable.",
+    "Pre-aggregate in the stream processor, flush every few seconds.",
+    "Shard by key for HLL, and merge partial Count-Min tables for the global view."
+   ],
+   "reference": "<p>Events → Kafka (partitioned by page id) → stream workers. Each worker keeps in-memory HLLs per (page, day) and a local Count-Min + top-K for the current hour, and flushes every ~5 s: HLL registers via <code>PFMERGE</code>-style max into Redis, Count-Min tables by adding counters into the hour's global table. Reads hit Redis only.</p><p>Why this works: max and add are commutative and associative, so the order and number of partial flushes do not matter. Rejected alternative: every app server calling <code>PFADD</code> directly. Simpler, but a viral page sends millions of writes per second to one Redis key.</p><p>Caveat: top-K candidate lists are not perfectly mergeable. Merge the Count-Min tables, then re-rank the union of each worker's candidates against the merged table.</p>",
+   "rubric": [
+    "pre-aggregates sketches in workers before writing",
+    "uses register max for HLL and counter add for Count-Min when merging",
+    "explains why merge order does not matter",
+    "addresses the hot-key problem"
+   ]
+  },
+  {
+   "title": "Deep dive: Bloom filter tuning in an LSM store",
+   "prompt": "<p>A Cassandra table has 1 billion partitions on a node, 40% of reads are for missing partitions, and the node has 4 GB to spare for filters. Pick a false-positive chance, show the memory, and say what you gain from 1% versus 0.1%.</p>",
+   "hints": [
+    "bits per key = 1.44 · log2(1/p).",
+    "0.1% needs about 14.4 bits per key.",
+    "Count expected wasted disk reads per million missing-key reads per SSTable."
+   ],
+   "reference": "<ul><li>p = 1%: 9.6 bits × 1e9 = 9.6e9 bits ≈ <b>1.2 GB</b>. Per million missing reads, ~10,000 wasted SSTable reads per SSTable consulted.</li><li>p = 0.1%: 14.4 bits × 1e9 ≈ <b>1.8 GB</b>. Wasted reads drop to ~1,000 per million.</li><li>Both fit in 4 GB, so 0.1% costs 600 MB more and removes 90% of the wasted I/O: worth it on a read-heavy table with many SSTables (size-tiered). Under leveled compaction each read touches few SSTables, so 1% or 10% may be enough and the memory is better used for the page cache.</li></ul><p>The trade-off is filter memory versus page-cache memory: every byte given to a filter is a byte not caching data blocks.</p>",
+   "rubric": [
+    "computes ~1.2 GB at 1% and ~1.8 GB at 0.1%",
+    "quantifies wasted reads for each",
+    "relates the choice to compaction strategy",
+    "names the memory competitor (page cache)"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>List what can go wrong with these sketches in production and how you detect and recover. Cover: restart, saturation, parameter changes, a poisoned or adversarial stream, and a correctness complaint from a user.</p>",
+   "hints": [
+    "Where does an in-memory sketch go when a worker crashes?",
+    "What happens if you change m or the hash seed in a new release?",
+    "Which features can tolerate a rebuild from the event log?"
+   ],
+   "reference": "<ul><li><b>Worker crash</b>: unflushed partial sketches are lost. Kafka offsets are committed only after the flush, so the events are replayed. Replay is safe for HLL (max is idempotent) but double-counts in Count-Min; accept a small overcount for trending, or commit offsets and flush atomically.</li><li><b>Saturation</b>: export the fill ratio (bits set / m) of Bloom filters; alert above ~50%; rebuild from the source of truth or add a layer (scalable Bloom).</li><li><b>Parameter change</b>: store m, k, w, d, hash version next to each sketch; never merge mismatched ones; run old and new side by side until old keys expire.</li><li><b>Adversarial stream</b>: seeded hashes, per-source rate limits before the sketch.</li><li><b>User complaint</b> (\"my post vanished\"): a Bloom false positive. Keep the exact dismissals in a DB so support can check, and keep p low enough that it is rare.</li></ul>",
+   "rubric": [
+    "ties offset commits to flushes and notes replay double-counts Count-Min but not HLL",
+    "monitors Bloom fill ratio",
+    "versions sketch parameters and refuses mismatched merges",
+    "uses seeded hashes against crafted keys",
+    "keeps an exact source of truth for user-visible correctness"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why does the HyperLogLog estimate use a harmonic mean of 2^M[j], not an arithmetic mean?",
+   "rubric": [
+    "notes register values are noisy with occasional very large values",
+    "explains the harmonic mean is dominated by small values so outliers have less pull",
+    "connects to the improvement over LogLog's geometric mean"
+   ],
+   "model": "<p>Each register's 2^M[j] is a wildly noisy estimate: one lucky hash with 25 leading zeros makes one register suggest 33 million items. An arithmetic mean lets that one register drag the result up. The harmonic mean is dominated by the small values, so a few lucky registers barely move it. That change (from LogLog's geometric mean) is what took the error from about 1.30/√m to 1.04/√m.</p>"
+  },
+  {
+   "q": "What breaks if a Count-Min sketch receives negative updates (decrements), for example to track items currently in a cart?",
+   "rubric": [
+    "states the min estimate can now underestimate",
+    "explains collisions can now subtract from another item's counters",
+    "mentions Count-Median or exact counts as alternatives"
+   ],
+   "model": "<p>The 'only overestimates' guarantee depends on every collision adding. With decrements, another item's removals subtract from the counters you share, so the minimum can fall below your true count, and with no bound on how far. The usual fix is the Count-Median variant (take the median of rows, which errs in both directions), or, if each removal really matches an earlier add of the same item, keep plain counts: in that 'strict turnstile' case each counter still ≥ the truth. For carts, which are small and exact by nature, just use a real counter.</p>"
+  },
+  {
+   "q": "When would you NOT put a Bloom filter in front of a store?",
+   "rubric": [
+    "almost all lookups are for keys that exist",
+    "the store's own lookup is already in memory or cheap",
+    "keys need deletion with a churn that saturates the filter",
+    "range queries are the main access pattern"
+   ],
+   "model": "<p>When nearly every lookup hits an existing key, the filter always says 'maybe' and adds only cost. When the store is already in memory (a hash map), the filter saves nothing. When keys churn heavily with deletes, a plain filter fills up with dead keys and must be rebuilt often; a cuckoo filter or exact set is better. And for range scans a point-key Bloom filter does not help at all.</p>"
+  },
+  {
+   "q": "Your product manager asks for 'number of users who viewed both page A and page B today' using the existing per-page HLLs. What do you tell them?",
+   "rubric": [
+    "explains inclusion-exclusion |A|+|B|-|A∪B|",
+    "explains the absolute error scales with the large sets, not the overlap",
+    "proposes an alternative such as MinHash/KMV sketches or an exact join for small cases"
+   ],
+   "model": "<p>You can compute |A ∩ B| ≈ |A| + |B| - |A ∪ B|, and the union is a free merge. But each term has ~0.8% error on a large number. If A and B each have 10M viewers and 50k overlap, the errors (tens of thousands each) are as big as the answer. For intersections use a sketch designed for them, such as MinHash or KMV (k minimum values, as in Apache DataSketches' Theta sketches), or compute exactly offline if the sets are small enough.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Implement the three structures in one file, using the provided deterministic <code>hash64</code>:</p><ul><li><code>BloomFilter</code>: <code>optimalBits(n, p)</code>, <code>optimalHashes(m, n)</code>, <code>add</code>, <code>mightContain</code>. The index function (Kirsch-Mitzenmacher double hashing) is given.</li><li><code>CountMinSketch</code>: <code>add(key, count)</code> rejecting negatives, and <code>estimate</code> as the minimum across rows.</li><li><code>HyperLogLog</code>: <code>add</code> (top p bits pick the register, rho = leading zeros + 1 of the rest), <code>merge</code> (register max), and <code>estimate</code> with the linear-counting correction for small counts.</li></ul><p>Tests check sizing math, no false negatives, a measured false-positive rate, never-underestimating counts, duplicates not inflating HLL, a 100k-distinct estimate within 3%, and union by merge.</p>",
+  "filename": "Sketches.java",
+  "run": "java Sketches.java",
+  "starter": "import java.util.*;\n\npublic class Sketches {\n\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // ---------- Bloom filter ----------\n        failed += check(\"bloom sizing: bits for n=1000, p=1%\", () -> BloomFilter.optimalBits(1000, 0.01) == 9586);\n        failed += check(\"bloom sizing: hashes for m=9586, n=1000\", () -> BloomFilter.optimalHashes(9586, 1000) == 7);\n        failed += check(\"bloom empty filter contains nothing\", () -> {\n            BloomFilter b = new BloomFilter(1024, 3);\n            return !b.mightContain(\"a\") && !b.mightContain(\"\") && b.bitCount() == 0;\n        });\n        failed += check(\"bloom duplicate add sets no new bits\", () -> {\n            BloomFilter b = new BloomFilter(1024, 5);\n            b.add(\"row-42\");\n            int before = b.bitCount();\n            b.add(\"row-42\");\n            return before > 0 && before <= 5 && b.bitCount() == before;\n        });\n        failed += check(\"bloom no false negatives (10k keys)\", () -> {\n            BloomFilter b = BloomFilter.create(10_000, 0.01);\n            for (int i = 0; i < 10_000; i++) b.add(\"key-\" + i);\n            for (int i = 0; i < 10_000; i++) if (!b.mightContain(\"key-\" + i)) return false;\n            return true;\n        });\n        failed += check(\"bloom false-positive rate near 1% (100k probes)\", () -> {\n            BloomFilter b = BloomFilter.create(10_000, 0.01);\n            for (int i = 0; i < 10_000; i++) b.add(\"key-\" + i);\n            int fp = 0;\n            for (int i = 0; i < 100_000; i++) if (b.mightContain(\"absent-\" + i)) fp++;\n            double rate = fp / 100_000.0;\n            return rate > 0.002 && rate < 0.02;\n        });\n\n        // ---------- Count-Min sketch ----------\n        failed += check(\"cms empty estimate is 0\", () -> new CountMinSketch(4, 256).estimate(\"x\") == 0);\n        failed += check(\"cms single key counted exactly\", () -> {\n            CountMinSketch c = new CountMinSketch(4, 256);\n            for (int i = 0; i < 5; i++) c.add(\"hot\", 1);\n            c.add(\"hot\", 10);\n            return c.estimate(\"hot\") == 15;\n        });\n        failed += check(\"cms rejects negative counts\", () -> {\n            try { new CountMinSketch(4, 256).add(\"x\", -1); return false; }\n            catch (IllegalArgumentException e) { return true; }\n        });\n        failed += check(\"cms never underestimates; error within eps*N\", () -> {\n            int depth = 5, width = 272; // eps = e/272 ~ 1%\n            CountMinSketch c = new CountMinSketch(depth, width);\n            Map<String, Long> truth = new HashMap<>();\n            long total = 0;\n            for (int i = 1; i <= 2000; i++) {          // skewed stream: key i appears ~2000/i times\n                long n = Math.max(1, 2000 / i);\n                String k = \"url-\" + i;\n                c.add(k, n);\n                truth.merge(k, n, Long::sum);\n                total += n;\n            }\n            double eps = Math.E / width;\n            int over = 0;\n            for (var e : truth.entrySet()) {\n                long est = c.estimate(e.getKey());\n                if (est < e.getValue()) return false;              // must never underestimate\n                if (est - e.getValue() > eps * total) over++;\n            }\n            return over <= truth.size() * 0.01 + 1;                // bound may fail with prob ~ e^-depth\n        });\n\n        // ---------- HyperLogLog ----------\n        failed += check(\"hll empty estimate is 0\", () -> new HyperLogLog(14).estimate() == 0);\n        failed += check(\"hll one element ~1\", () -> {\n            HyperLogLog h = new HyperLogLog(14);\n            h.add(\"only\");\n            return h.estimate() == 1;\n        });\n        failed += check(\"hll duplicates do not inflate\", () -> {\n            HyperLogLog h = new HyperLogLog(14);\n            for (int i = 0; i < 1000; i++) h.add(\"same-user\");\n            return h.estimate() == 1;\n        });\n        failed += check(\"hll 100k distinct within 3%\", () -> {\n            HyperLogLog h = new HyperLogLog(14);\n            for (int i = 0; i < 100_000; i++) h.add(\"user-\" + i);\n            long est = h.estimate();\n            return Math.abs(est - 100_000) < 3_000;\n        });\n        failed += check(\"hll merge = union (50k + 50k with 25k overlap)\", () -> {\n            HyperLogLog a = new HyperLogLog(14), b = new HyperLogLog(14);\n            for (int i = 0; i < 50_000; i++) a.add(\"u\" + i);\n            for (int i = 25_000; i < 75_000; i++) b.add(\"u\" + i);\n            a.merge(b);\n            long est = a.estimate();\n            return Math.abs(est - 75_000) < 2_250;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    interface Case { boolean run(); }\n\n    static int check(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n\n    // Deterministic 64-bit hash: FNV-1a over the chars, then the MurmurHash3 finaliser to spread bits.\n    static long hash64(String s, long seed) {\n        long h = 0xcbf29ce484222325L ^ seed;\n        for (int i = 0; i < s.length(); i++) {\n            h ^= s.charAt(i);\n            h *= 0x100000001b3L;\n        }\n        h ^= h >>> 33; h *= 0xff51afd7ed558ccdL;\n        h ^= h >>> 33; h *= 0xc4ceb9fe1a85ec53L;\n        h ^= h >>> 33;\n        return h;\n    }\n\n    // ---------------------------------------------------------------\n    static class BloomFilter {\n        final long[] words;\n        final int m, k;\n\n        BloomFilter(int m, int k) {\n            this.m = m; this.k = k;\n            this.words = new long[(m + 63) / 64];\n        }\n\n        static BloomFilter create(int n, double p) {\n            int m = optimalBits(n, p);\n            return new BloomFilter(m, optimalHashes(m, n));\n        }\n\n        // m = ceil(-n ln p / (ln 2)^2)\n        static int optimalBits(int n, double p) {\n            // TODO: m = ceil(-n ln p / (ln 2)^2)\n            return 0;\n        }\n\n        // k = round((m / n) ln 2), at least 1\n        static int optimalHashes(int m, int n) {\n            // TODO: k = round((m / n) ln 2), at least 1\n            return 0;\n        }\n\n        // Kirsch-Mitzenmacher: index_i = h1 + i*h2 (mod m), two real hashes give k \"independent\" ones.\n        int index(String key, int i) {\n            long h1 = hash64(key, 0);\n            long h2 = hash64(key, 0x9e3779b97f4a7c15L) | 1;\n            return (int) Math.floorMod(h1 + i * h2, (long) m);\n        }\n\n        void add(String key) {\n            // TODO: set bit index(key, i) for i in 0..k-1 (word = b >>> 6, bit = b & 63)\n        }\n\n        boolean mightContain(String key) {\n            // TODO: false as soon as any of the k bits is clear; true only if all are set\n            throw new UnsupportedOperationException(\"TODO\");\n        }\n\n        int bitCount() {\n            int c = 0;\n            for (long w : words) c += Long.bitCount(w);\n            return c;\n        }\n    }\n\n    // ---------------------------------------------------------------\n    static class CountMinSketch {\n        final long[][] table;\n        final int depth, width;\n\n        CountMinSketch(int depth, int width) {\n            this.depth = depth; this.width = width;\n            this.table = new long[depth][width];\n        }\n\n        int col(String key, int row) {\n            return (int) Math.floorMod(hash64(key, 0x51ed27L * (row + 1)), (long) width);\n        }\n\n        void add(String key, long count) {\n            // TODO: reject negative counts; add count to one counter in every row\n        }\n\n        long estimate(String key) {\n            // TODO: the minimum over rows of table[r][col(key, r)]\n            return -1;\n        }\n    }\n\n    // ---------------------------------------------------------------\n    static class HyperLogLog {\n        final int p, m;\n        final byte[] reg;\n\n        HyperLogLog(int p) {\n            this.p = p; this.m = 1 << p;\n            this.reg = new byte[m];\n        }\n\n        void add(String key) {\n            long h = hash64(key, 0x2545F4914F6CDD1DL);\n            // TODO: top p bits pick the register; rho = (leading zeros of the remaining 64-p bits) + 1,\n            // capped at 64-p+1; keep the max rho seen in that register\n        }\n\n        void merge(HyperLogLog o) {\n            if (o.p != p) throw new IllegalArgumentException(\"precision mismatch\");\n            // TODO: register-wise max\n        }\n\n        long estimate() {\n            // TODO: E = alpha * m^2 / sum(2^-reg[j]),  alpha = 0.7213 / (1 + 1.079 / m)\n            // small range: if E <= 2.5m and some registers are 0 (V of them), use m * ln(m / V)\n            return -1;\n        }\n    }\n}\n",
+  "solution": "import java.util.*;\n\npublic class Sketches {\n\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // ---------- Bloom filter ----------\n        failed += check(\"bloom sizing: bits for n=1000, p=1%\", () -> BloomFilter.optimalBits(1000, 0.01) == 9586);\n        failed += check(\"bloom sizing: hashes for m=9586, n=1000\", () -> BloomFilter.optimalHashes(9586, 1000) == 7);\n        failed += check(\"bloom empty filter contains nothing\", () -> {\n            BloomFilter b = new BloomFilter(1024, 3);\n            return !b.mightContain(\"a\") && !b.mightContain(\"\") && b.bitCount() == 0;\n        });\n        failed += check(\"bloom duplicate add sets no new bits\", () -> {\n            BloomFilter b = new BloomFilter(1024, 5);\n            b.add(\"row-42\");\n            int before = b.bitCount();\n            b.add(\"row-42\");\n            return before > 0 && before <= 5 && b.bitCount() == before;\n        });\n        failed += check(\"bloom no false negatives (10k keys)\", () -> {\n            BloomFilter b = BloomFilter.create(10_000, 0.01);\n            for (int i = 0; i < 10_000; i++) b.add(\"key-\" + i);\n            for (int i = 0; i < 10_000; i++) if (!b.mightContain(\"key-\" + i)) return false;\n            return true;\n        });\n        failed += check(\"bloom false-positive rate near 1% (100k probes)\", () -> {\n            BloomFilter b = BloomFilter.create(10_000, 0.01);\n            for (int i = 0; i < 10_000; i++) b.add(\"key-\" + i);\n            int fp = 0;\n            for (int i = 0; i < 100_000; i++) if (b.mightContain(\"absent-\" + i)) fp++;\n            double rate = fp / 100_000.0;\n            return rate > 0.002 && rate < 0.02;\n        });\n\n        // ---------- Count-Min sketch ----------\n        failed += check(\"cms empty estimate is 0\", () -> new CountMinSketch(4, 256).estimate(\"x\") == 0);\n        failed += check(\"cms single key counted exactly\", () -> {\n            CountMinSketch c = new CountMinSketch(4, 256);\n            for (int i = 0; i < 5; i++) c.add(\"hot\", 1);\n            c.add(\"hot\", 10);\n            return c.estimate(\"hot\") == 15;\n        });\n        failed += check(\"cms rejects negative counts\", () -> {\n            try { new CountMinSketch(4, 256).add(\"x\", -1); return false; }\n            catch (IllegalArgumentException e) { return true; }\n        });\n        failed += check(\"cms never underestimates; error within eps*N\", () -> {\n            int depth = 5, width = 272; // eps = e/272 ~ 1%\n            CountMinSketch c = new CountMinSketch(depth, width);\n            Map<String, Long> truth = new HashMap<>();\n            long total = 0;\n            for (int i = 1; i <= 2000; i++) {          // skewed stream: key i appears ~2000/i times\n                long n = Math.max(1, 2000 / i);\n                String k = \"url-\" + i;\n                c.add(k, n);\n                truth.merge(k, n, Long::sum);\n                total += n;\n            }\n            double eps = Math.E / width;\n            int over = 0;\n            for (var e : truth.entrySet()) {\n                long est = c.estimate(e.getKey());\n                if (est < e.getValue()) return false;              // must never underestimate\n                if (est - e.getValue() > eps * total) over++;\n            }\n            return over <= truth.size() * 0.01 + 1;                // bound may fail with prob ~ e^-depth\n        });\n\n        // ---------- HyperLogLog ----------\n        failed += check(\"hll empty estimate is 0\", () -> new HyperLogLog(14).estimate() == 0);\n        failed += check(\"hll one element ~1\", () -> {\n            HyperLogLog h = new HyperLogLog(14);\n            h.add(\"only\");\n            return h.estimate() == 1;\n        });\n        failed += check(\"hll duplicates do not inflate\", () -> {\n            HyperLogLog h = new HyperLogLog(14);\n            for (int i = 0; i < 1000; i++) h.add(\"same-user\");\n            return h.estimate() == 1;\n        });\n        failed += check(\"hll 100k distinct within 3%\", () -> {\n            HyperLogLog h = new HyperLogLog(14);\n            for (int i = 0; i < 100_000; i++) h.add(\"user-\" + i);\n            long est = h.estimate();\n            return Math.abs(est - 100_000) < 3_000;\n        });\n        failed += check(\"hll merge = union (50k + 50k with 25k overlap)\", () -> {\n            HyperLogLog a = new HyperLogLog(14), b = new HyperLogLog(14);\n            for (int i = 0; i < 50_000; i++) a.add(\"u\" + i);\n            for (int i = 25_000; i < 75_000; i++) b.add(\"u\" + i);\n            a.merge(b);\n            long est = a.estimate();\n            return Math.abs(est - 75_000) < 2_250;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    interface Case { boolean run(); }\n\n    static int check(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n\n    // Deterministic 64-bit hash: FNV-1a over the chars, then the MurmurHash3 finaliser to spread bits.\n    static long hash64(String s, long seed) {\n        long h = 0xcbf29ce484222325L ^ seed;\n        for (int i = 0; i < s.length(); i++) {\n            h ^= s.charAt(i);\n            h *= 0x100000001b3L;\n        }\n        h ^= h >>> 33; h *= 0xff51afd7ed558ccdL;\n        h ^= h >>> 33; h *= 0xc4ceb9fe1a85ec53L;\n        h ^= h >>> 33;\n        return h;\n    }\n\n    // ---------------------------------------------------------------\n    static class BloomFilter {\n        final long[] words;\n        final int m, k;\n\n        BloomFilter(int m, int k) {\n            this.m = m; this.k = k;\n            this.words = new long[(m + 63) / 64];\n        }\n\n        static BloomFilter create(int n, double p) {\n            int m = optimalBits(n, p);\n            return new BloomFilter(m, optimalHashes(m, n));\n        }\n\n        // m = ceil(-n ln p / (ln 2)^2)\n        static int optimalBits(int n, double p) {\n            return (int) Math.ceil(-n * Math.log(p) / (Math.log(2) * Math.log(2)));\n        }\n\n        // k = round((m / n) ln 2), at least 1\n        static int optimalHashes(int m, int n) {\n            return Math.max(1, (int) Math.round((double) m / n * Math.log(2)));\n        }\n\n        // Kirsch-Mitzenmacher: index_i = h1 + i*h2 (mod m), two real hashes give k \"independent\" ones.\n        int index(String key, int i) {\n            long h1 = hash64(key, 0);\n            long h2 = hash64(key, 0x9e3779b97f4a7c15L) | 1;\n            return (int) Math.floorMod(h1 + i * h2, (long) m);\n        }\n\n        void add(String key) {\n            for (int i = 0; i < k; i++) {\n                int b = index(key, i);\n                words[b >>> 6] |= 1L << (b & 63);\n            }\n        }\n\n        boolean mightContain(String key) {\n            for (int i = 0; i < k; i++) {\n                int b = index(key, i);\n                if ((words[b >>> 6] & (1L << (b & 63))) == 0) return false;\n            }\n            return true;\n        }\n\n        int bitCount() {\n            int c = 0;\n            for (long w : words) c += Long.bitCount(w);\n            return c;\n        }\n    }\n\n    // ---------------------------------------------------------------\n    static class CountMinSketch {\n        final long[][] table;\n        final int depth, width;\n\n        CountMinSketch(int depth, int width) {\n            this.depth = depth; this.width = width;\n            this.table = new long[depth][width];\n        }\n\n        int col(String key, int row) {\n            return (int) Math.floorMod(hash64(key, 0x51ed27L * (row + 1)), (long) width);\n        }\n\n        void add(String key, long count) {\n            if (count < 0) throw new IllegalArgumentException(\"count must be >= 0\");\n            for (int r = 0; r < depth; r++) table[r][col(key, r)] += count;\n        }\n\n        long estimate(String key) {\n            long min = Long.MAX_VALUE;\n            for (int r = 0; r < depth; r++) min = Math.min(min, table[r][col(key, r)]);\n            return min;\n        }\n    }\n\n    // ---------------------------------------------------------------\n    static class HyperLogLog {\n        final int p, m;\n        final byte[] reg;\n\n        HyperLogLog(int p) {\n            this.p = p; this.m = 1 << p;\n            this.reg = new byte[m];\n        }\n\n        void add(String key) {\n            long h = hash64(key, 0x2545F4914F6CDD1DL);\n            int idx = (int) (h >>> (64 - p));            // first p bits pick the register\n            long rest = h << p;                          // remaining 64-p bits\n            int rho = Math.min(Long.numberOfLeadingZeros(rest), 64 - p) + 1; // position of first 1\n            if (rho > reg[idx]) reg[idx] = (byte) rho;\n        }\n\n        void merge(HyperLogLog o) {\n            if (o.p != p) throw new IllegalArgumentException(\"precision mismatch\");\n            for (int i = 0; i < m; i++) if (o.reg[i] > reg[i]) reg[i] = o.reg[i];\n        }\n\n        long estimate() {\n            double sum = 0;\n            int zeros = 0;\n            for (byte r : reg) {\n                sum += Math.pow(2, -r);\n                if (r == 0) zeros++;\n            }\n            double alpha = 0.7213 / (1 + 1.079 / m);\n            double e = alpha * m * m / sum;\n            if (e <= 2.5 * m && zeros > 0) e = m * Math.log((double) m / zeros); // linear counting\n            return Math.round(e);\n        }\n    }\n}\n",
+  "rubric": [
+   "Bloom never returns a false negative",
+   "Bloom sizing uses m = -n ln p / (ln 2)^2 and k = (m/n) ln 2",
+   "Count-Min estimate is the minimum across rows and rejects negative counts",
+   "HLL uses top p bits for the register and caps rho",
+   "HLL merge is register-wise max",
+   "small-range linear counting gives exact 0 and 1 for tiny sets"
+  ]
+ },
+ "test": [
+  {
+   "q": "A Bloom filter answers 'present' for key k. What do you know?",
+   "options": [
+    "k was added",
+    "k was probably added; confirm in the store if it matters",
+    "k was not added",
+    "k was added and then removed"
+   ],
+   "answer": 1,
+   "why": "'Present' means all k bits are set, which other keys may have caused. Only 'absent' is certain."
+  },
+  {
+   "q": "About how many bits per key does a Bloom filter need for a 0.1% false-positive rate?",
+   "options": [
+    "About 4.8",
+    "About 9.6",
+    "About 14.4",
+    "About 64"
+   ],
+   "answer": 2,
+   "why": "m/n = 1.44 · log2(1/p) = 1.44 × 9.97 ≈ 14.4. Each 10× lower p costs about 4.8 more bits per key."
+  },
+  {
+   "q": "Redis HyperLogLog's dense representation has 16,384 registers. What standard error does that give?",
+   "options": [
+    "About 0.81%",
+    "About 1.6%",
+    "About 0.1%",
+    "About 3%"
+   ],
+   "answer": 0,
+   "why": "1.04/√16384 = 1.04/128 ≈ 0.81%."
+  },
+  {
+   "q": "Count-Min with w = 2,000 has seen N = 4 million events. Roughly how big can the overcount for one item be (the ε·N bound)?",
+   "options": [
+    "About 200",
+    "About 5,400",
+    "About 2,000",
+    "Zero, Count-Min is exact for heavy items"
+   ],
+   "answer": 1,
+   "why": "ε = e/w = 2.718/2000 ≈ 0.00136; ε·N ≈ 5,400. Heavy items are still estimated well relative to their size, but not exactly."
+  },
+  {
+   "q": "Which operations combine two sketches built with the same parameters and hashes into the sketch of the combined input? Select all that apply.",
+   "options": [
+    "Bloom: bitwise OR",
+    "HyperLogLog: register-wise max",
+    "Count-Min: element-wise add",
+    "HyperLogLog: register-wise add"
+   ],
+   "answer": [
+    0,
+    1,
+    2
+   ],
+   "why": "OR, max and add each reproduce what one sketch would hold after seeing both inputs. Adding HLL registers is meaningless: a register is a maximum position, not a count."
+  },
+  {
+   "q": "In the 12-bit trace, bits {1, 4, 7, 9, 11} are set. Query 'e' hashes to {4, 9, 10}. What does the filter return?",
+   "options": [
+    "Maybe present, because 4 and 9 are set",
+    "Definitely absent, because bit 10 is 0",
+    "Maybe present, because two out of three is a majority",
+    "Error: the filter needs a rebuild"
+   ],
+   "answer": 1,
+   "why": "One clear bit is enough to prove the key was never added."
+  },
+  {
+   "q": "Caffeine's TinyLFU uses a Count-Min-style sketch with 4-bit counters. Why do 4 bits suffice, and what keeps them from sticking at the maximum?",
+   "options": [
+    "It stores only whether an item was seen",
+    "It needs only relative popularity among candidates, and it halves all counters periodically so old popularity fades",
+    "Java caches never see more than 15 requests per key",
+    "It resets the whole sketch on every eviction"
+   ],
+   "answer": 1,
+   "why": "Admission compares the candidate's frequency with the victim's, so small saturating counters work, and periodic halving (aging) keeps them fresh."
+  },
+  {
+   "q": "You must support deletes with a membership filter and keep false positives at about 0.5%. Which choice fits best?",
+   "options": [
+    "Plain Bloom filter, clearing bits on delete",
+    "Cuckoo filter",
+    "HyperLogLog",
+    "Count-Min sketch with threshold 1"
+   ],
+   "answer": 1,
+   "why": "A cuckoo filter stores fingerprints and can remove them. Clearing Bloom bits causes false negatives; HLL does not answer membership."
+  },
+  {
+   "q": "Why can a Cassandra table under LeveledCompactionStrategy use a higher bloom_filter_fp_chance than under SizeTieredCompactionStrategy?",
+   "options": [
+    "LCS SSTables never contain missing keys",
+    "LCS keeps non-overlapping SSTables within each level, so a read consults few SSTables and each false positive is a small share of the total I/O",
+    "LCS does not use Bloom filters",
+    "LCS stores keys in memory"
+   ],
+   "answer": 1,
+   "why": "Within each level SSTables do not overlap, so at most one per level is a candidate. With fewer candidates, a higher false-positive rate wastes fewer reads overall."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Which error does each structure make?",
+   "a": "<p>Bloom: false positives only. Count-Min: overestimates only (with non-negative updates). HLL: ± around the truth, standard error 1.04/√m.</p>"
+  },
+  {
+   "q": "Bloom filter sizing rule of thumb?",
+   "a": "<p>~9.6 bits per key and k = 7 for 1%; about 4.8 more bits per key for each 10× lower rate. k = (m/n) ln 2.</p>"
+  },
+  {
+   "q": "Why can't a plain Bloom filter delete?",
+   "a": "<p>Bits are shared between keys; clearing one key's bits can make another key read as absent (a false negative).</p>"
+  },
+  {
+   "q": "Count-Min dimensions for error ε and failure probability δ?",
+   "a": "<p>w = ⌈e/ε⌉ columns, d = ⌈ln(1/δ)⌉ rows; estimate ≤ true + εN with probability ≥ 1 - δ.</p>"
+  },
+  {
+   "q": "How does HLL merge two sketches, and why does that matter?",
+   "a": "<p>Register-wise max, which gives exactly the union. Per-shard or per-hour HLLs can be combined later without double-counting.</p>"
+  },
+  {
+   "q": "Redis HLL size and error?",
+   "a": "<p>16,384 six-bit registers = 12 KB dense, 0.81% standard error; sparse encoding for small sets.</p>"
+  },
+  {
+   "q": "Why do LSM stores (Bigtable, Cassandra, RocksDB) build Bloom filters per SSTable?",
+   "a": "<p>SSTables are immutable and n is known at flush or compaction, so filters never need deletes or resizing, and they let reads for missing keys skip most disk reads.</p>"
+  },
+  {
+   "q": "Where does Count-Min struggle?",
+   "a": "<p>Low-frequency items: the overcount is bounded by εN of the whole stream, which can dwarf a rare item's true count.</p>"
+  }
+ ]
+}

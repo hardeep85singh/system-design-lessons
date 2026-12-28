@@ -1,0 +1,493 @@
+{
+ "id": "sd-cache-invalidation-stampede-v1",
+ "title": "Cache invalidation and stampedes: TTLs, races, leases and early expiry",
+ "kind": "system-design",
+ "level": "medium",
+ "category": "03-caching-and-delivery",
+ "minutes": 55,
+ "learner": "cloud engineer on a MapR team, strong in distributed systems and file-system caching, codes Java; angle: treat cache invalidation as a distributed-consistency race and learn the mechanisms (leases, coalescing, XFetch) Facebook and others use to close it",
+ "why": "<p>A cache is a second copy of data with no transaction tying it to the first. Two things go wrong at scale. <b>Staleness:</b> a delete races with a concurrent reader's fill, and an old value sits in the cache until its TTL, maybe forever. <b>Stampedes:</b> a hot key expires or is deleted, and thousands of requests miss at the same moment and all hit the database, which falls over, which makes the misses slower, which piles up more requests.</p><p>Neither is solved by a bigger cache. Both need a protocol between readers, writers and the cache.</p>",
+ "analogy": "<p>NFS client caching: each client caches attributes for a few seconds (the <code>actimeo</code> TTL) and accepts that another client's write is invisible until then. The fix used in more careful file systems is a lease or callback from the server (AFS callbacks, NFSv4 delegations): the server promises to tell you before the data changes. It breaks down here: a cache like memcached is not the source of truth and does not see database writes, so the lease has to protect the <i>fill</i> of the cache, not the data itself.</p>",
+ "steps": [
+  {
+   "title": "TTL alone: the staleness bound you get for free",
+   "body": "<p>Every cached value gets an expiry. Worst-case staleness equals the TTL; no coordination is needed. The trade-off is direct: TTL = 60 s means up to 60 s stale, and a hot key costs one miss per minute; TTL = 1 s means near-fresh data but 60x the misses.</p><p>Two refinements you will use everywhere:</p><ul><li><b>Jitter:</b> fill 10,000 keys at deploy time with TTL 300 s and they all expire in the same second. Use TTL = 300 s x random(0.9, 1.1) to spread the misses.</li><li><b>Invalidate on write plus TTL as a backstop:</b> delete on every write for freshness, and keep a TTL so that any missed delete heals itself.</li></ul>",
+   "check": {
+    "q": "A service caches 1 million user profiles, all loaded at 09:00:00 with TTL 600 s, no jitter. What happens and what fixes it?",
+    "options": [
+     "At about 09:10:00 most keys expire together and the database sees a burst of misses",
+     "Adding random jitter to each TTL spreads those misses over a window",
+     "Raising the TTL to 3600 s removes the burst",
+     "The burst repeats every 10 minutes for keys that are refilled at the same moment",
+     "TTLs only matter for writes, so nothing happens"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Synchronized fills mean synchronized expiry (option 0), and refills at the same moment keep them synchronized (option 3). Jitter breaks the alignment (option 1). A longer TTL only moves the burst to 10:00 (option 2). TTL governs reads (when a cached value stops being served), so option 4 is wrong."
+   }
+  },
+  {
+   "title": "The stale-set race in cache-aside",
+   "body": "<p>Delete-on-write is not enough. Trace this interleaving, where the database starts with x = 1:</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n  participant R as Reader\n  participant C as Cache\n  participant D as DB\n  participant W as Writer\n  R->>C: get(x)\n  C-->>R: miss\n  R->>D: read x\n  D-->>R: 1\n  W->>D: write x = 2\n  W->>C: delete(x)\n  R->>C: set(x, 1)\n  Note over C: cache holds 1, DB holds 2, until TTL"
+   },
+   "check": {
+    "q": "In the trace, which changes would stop the old value 1 from staying cached?",
+    "options": [
+     "Give the reader a token on its miss that the writer's delete invalidates, and reject sets with an invalid token (a lease)",
+     "Have the writer set x = 2 in the cache instead of deleting",
+     "Make the reader's set conditional on a version number newer than any version the cache has seen for the key, including deleted ones",
+     "Use a shorter TTL",
+     "Delete the key twice, once before and once after the database write"
+    ],
+    "answer": [
+     0,
+     2
+    ],
+    "why": "The race is that the reader's set carries old data and arrives after the delete. A lease (option 0) or a version check that remembers the deleted version (option 2) lets the cache reject it. Writer-sets (option 1) have their own reorder race with other writers and readers. A shorter TTL (option 3) shortens the damage but does not prevent it. Double delete (option 4, sometimes called delayed double delete) only helps if the second delete happens after the reader's set; with no fixed bound on how slow the reader is, it narrows the window but cannot close it."
+   }
+  },
+  {
+   "title": "Stampedes and request coalescing",
+   "body": "<p>A key read 20,000 times a second expires. The database read takes 50 ms. During those 50 ms, 1,000 requests miss, and each one queries the database for the same row. If the database slows under the burst, the window widens and even more requests pile in: a positive feedback loop.</p><p>Fixes, from simplest:</p><ul><li><b>In-process coalescing</b> (Go's <code>singleflight</code>, Caffeine's <code>AsyncLoadingCache</code> which shares one future per key): concurrent misses for the same key inside one process wait on one load. With 200 app servers you still get up to 200 database reads.</li><li><b>Distributed lock on the key</b>: the first miss does <code>SET lock:x NX PX 5000</code>; others sleep and retry, or get the stale value. You must handle the lock holder dying (hence the expiry).</li><li><b>Leases inside the cache</b> (Facebook): the cache itself hands out one fill right per key and tells everyone else to wait. One round trip, no extra lock keys.</li><li><b>Serve stale while one request refreshes</b>: keep the expired value and return it to everyone except the one refresher. HTTP calls this <code>stale-while-revalidate</code>.</li></ul>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  subgraph Without\n    M1[1000 misses] --> DB1[(DB: 1000 reads)]\n  end\n  subgraph With coalescing\n    M2[1000 misses] --> L{one lease or one future per key}\n    L -- 1 caller --> DB2[(DB: 1 read)]\n    L -- 999 callers --> WT[wait, retry or get stale]\n  end"
+   },
+   "check": {
+    "q": "200 app servers each use in-process singleflight. A hot key expires. What is the most database reads for that key in the next 50 ms?",
+    "options": [
+     "1",
+     "About 200, one per server",
+     "About 20,000",
+     "0, because singleflight serves a stale value"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "Singleflight deduplicates within one process only, so each server issues one read: about 200. Getting to 1 needs coordination across servers, such as leases in the cache or a distributed lock. Singleflight shares an in-flight load; it does not keep or serve expired values."
+   }
+  },
+  {
+   "title": "Probabilistic early expiration (XFetch)",
+   "body": "<p>Instead of everyone missing at the expiry instant, let each reader decide, with rising probability as expiry nears, to refresh early while the value is still valid. Vattani, Chierichetti and Lowenstein (VLDB 2015) showed an optimal rule:</p><pre>recompute if  now - delta * beta * ln(rand()) >= expiry</pre><p><code>delta</code> is how long the recomputation takes, <code>beta</code> (default 1) tunes eagerness, <code>rand()</code> is uniform in (0, 1]. Because <code>ln(rand)</code> is negative, the left side is <code>now</code> plus a random exponential head start scaled by delta. Slow recomputations start earlier. No locks and no coordination: each reader flips its own coin, and with many readers one of them almost certainly refreshes shortly before expiry.</p><p>Trace with expiry = 1000 ms and delta = 50 ms, beta = 1:</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       700,
+       0.5,
+       34.7,
+       734.7
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "now": 0,
+       "rand": 1
+      },
+      "state": "head start = -50 x ln(0.5) = 34.7\n734.7 < 1000",
+      "note": "300 ms before expiry: serve cached value."
+     },
+     {
+      "cells": [
+       950,
+       0.5,
+       34.7,
+       984.7
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "now": 0,
+       "rand": 1
+      },
+      "state": "head start = 34.7\n984.7 < 1000",
+      "note": "50 ms before expiry with a middling coin: still serve."
+     },
+     {
+      "cells": [
+       950,
+       0.3,
+       60.2,
+       1010.2
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "now": 0,
+       "rand": 1
+      },
+      "state": "head start = -50 x ln(0.3) = 60.2\n1010.2 >= 1000",
+      "note": "Same moment, a different reader rolls 0.3: it recomputes early while others keep serving."
+     },
+     {
+      "cells": [
+       600,
+       0.001,
+       345.4,
+       945.4
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "now": 0,
+       "rand": 1
+      },
+      "state": "head start = -50 x ln(0.001) = 345.4\n945.4 < 1000",
+      "note": "Even a very unlucky roll 400 ms out does not trigger: early refreshes cluster near expiry."
+     }
+    ]
+   },
+   "check": {
+    "q": "Which statements about XFetch are true?",
+    "options": [
+     "A key whose recomputation takes 2 s starts refreshing earlier than one that takes 10 ms",
+     "It needs a distributed lock to work",
+     "With beta > 1, refreshes happen earlier on average",
+     "It eliminates duplicate recomputation entirely",
+     "The cache must store delta (or the fill duration) alongside the value"
+    ],
+    "answer": [
+     0,
+     2,
+     4
+    ],
+    "why": "The head start is proportional to delta and beta (options 0 and 2), so each reader needs delta, which is stored next to the value (option 4). It is lock-free by design (option 1 is false). Two readers can both roll low and both recompute; it makes duplicates rare, not impossible (option 3)."
+   }
+  },
+  {
+   "title": "How real systems do it: Facebook memcache leases",
+   "body": "<p>In <i>Scaling Memcache at Facebook</i> (NSDI 2013), the web tier uses memcache as a demand-filled look-aside cache in front of MySQL. Leases solve both problems from this lesson with one mechanism:</p><ul><li>On a miss, memcached returns a 64-bit <b>lease token</b> bound to the key. The client reads the database and sets the value with that token.</li><li><b>Stale sets:</b> a delete of the key invalidates outstanding tokens, so a fill that started before the write is rejected. This is the race from step 2.</li><li><b>Thundering herds:</b> the server issues a token for a key at most once every 10 seconds. Other clients that miss in that window are told to wait briefly and retry; by then the value is usually there. The paper reports this cut the peak database query rate for affected keys from about 17,000/s to about 1,300/s.</li><li><b>Stale reads where acceptable:</b> a deleted item can be kept briefly and returned, marked stale, to clients that can tolerate it, so they do not wait at all.</li></ul><p>Invalidation itself is driven by the database: a daemon (mcsqueal) tails the MySQL commit log and broadcasts deletes to the memcache clusters, batched through routers. Deletes are idempotent, so retries are safe. Across regions, a <b>remote marker</b> lets a user who just wrote read from the master region until replication catches up.</p><p>Elsewhere: Caffeine's <code>refreshAfterWrite</code> refreshes asynchronously while serving the old value; HTTP caches and CDNs implement <code>stale-while-revalidate</code> and <code>stale-if-error</code> (RFC 5861); Varnish and Nginx collapse concurrent misses for the same object (Nginx: <code>proxy_cache_lock</code>).</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "stateDiagram-v2\n  [*] --> Empty\n  Empty --> Leased: get miss / issue token T\n  Leased --> Leased: get miss within 10 s / HOT_MISS, retry\n  Leased --> Filled: set(value, T)\n  Leased --> Empty: delete / T invalid\n  Leased --> Leased: 10 s pass / issue new token T2\n  Filled --> Empty: delete or TTL"
+   },
+   "check": {
+    "q": "A memcache client gets lease T on a miss at t = 0, then pauses 30 s in garbage collection. No one writes the key. At t = 12 s another client misses on the same key. Which statements are true?",
+    "options": [
+     "At t = 12 s the second client is told to wait, because T is still outstanding",
+     "At t = 12 s the second client receives a new token T2",
+     "When the first client wakes, set(x, v, T) is rejected",
+     "The second client's set with T2 succeeds if no delete happened in between",
+     "The cache blocks the second client until T is used"
+    ],
+    "answer": [
+     1,
+     2,
+     3
+    ],
+    "why": "Tokens are issued at most once per 10 s per key; at t = 12 s the window has passed, so the second client gets T2 (option 1, so option 0 is false). T2 replaces T, so the first client's late set fails (option 2), and T2's set works (option 3). Memcache never blocks; it returns a wait-and-retry answer, and only within the window (option 4)."
+   }
+  },
+  {
+   "title": "Invalidation at scale: who sends the delete?",
+   "body": "<p>Option A: the application deletes after its write. Simple, but misses writes from other services, scripts and replication, and a crash between commit and delete leaves stale data until TTL.</p><p>Option B: <b>change data capture</b>. A tailer reads the database log (MySQL binlog, PostgreSQL logical replication, DynamoDB Streams) and issues deletes. Every committed write produces a delete, in commit order, and retries are safe. The cost is lag: the delete arrives some milliseconds to seconds after commit.</p><p><b>Replica lag trap:</b> the cache filler reads from a replica. The writer commits on the primary and the delete arrives; a reader misses and reads the not-yet-updated replica, filling the old value. Fixes: fill from the primary for recently written keys, delay or repeat the delete by more than the replica lag, or carry a version (the log position) so a fill older than the delete is rejected.</p>",
+   "check": {
+    "q": "Which statements about CDC-driven invalidation are true?",
+    "options": [
+     "It sees writes from every client of the database, not just one service",
+     "It removes the need for a TTL",
+     "A crash of the tailer delays deletes but does not lose them if it resumes from its saved log position",
+     "With read replicas, a delete can arrive before the replica that fills the cache has the new value",
+     "It makes cache and database updates atomic"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "The log has every committed write (option 0) and a checkpointed position makes the tailer resumable (option 2). The replica-lag trap (option 3) is real. A TTL is still a good backstop for bugs and lost messages (option 1 is false). Nothing here is atomic; it is eventual with bounded lag (option 4)."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements: a hot-key-safe cache for a social feed",
+   "prompt": "<p>A feed service caches per-post counters and post bodies in a memcached-like tier in front of a sharded SQL database. Some posts go viral. State the requirements and the consistency bound you will promise.</p>",
+   "hints": [
+    "How stale may a like count be? An edited post body?",
+    "What is the hottest single key rate?",
+    "Who writes to the database?"
+   ],
+   "reference": "<p>Functional: read post body and counters; edits and likes write to SQL. Non-functional: 2 million reads/s total; a single viral post up to 200,000 reads/s; post edits visible within 2 s; counters may lag 10 s; the database tolerates at most about 5,000 reads/s per shard. Writers: the feed service, a moderation tool and a backfill job, so invalidation cannot live only in the feed service. Promise: eventual consistency with bounded staleness (2 s for bodies), and the user who edits sees their own edit immediately (read-your-writes).</p>",
+   "rubric": [
+    "states per-field staleness bounds",
+    "quantifies the hottest key",
+    "states the database's safe read rate",
+    "notices multiple writers",
+    "includes read-your-writes for the editor"
+   ]
+  },
+  {
+   "title": "Capacity estimate: what a stampede costs",
+   "prompt": "<p>Estimate the database load when a viral key expires with no protection, and with leases. Show the arithmetic.</p>",
+   "hints": [
+    "Misses during the fill window = rate x fill time.",
+    "With leases, how many fills per 10 s?"
+   ],
+   "reference": "<p>Fill time 20 ms at normal load. Unprotected: 200,000/s x 0.02 s = 4,000 database reads for one row, above the shard's 5,000/s budget once you add normal traffic, and the queueing raises fill time, so the next window is worse. With leases: 1 database read per key per fill; the other 3,999 callers wait about 10 to 20 ms and retry. With stale-serving: 0 extra latency for them. Bodies: TTL 60 s with jitter of plus or minus 10% means each hot key refills about once a minute: negligible.</p>",
+   "rubric": [
+    "computes misses during the fill window",
+    "compares with the database budget",
+    "explains the feedback loop",
+    "shows the protected rate"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the cache operations and what is stored per key to support leases and early expiry.</p>",
+   "hints": [
+    "What does a miss return?",
+    "What does XFetch need besides the value?"
+   ],
+   "reference": "<p><code>get(key) -&gt; HIT(value, expiry, delta) | MISS(token) | HOT_MISS | STALE(value)</code>; <code>set(key, value, token, ttl, delta)</code> succeeds only with the current token; <code>delete(key)</code> invalidates the value and any token and may keep the old value briefly for stale reads. Per key: value, expiry, delta (last fill duration in ms), current lease token and its issue time. Rejected: a separate lock key per item in the cache, because it doubles round trips and needs its own expiry handling.</p>",
+   "rubric": [
+    "miss returns a token",
+    "set requires the token",
+    "delete invalidates the token",
+    "stores delta for early refresh"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Draw the read path, write path and invalidation path.</p>",
+   "hints": [
+    "Where do deletes come from?",
+    "What about the editor's own read?"
+   ],
+   "reference": "<p>Read: app to the cache client (consistent hashing over cache nodes) to get; on MISS(token) read the database primary for recently written keys, otherwise a replica, then set with the token. Write: app commits to SQL. Invalidation: a CDC tailer on each shard's binlog sends deletes to every cache cluster, batched, at-least-once. Read-your-writes: after an edit the app sets a short-lived marker (in the user's session or the cache) so that user's reads bypass the cache, or go to the primary, for a few seconds. Very hot keys: also cached in-process for 1 s.</p>",
+   "rubric": [
+    "read path uses the lease token",
+    "invalidation comes from the database log",
+    "handles read-your-writes for the writer",
+    "has a plan for the very hottest keys"
+   ]
+  },
+  {
+   "title": "Deep dive: why leases close the stale-set race",
+   "prompt": "<p>Walk through the reader/writer interleaving with leases and show where the stale value is rejected. Then explain what leases do not fix.</p>",
+   "hints": [
+    "What does delete do to the token?",
+    "What about replica lag?"
+   ],
+   "reference": "<p>Reader misses, gets T1, reads x = 1. Writer commits x = 2; the CDC delete arrives and invalidates T1. Reader's set(x, 1, T1) is rejected. The next reader gets T2 and reads x = 2. Not fixed: if the reader read from a lagging replica after the delete (it got T2 after the delete and still read 1 from the replica), the set with T2 succeeds. You need to read from the primary for fills shortly after a write, or attach the commit position to the delete and require the fill's read position to be at least that.</p>",
+   "rubric": [
+    "shows the token invalidated by delete",
+    "shows the stale set rejected",
+    "identifies replica lag as a remaining hole",
+    "proposes a fix for the replica-lag case"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>Cover: the lease holder crashes; the CDC tailer stops; a cache node dies under a viral key; the database is slow.</p>",
+   "hints": [
+    "How long do waiters wait?",
+    "What do you serve if nothing can be filled?"
+   ],
+   "reference": "<p>Lease holder crashes: after the lease window (10 s) the next miss gets a new token; waiters should time out sooner and fall back to a stale value or an error, not wait 10 s. Tailer stops: deletes queue up in the log; alert on lag; TTL caps the damage; on resume it replays from its checkpoint. Cache node dies: keys move to another node cold; leases on the new node protect the database; the hottest keys should also be in L1 or replicated. Database slow: serve stale (stale-if-error), shed load with a concurrency limit on fills, and use XFetch so hot keys refresh before they expire rather than during a spike.</p>",
+   "rubric": [
+    "handles crashed lease holder with a timeout",
+    "uses TTL as backstop when invalidation stops",
+    "protects the database when a cache node dies",
+    "serves stale or sheds load when the database is slow"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why does Facebook delete keys on write instead of updating them in the cache?",
+   "rubric": [
+    "deletes are idempotent",
+    "updates from concurrent writers can be reordered",
+    "a delete followed by a lease-protected fill is safe",
+    "avoids computing derived values in the write path"
+   ],
+   "model": "<p>Two updates can arrive in either order and leave the older one; two deletes in any order give the same result, so they can be retried and broadcast at-least-once. After a delete, the next reader fills from the database under a lease, which rejects old fills. Updating would also force the writer to compute every cached form of the data.</p>"
+  },
+  {
+   "q": "What breaks if the lease window is 10 s but database reads take 15 s under load?",
+   "rubric": [
+    "the lease expires before the fill",
+    "a second client gets a new token and also reads",
+    "the first client's set is rejected",
+    "the stampede protection degrades during overload"
+   ],
+   "model": "<p>The lease runs out while the first filler is still reading, so the next miss gets a new token and issues another database read, and the first set is rejected. Under exactly the overload you were protecting against, fills multiply. Size the lease window above the worst fill time, or let the holder extend it, and cap concurrent fills on the database side.</p>"
+  },
+  {
+   "q": "When would you choose serve-stale over waiting for the fill?",
+   "rubric": [
+    "when bounded staleness is acceptable for the data",
+    "when tail latency matters more than freshness",
+    "when the backend is failing (stale-if-error)",
+    "not for data where stale values cause harm such as permissions or balances"
+   ],
+   "model": "<p>When the product tolerates slightly old data, like counters or post bodies, serving stale keeps latency flat and the database calm, and keeps the site up when the database is down. Do not do it for permission checks, balances or anything where a stale answer is a correctness or security bug; there, wait or fail.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Implement a single-node version of memcache leases and the XFetch early-expiry test. <code>LeaseCache.get</code> hands out one token per key per lease interval and tells other missers to wait; <code>set</code> succeeds only with the current token; <code>delete</code> invalidates outstanding tokens so the stale-set race from step 2 is rejected. The clock is injected so the tests are deterministic. Needs Java 21.</p>",
+  "filename": "StampedeLab.java",
+  "run": "java StampedeLab.java",
+  "starter": "import java.util.*;\nimport java.util.function.LongSupplier;\n\npublic class StampedeLab {\n    public static void main(String[] args) {\n        int failed = 0;\n        failed += t(\"first miss gets a lease, a second miss is told to wait\", () -> {\n            Clock c = new Clock();\n            LeaseCache lc = new LeaseCache(c, 10_000);\n            Result a = lc.get(\"k\"), b = lc.get(\"k\");\n            return a.kind == Kind.MISS_WITH_LEASE && a.token > 0 && b.kind == Kind.HOT_MISS;\n        });\n        failed += t(\"set with the lease fills the cache and clears the lease\", () -> {\n            Clock c = new Clock();\n            LeaseCache lc = new LeaseCache(c, 10_000);\n            Result a = lc.get(\"k\");\n            boolean ok = lc.set(\"k\", \"v1\", a.token);\n            Result h = lc.get(\"k\");\n            return ok && h.kind == Kind.HIT && h.value.equals(\"v1\");\n        });\n        failed += t(\"delete between lease and set rejects the stale set\", () -> {\n            Clock c = new Clock();\n            LeaseCache lc = new LeaseCache(c, 10_000);\n            Result reader = lc.get(\"k\");          // reader misses, reads OLD value from the DB\n            lc.delete(\"k\");                        // writer commits NEW value, then deletes the key\n            boolean stale = lc.set(\"k\", \"old\", reader.token);\n            Result next = lc.get(\"k\");\n            return !stale && next.kind == Kind.MISS_WITH_LEASE && next.token != reader.token;\n        });\n        failed += t(\"a made-up or reused token is rejected\", () -> {\n            Clock c = new Clock();\n            LeaseCache lc = new LeaseCache(c, 10_000);\n            Result a = lc.get(\"k\");\n            boolean wrong = lc.set(\"k\", \"x\", a.token + 999);\n            boolean first = lc.set(\"k\", \"v\", a.token);\n            boolean reuse = lc.set(\"k\", \"w\", a.token);\n            return !wrong && first && !reuse && lc.get(\"k\").value.equals(\"v\");\n        });\n        failed += t(\"set without ever getting a lease is rejected\", () -> {\n            LeaseCache lc = new LeaseCache(new Clock(), 10_000);\n            return !lc.set(\"nolease\", \"v\", 1) && lc.get(\"nolease\").kind == Kind.MISS_WITH_LEASE;\n        });\n        failed += t(\"lease holder dies: a new lease is issued after the interval\", () -> {\n            Clock c = new Clock();\n            LeaseCache lc = new LeaseCache(c, 10_000);\n            Result a = lc.get(\"k\");\n            c.now += 9_999;\n            Result wait = lc.get(\"k\");\n            c.now += 1;\n            Result b = lc.get(\"k\");\n            boolean oldSet = lc.set(\"k\", \"late\", a.token);\n            boolean newSet = lc.set(\"k\", \"fresh\", b.token);\n            return wait.kind == Kind.HOT_MISS && b.kind == Kind.MISS_WITH_LEASE && !oldSet && newSet\n                && lc.get(\"k\").value.equals(\"fresh\");\n        });\n        failed += t(\"delete of a missing key is harmless\", () -> {\n            LeaseCache lc = new LeaseCache(new Clock(), 10_000);\n            lc.delete(\"ghost\"); lc.delete(\"ghost\");\n            return lc.get(\"ghost\").kind == Kind.MISS_WITH_LEASE;\n        });\n        failed += t(\"1000 simultaneous misses on one hot key cause one database read\", () -> {\n            Clock c = new Clock();\n            LeaseCache lc = new LeaseCache(c, 10_000);\n            int dbReads = 0; long token = 0;\n            for (int i = 0; i < 1000; i++) {\n                Result r = lc.get(\"hot\");\n                if (r.kind == Kind.MISS_WITH_LEASE) { dbReads++; token = r.token; }\n            }\n            lc.set(\"hot\", \"v\", token);\n            int hits = 0;\n            for (int i = 0; i < 1000; i++) if (lc.get(\"hot\").kind == Kind.HIT) hits++;\n            return dbReads == 1 && hits == 1000;\n        });\n        failed += t(\"leases are per key (large)\", () -> {\n            LeaseCache lc = new LeaseCache(new Clock(), 10_000);\n            Set<Long> tokens = new HashSet<>();\n            for (int i = 0; i < 20_000; i++) {\n                Result r = lc.get(\"k\" + i);\n                if (r.kind != Kind.MISS_WITH_LEASE) return false;\n                tokens.add(r.token);\n            }\n            for (int i = 0; i < 20_000; i++) if (lc.get(\"k\" + i).kind != Kind.HOT_MISS) return false;\n            return tokens.size() == 20_000;\n        });\n        failed += t(\"xfetch: rand = 1 never recomputes early\", () ->\n            !XFetch.shouldRecompute(999, 1000, 50, 1.0, 1.0) && XFetch.shouldRecompute(1000, 1000, 50, 1.0, 1.0));\n        failed += t(\"xfetch: small rand recomputes early, scaled by delta\", () ->\n            // -50 * ln(0.1) = 115.1 ms early; -5 * ln(0.1) = 11.5 ms early\n            XFetch.shouldRecompute(890, 1000, 50, 1.0, 0.1) && !XFetch.shouldRecompute(880, 1000, 50, 1.0, 0.1)\n            && !XFetch.shouldRecompute(980, 1000, 5, 1.0, 0.1));\n        failed += t(\"xfetch: larger beta means earlier, delta 0 means never early\", () ->\n            XFetch.shouldRecompute(800, 1000, 50, 2.0, 0.1) && !XFetch.shouldRecompute(800, 1000, 50, 1.0, 0.1)\n            && !XFetch.shouldRecompute(999, 1000, 0, 5.0, 0.0001));\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static class Clock implements LongSupplier { long now = 0; public long getAsLong() { return now; } }\n\n    interface Case { boolean run(); }\n\n    static int t(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n}\n\nenum Kind { HIT, MISS_WITH_LEASE, HOT_MISS }\n\nfinal class Result {\n    final Kind kind; final String value; final long token;\n    Result(Kind kind, String value, long token) { this.kind = kind; this.value = value; this.token = token; }\n}\n\n// Facebook-style memcache leases (NSDI 2013), simplified to one node:\n//  - get on a miss hands out a lease token, at most one per key per leaseIntervalMs;\n//    other misses in that interval get HOT_MISS (wait and retry) instead of hitting the DB.\n//    Once the interval has passed with no set, the next miss gets a NEW token (old one is dead).\n//  - set succeeds only with the key's current token (the most recent one issued and not yet\n//    used or invalidated), and consumes it.\n//  - delete removes the value and invalidates any outstanding lease, so a reader holding an\n//    old value from before the write cannot install it.\n// Tokens must be unique and positive. Use the injected clock, never System.currentTimeMillis().\nclass LeaseCache {\n    private final LongSupplier clock;\n    private final long leaseIntervalMs;\n\n    LeaseCache(LongSupplier clock, long leaseIntervalMs) { this.clock = clock; this.leaseIntervalMs = leaseIntervalMs; }\n\n    Result get(String key) { throw new UnsupportedOperationException(\"TODO\"); }\n    boolean set(String key, String value, long token) { throw new UnsupportedOperationException(\"TODO\"); }\n    void delete(String key) { throw new UnsupportedOperationException(\"TODO\"); }\n}\n\n// Probabilistic early expiration (Vattani, Chierichetti, Lowenstein, VLDB 2015).\n// Recompute when now - delta * beta * ln(rand) >= expiry, with rand in (0, 1].\n// delta = how long the recomputation takes; beta > 1 favours earlier recomputation.\nclass XFetch {\n    static boolean shouldRecompute(long now, long expiry, long deltaMs, double beta, double rand) {\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.LongSupplier;\n\npublic class StampedeLab {\n    public static void main(String[] args) {\n        int failed = 0;\n        failed += t(\"first miss gets a lease, a second miss is told to wait\", () -> {\n            Clock c = new Clock();\n            LeaseCache lc = new LeaseCache(c, 10_000);\n            Result a = lc.get(\"k\"), b = lc.get(\"k\");\n            return a.kind == Kind.MISS_WITH_LEASE && a.token > 0 && b.kind == Kind.HOT_MISS;\n        });\n        failed += t(\"set with the lease fills the cache and clears the lease\", () -> {\n            Clock c = new Clock();\n            LeaseCache lc = new LeaseCache(c, 10_000);\n            Result a = lc.get(\"k\");\n            boolean ok = lc.set(\"k\", \"v1\", a.token);\n            Result h = lc.get(\"k\");\n            return ok && h.kind == Kind.HIT && h.value.equals(\"v1\");\n        });\n        failed += t(\"delete between lease and set rejects the stale set\", () -> {\n            Clock c = new Clock();\n            LeaseCache lc = new LeaseCache(c, 10_000);\n            Result reader = lc.get(\"k\");          // reader misses, reads OLD value from the DB\n            lc.delete(\"k\");                        // writer commits NEW value, then deletes the key\n            boolean stale = lc.set(\"k\", \"old\", reader.token);\n            Result next = lc.get(\"k\");\n            return !stale && next.kind == Kind.MISS_WITH_LEASE && next.token != reader.token;\n        });\n        failed += t(\"a made-up or reused token is rejected\", () -> {\n            Clock c = new Clock();\n            LeaseCache lc = new LeaseCache(c, 10_000);\n            Result a = lc.get(\"k\");\n            boolean wrong = lc.set(\"k\", \"x\", a.token + 999);\n            boolean first = lc.set(\"k\", \"v\", a.token);\n            boolean reuse = lc.set(\"k\", \"w\", a.token);\n            return !wrong && first && !reuse && lc.get(\"k\").value.equals(\"v\");\n        });\n        failed += t(\"set without ever getting a lease is rejected\", () -> {\n            LeaseCache lc = new LeaseCache(new Clock(), 10_000);\n            return !lc.set(\"nolease\", \"v\", 1) && lc.get(\"nolease\").kind == Kind.MISS_WITH_LEASE;\n        });\n        failed += t(\"lease holder dies: a new lease is issued after the interval\", () -> {\n            Clock c = new Clock();\n            LeaseCache lc = new LeaseCache(c, 10_000);\n            Result a = lc.get(\"k\");\n            c.now += 9_999;\n            Result wait = lc.get(\"k\");\n            c.now += 1;\n            Result b = lc.get(\"k\");\n            boolean oldSet = lc.set(\"k\", \"late\", a.token);\n            boolean newSet = lc.set(\"k\", \"fresh\", b.token);\n            return wait.kind == Kind.HOT_MISS && b.kind == Kind.MISS_WITH_LEASE && !oldSet && newSet\n                && lc.get(\"k\").value.equals(\"fresh\");\n        });\n        failed += t(\"delete of a missing key is harmless\", () -> {\n            LeaseCache lc = new LeaseCache(new Clock(), 10_000);\n            lc.delete(\"ghost\"); lc.delete(\"ghost\");\n            return lc.get(\"ghost\").kind == Kind.MISS_WITH_LEASE;\n        });\n        failed += t(\"1000 simultaneous misses on one hot key cause one database read\", () -> {\n            Clock c = new Clock();\n            LeaseCache lc = new LeaseCache(c, 10_000);\n            int dbReads = 0; long token = 0;\n            for (int i = 0; i < 1000; i++) {\n                Result r = lc.get(\"hot\");\n                if (r.kind == Kind.MISS_WITH_LEASE) { dbReads++; token = r.token; }\n            }\n            lc.set(\"hot\", \"v\", token);\n            int hits = 0;\n            for (int i = 0; i < 1000; i++) if (lc.get(\"hot\").kind == Kind.HIT) hits++;\n            return dbReads == 1 && hits == 1000;\n        });\n        failed += t(\"leases are per key (large)\", () -> {\n            LeaseCache lc = new LeaseCache(new Clock(), 10_000);\n            Set<Long> tokens = new HashSet<>();\n            for (int i = 0; i < 20_000; i++) {\n                Result r = lc.get(\"k\" + i);\n                if (r.kind != Kind.MISS_WITH_LEASE) return false;\n                tokens.add(r.token);\n            }\n            for (int i = 0; i < 20_000; i++) if (lc.get(\"k\" + i).kind != Kind.HOT_MISS) return false;\n            return tokens.size() == 20_000;\n        });\n        failed += t(\"xfetch: rand = 1 never recomputes early\", () ->\n            !XFetch.shouldRecompute(999, 1000, 50, 1.0, 1.0) && XFetch.shouldRecompute(1000, 1000, 50, 1.0, 1.0));\n        failed += t(\"xfetch: small rand recomputes early, scaled by delta\", () ->\n            // -50 * ln(0.1) = 115.1 ms early; -5 * ln(0.1) = 11.5 ms early\n            XFetch.shouldRecompute(890, 1000, 50, 1.0, 0.1) && !XFetch.shouldRecompute(880, 1000, 50, 1.0, 0.1)\n            && !XFetch.shouldRecompute(980, 1000, 5, 1.0, 0.1));\n        failed += t(\"xfetch: larger beta means earlier, delta 0 means never early\", () ->\n            XFetch.shouldRecompute(800, 1000, 50, 2.0, 0.1) && !XFetch.shouldRecompute(800, 1000, 50, 1.0, 0.1)\n            && !XFetch.shouldRecompute(999, 1000, 0, 5.0, 0.0001));\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static class Clock implements LongSupplier { long now = 0; public long getAsLong() { return now; } }\n\n    interface Case { boolean run(); }\n\n    static int t(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n}\n\nenum Kind { HIT, MISS_WITH_LEASE, HOT_MISS }\n\nfinal class Result {\n    final Kind kind; final String value; final long token;\n    Result(Kind kind, String value, long token) { this.kind = kind; this.value = value; this.token = token; }\n}\n\n// Facebook-style memcache leases (NSDI 2013), simplified to one node:\n//  - get on a miss hands out a lease token, at most one per key per leaseIntervalMs;\n//    other misses in that interval get HOT_MISS (wait and retry) instead of hitting the DB.\n//  - set succeeds only with the key's current token (the most recent one issued and not yet used or invalidated), and consumes it.\n//  - delete removes the value and invalidates any outstanding lease, so a reader holding an\n//    old value from before the write cannot install it.\nclass LeaseCache {\n    private final LongSupplier clock;\n    private final long leaseIntervalMs;\n    private final Map<String, String> values = new HashMap<>();\n    private final Map<String, long[]> leases = new HashMap<>(); // key -> {token, issuedAt}\n    private long nextToken = 1;\n\n    LeaseCache(LongSupplier clock, long leaseIntervalMs) { this.clock = clock; this.leaseIntervalMs = leaseIntervalMs; }\n\n    Result get(String key) {\n        String v = values.get(key);\n        if (v != null) return new Result(Kind.HIT, v, 0);\n        long now = clock.getAsLong();\n        long[] lease = leases.get(key);\n        if (lease != null && now - lease[1] < leaseIntervalMs) return new Result(Kind.HOT_MISS, null, 0);\n        long token = nextToken++;\n        leases.put(key, new long[]{token, now});\n        return new Result(Kind.MISS_WITH_LEASE, null, token);\n    }\n\n    boolean set(String key, String value, long token) {\n        long[] lease = leases.get(key);\n        if (lease == null || lease[0] != token) return false;\n        leases.remove(key);\n        values.put(key, value);\n        return true;\n    }\n\n    void delete(String key) {\n        values.remove(key);\n        leases.remove(key);\n    }\n}\n\n// Probabilistic early expiration (Vattani, Chierichetti, Lowenstein, VLDB 2015).\n// Recompute when now - delta * beta * ln(rand) >= expiry, with rand in (0, 1].\n// delta = how long the recomputation takes; beta > 1 favours earlier recomputation.\nclass XFetch {\n    static boolean shouldRecompute(long now, long expiry, long deltaMs, double beta, double rand) {\n        return now - deltaMs * beta * Math.log(rand) >= expiry;\n    }\n}\n",
+  "rubric": [
+   "at most one lease per key per interval",
+   "delete invalidates the outstanding lease",
+   "set consumes the token so it cannot be reused",
+   "a new token is issued after the interval and replaces the old one",
+   "XFetch formula uses delta, beta and ln(rand)"
+  ]
+ },
+ "test": [
+  {
+   "q": "What is the worst-case staleness of a cache that only uses TTL = 30 s, with no invalidation?",
+   "options": [
+    "0 s",
+    "15 s",
+    "30 s",
+    "Unbounded"
+   ],
+   "answer": 2,
+   "why": "A value filled just before a write can be served until its TTL runs out: 30 s."
+  },
+  {
+   "q": "Reader misses and reads x = 1. Writer writes x = 2 and deletes x. Reader sets x = 1. With plain cache-aside, what does the cache hold?",
+   "options": [
+    "Nothing",
+    "2",
+    "1, until TTL",
+    "1, until the next read"
+   ],
+   "answer": 2,
+   "why": "The reader's set arrives after the delete and installs the old value, which stays until it expires."
+  },
+  {
+   "q": "A key gets 10,000 reads/s and the fill takes 30 ms. About how many database reads happen when it expires, without protection?",
+   "options": [
+    "1",
+    "30",
+    "300",
+    "10,000"
+   ],
+   "answer": 2,
+   "why": "10,000 x 0.03 = 300 requests arrive during the fill window, and each misses and reads the database."
+  },
+  {
+   "q": "Which mechanisms reduce database reads after a hot key expires?",
+   "options": [
+    "Leases issued by the cache",
+    "Request coalescing such as singleflight",
+    "Probabilistic early expiration",
+    "Removing TTL jitter"
+   ],
+   "answer": [
+    0,
+    1,
+    2
+   ],
+   "why": "Leases and coalescing limit concurrent fills; early expiration refreshes before the mass miss. Removing jitter makes expiry more synchronized, which is worse."
+  },
+  {
+   "q": "XFetch: expiry 1000 ms, delta 100 ms, beta 1, rand 0.5 (ln 0.5 = -0.693). From what time does this reader recompute?",
+   "options": [
+    "now >= 1000",
+    "now >= 930.7",
+    "now >= 900",
+    "now >= 1069.3"
+   ],
+   "answer": 1,
+   "why": "Recompute when now + 100 x 0.693 >= 1000, so now >= 930.7."
+  },
+  {
+   "q": "In memcache leases, what does delete do to an outstanding token?",
+   "options": [
+    "Nothing",
+    "Extends it",
+    "Invalidates it, so a set with it fails",
+    "Converts it to a stale read"
+   ],
+   "answer": 2,
+   "why": "That is how leases reject fills that started before the write."
+  },
+  {
+   "q": "Why can a CDC-driven delete still leave stale data when fills read from replicas?",
+   "options": [
+    "CDC reorders deletes",
+    "The delete can arrive before the replica has applied the write, so a new fill reads the old value",
+    "Replicas reject reads during replication",
+    "CDC deletes are not idempotent"
+   ],
+   "answer": 1,
+   "why": "The delete reflects the primary's commit; a lagging replica can still serve the old row to the next filler."
+  },
+  {
+   "q": "Which HTTP Cache-Control extension lets a cache return an expired response while it refetches in the background?",
+   "options": [
+    "no-cache",
+    "must-revalidate",
+    "stale-while-revalidate",
+    "s-maxage"
+   ],
+   "answer": 2,
+   "why": "stale-while-revalidate (RFC 5861) allows serving stale for a window while revalidating asynchronously."
+  },
+  {
+   "q": "Which statements are true of a distributed lock (SET NX PX) used to coalesce fills?",
+   "options": [
+    "The lock needs an expiry so a crashed holder does not block forever",
+    "It costs extra round trips compared with leases built into the cache",
+    "It removes the stale-set race by itself",
+    "Waiters need a policy: sleep and retry, or serve stale"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Expiry, extra round trips and a waiter policy are all real. A lock only serializes fills; a delete that lands between the holder's read and its set still lets the old value in, unless the delete also invalidates the lock or a version is checked."
+  }
+ ],
+ "recall": [
+  {
+   "q": "The two problems leases solve?",
+   "a": "<p>Stale sets (a fill from before a write landing after its delete) and thundering herds (many concurrent misses on one key).</p>"
+  },
+  {
+   "q": "How does a lease stop a stale set?",
+   "a": "<p>The delete invalidates the token issued on the miss, so the late set with that token is rejected.</p>"
+  },
+  {
+   "q": "How does a lease stop a herd?",
+   "a": "<p>The cache issues at most one token per key per interval (10 s at Facebook); others wait and retry or take a stale value.</p>"
+  },
+  {
+   "q": "XFetch condition?",
+   "a": "<p><code>now - delta * beta * ln(rand) &gt;= expiry</code>; slow fills and larger beta refresh earlier.</p>"
+  },
+  {
+   "q": "Why add jitter to TTLs?",
+   "a": "<p>Keys filled together expire together; jitter spreads their misses.</p>"
+  },
+  {
+   "q": "Limit of in-process singleflight?",
+   "a": "<p>It deduplicates per process: N servers still send up to N fills.</p>"
+  },
+  {
+   "q": "Why drive invalidation from the database log?",
+   "a": "<p>It sees every committed write from every writer, in order, and is resumable; deletes are idempotent so at-least-once is fine.</p>"
+  }
+ ]
+}

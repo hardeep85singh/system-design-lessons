@@ -1,0 +1,549 @@
+{
+ "id": "sd-indexing-btree-vs-lsm-v1",
+ "title": "Storage engines: B+trees vs LSM trees and the three amplifications",
+ "kind": "system-design",
+ "level": "medium",
+ "category": "02-data-and-storage",
+ "minutes": 70,
+ "learner": "Cloud engineer (MapR team, strong in distributed systems, OS and file systems, codes Java) preparing for L5/SD3 and building deep knowledge; angle: what InnoDB, Postgres, RocksDB, Cassandra and Bigtable do on disk, and how write, read and space amplification drive engine choice and SSD sizing.",
+ "why": "<p>Every database sits on a storage engine, and the engine decides what is cheap. A B+tree updates pages in place: point reads and range scans are fast and predictable, but each small random write dirties a whole page. An LSM tree turns every write into a sequential append and sorts later in the background: writes are cheap and compress well, but reads may check several files and compaction rewrites data many times.</p><p>Interviewers ask \"why Cassandra for this write-heavy table?\" or \"why is your SSD wearing out?\". The answer is amplification: how many bytes the device writes per byte you write, how many places a read must look, and how much disk holds dead data.</p>",
+ "analogy": "<p>A B+tree is a filing cabinet with labelled folders: to change a sheet you find its folder and replace the sheet where it is. An LSM tree is an inbox tray: new sheets go on top, and every evening someone merges the tray into sorted binders, throwing away superseded sheets. Finding a sheet means checking the tray, then each binder from newest to oldest.</p><p>Where it breaks: a clerk replacing one sheet does not have to rewrite the entire folder, but a disk does rewrite a whole page; and the evening merge is not free: if the tray fills faster than merging keeps up, the office stops accepting mail (a write stall).</p>",
+ "steps": [
+  {
+   "title": "The problem: finding a key on a block device",
+   "body": "<p>Storage is read and written in blocks: 4 KB sectors or pages on SSDs and file systems, with SSDs erasing much larger blocks internally. A hard disk pays about 5 to 10 ms per random seek but streams sequentially at hundreds of MB/s. An NVMe SSD handles random 4 KB reads in tens of microseconds, but its flash translation layer turns small random overwrites into extra internal writes and wear.</p><p>The simplest store is an append-only log: writes are fast sequential appends, but finding a key means scanning the file. Add an in-memory hash map from key to file offset (Bitcask, Riak's engine, does this) and point reads become one seek. Two problems remain: every key must fit in RAM, and you cannot answer range queries because hashing destroys order. Old versions also pile up, so you need background merging.</p><p>Both real answers keep keys <b>sorted on disk</b>: the B+tree sorts in place; the LSM tree sorts in batches.</p>",
+   "check": {
+    "q": "An append-only data file plus an in-memory hash map from key to file offset (Bitcask style). Which statements are true?",
+    "options": [
+     "Writes are sequential appends, which suit both HDDs and SSDs",
+     "A range query such as all keys between \"a\" and \"b\" is efficient",
+     "Every key must fit in RAM",
+     "Each point read requires scanning the whole file",
+     "Old values never need to be cleaned up"
+    ],
+    "answer": [
+     0,
+     2
+    ],
+    "why": "Appends are sequential, and the hash map holding every key is the design's memory limit. Hashing loses order, so ranges need a full scan. Point reads use the stored offset: one seek, no scan. Overwritten values stay in the file until a merge rewrites live data, so cleanup is required."
+   }
+  },
+  {
+   "title": "B+tree: sorted pages, updated in place",
+   "body": "<p>A B+tree stores fixed-size pages (InnoDB 16 KB, PostgreSQL 8 KB). Internal pages hold separator keys and child page numbers; leaf pages hold the keys (and rows or row pointers) and are linked left to right for range scans. With a page holding hundreds of entries, the <b>fan-out</b> is hundreds to a thousand, so a billion keys need only 3 to 4 levels. The upper levels are small and stay in the buffer pool, so a point lookup is usually <b>one</b> disk read for the leaf.</p><p>Writes: find the leaf, modify it in the buffer pool, and append a record to the write-ahead log (WAL) first so a crash can redo the change. The dirty page is written back later at a checkpoint. A full leaf <b>splits</b> into two half-full pages and adds a separator to the parent. Random inserts therefore leave pages about two-thirds full on average.</p><p>Cost: updating a 100-byte row eventually writes a whole 16 KB page, plus WAL. A partial page write on power loss (a torn page) would corrupt the tree, so InnoDB writes pages to a doublewrite buffer first and PostgreSQL logs a full page image the first time a page changes after a checkpoint (full_page_writes).</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart TD\n R[\"root page: 40 | 80\"] --> I1[\"internal: 10 | 20 | 30\"]\n R --> I2[\"internal: 50 | 60 | 70\"]\n R --> I3[\"internal: 90 | 95\"]\n I1 --> L1[\"leaf: 1..9\"]\n I1 --> L2[\"leaf: 10..19\"]\n I2 --> L3[\"leaf: 50..59\"]\n I3 --> L4[\"leaf: 90..94\"]\n L1 -. \"next leaf\" .-> L2\n L2 -. \"next leaf\" .-> L3\n L3 -. \"next leaf\" .-> L4"
+   },
+   "check": {
+    "q": "A table has 1 billion rows in a B+tree with 16 KB pages and a fan-out of about 1,000. Which statements are true?",
+    "options": [
+     "The tree is about 3 levels deep",
+     "With the upper levels cached, a point lookup costs about one disk read",
+     "Changing one 100-byte row eventually rewrites a whole 16 KB page, plus a WAL record",
+     "Leaves are not ordered, so a range scan needs an extra sort",
+     "Inserting random keys never splits pages"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "1,000^3 = 10^9, so about 3 levels; root and internal pages are hot in memory, leaving one leaf read. Page-granular writes are the B+tree's write amplification. Leaves are sorted and linked, which is why range scans are cheap. Random inserts fill leaves anywhere and cause splits all over the tree."
+   }
+  },
+  {
+   "title": "LSM tree: buffer, flush, merge",
+   "body": "<p>The log-structured merge tree (O'Neil et al., 1996; Bigtable, LevelDB, RocksDB, Cassandra, HBase) never updates on disk in place.</p><ul><li><b>Write</b>: append to the WAL for durability, insert into the <b>memtable</b> (a sorted in-memory structure, often a skip list). Done: no disk read.</li><li><b>Flush</b>: when the memtable reaches its size (tens of MB) it becomes immutable and is written out sequentially as an <b>SSTable</b>: sorted data blocks, a block index and a <b>bloom filter</b>.</li><li><b>Delete</b>: write a <b>tombstone</b>. Older SSTables are immutable and may still hold the key; the tombstone shadows them until compaction discards both.</li><li><b>Read</b>: memtable, then SSTables newest to oldest. For each table: is the key inside its min/max range? Does the bloom filter say \"maybe\"? Only then read the index and one data block. The first version found wins.</li><li><b>Compaction</b>: merge SSTables in sorted order (a k-way merge), keep only the newest version of each key, drop tombstones when no older data can hold the key.</li></ul><p>The trace below follows one <code>get(k)</code>.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "memtable",
+       "sst-9 (L0)",
+       "sst-8 (L0)",
+       "sst-5 (L1)",
+       "sst-2 (L2)"
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "look": 0
+      },
+      "state": "get(k): check memtable\nprobed SSTables: 0",
+      "note": "In memory, no I/O. k is not there."
+     },
+     {
+      "cells": [
+       "memtable",
+       "sst-9 (L0)",
+       "sst-8 (L0)",
+       "sst-5 (L1)",
+       "sst-2 (L2)"
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "look": 1
+      },
+      "state": "sst-9: k in [min,max]? yes\nbloom: definitely not",
+      "note": "The bloom filter rules sst-9 out without touching its data blocks."
+     },
+     {
+      "cells": [
+       "memtable",
+       "sst-9 (L0)",
+       "sst-8 (L0)",
+       "sst-5 (L1)",
+       "sst-2 (L2)"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "look": 2
+      },
+      "state": "sst-8: bloom says maybe\nread index + 1 data block: not found\nprobed SSTables: 1",
+      "note": "A bloom filter false positive: one wasted block read. With 10 bits per key this happens about 1% of the time."
+     },
+     {
+      "cells": [
+       "memtable",
+       "sst-9 (L0)",
+       "sst-8 (L0)",
+       "sst-5 (L1)",
+       "sst-2 (L2)"
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "look": 3
+      },
+      "state": "sst-5: k outside [min,max]\nskip",
+      "note": "Range metadata is in memory, so excluding this table costs nothing."
+     },
+     {
+      "cells": [
+       "memtable",
+       "sst-9 (L0)",
+       "sst-8 (L0)",
+       "sst-5 (L1)",
+       "sst-2 (L2)"
+      ],
+      "hot": [
+       4
+      ],
+      "pointers": {
+       "look": 4
+      },
+      "state": "sst-2: bloom maybe, read block: FOUND v1\nprobed SSTables: 2",
+      "note": "The newest version found wins. Read amplification for this get: 2 block reads, plus in-memory checks."
+     }
+    ]
+   },
+   "check": {
+    "q": "Why does an LSM tree write a tombstone on delete instead of removing the key?",
+    "options": [
+     "Older SSTables are immutable and may still contain the key; the tombstone shadows them until compaction drops both",
+     "A tombstone write is cheaper than a normal put",
+     "Tombstones are only needed when bloom filters are disabled",
+     "The memtable data structure cannot remove entries",
+     "Tombstones are removed at the next memtable flush"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "Only the first is right. A tombstone costs about the same as a put. Bloom filters answer \"might this table hold the key\", not \"is it deleted\", so they cannot replace tombstones. A skip list can remove entries, but the problem is the older immutable files on disk. A flush writes the tombstone into a new SSTable; it disappears only when compaction has merged it with every older file that could hold the key."
+   }
+  },
+  {
+   "title": "Compaction strategies and the three amplifications",
+   "body": "<p>Measure an engine with three ratios (the RUM conjecture says you cannot minimise all three at once):</p><ul><li><b>Write amplification</b> = bytes written to the device / bytes written by the user.</li><li><b>Read amplification</b> = I/Os (or files checked) per query.</li><li><b>Space amplification</b> = bytes on disk / bytes of live data.</li></ul><p><b>Size-tiered</b> (Cassandra STCS, the classic default): when about 4 SSTables of similar size exist, merge them into one bigger table. Each byte is rewritten about once per tier, so write amplification is low. But a key can live in many tables (more read amplification), and a big merge temporarily needs space for inputs and output (space amplification up to about 2x).</p><p><b>Leveled</b> (LevelDB, RocksDB default, Cassandra LCS): L0 holds freshly flushed, overlapping files; each level below is one sorted run split into non-overlapping files and is about 10x bigger than the level above. Compaction picks a file from level n and merges it into the overlapping files of level n+1. A key appears at most once per level, so a point read checks at most one file per level, and space amplification is about 1.1x. The price: each byte is rewritten as it moves down, typically giving write amplification in the tens.</p><p>A B+tree's write amplification comes from page size: a 100-byte change writing a 16 KB page is about 160x in the worst case, softened when many changes hit the same dirty page before it is flushed. Its read amplification is low and steady, and its space amplification comes from partly filled pages.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart TD\n M[\"memtable (64 MB)\"] -- flush --> L0[\"L0: files overlap, about 4 x 64 MB\"]\n L0 -- \"compact into overlapping L1 files\" --> L1[\"L1: 256 MB, sorted, no overlap\"]\n L1 -- \"pick one file, merge into L2\" --> L2[\"L2: 2.5 GB\"]\n L2 -- \"pick one file, merge into L3\" --> L3[\"L3: 25 GB\"]\n L3 --> L4[\"L4: 250 GB (most data lives here)\"]"
+   },
+   "check": {
+    "q": "Compared with size-tiered compaction, leveled compaction:",
+    "options": [
+     "has higher write amplification, because data is rewritten as it moves down each level",
+     "has lower space amplification, because each level below L0 holds at most one version of any key",
+     "checks at most one SSTable per level below L0 on a point read, giving more predictable reads",
+     "never rewrites data after the first flush",
+     "is the better fit for write-heavy, rarely read log ingestion"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "Leveled trades extra rewriting for tight space and bounded read fan-out: non-overlapping files per level mean one candidate file per level and little duplicate data. It rewrites data repeatedly, which is the cost. For write-heavy, rarely read data, size-tiered (or time-window for time series) wastes less device bandwidth."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<p><b>InnoDB</b> (MySQL): the table is a B+tree on the primary key whose leaves hold full rows (a clustered index). Secondary index entries store the primary key, so a secondary lookup is two tree searches, and a random primary key (a UUID) scatters inserts across the whole tree. A doublewrite buffer guards against torn pages.</p><p><b>PostgreSQL</b>: rows live in an unordered heap; B-tree indexes point at tuple ids. Updates write a new tuple version (MVCC) and VACUUM reclaims old ones. A HOT (heap-only tuple) update avoids touching indexes when no indexed column changes and the new version fits on the same page.</p><p><b>RocksDB</b> (from LevelDB, used by MyRocks, CockroachDB before Pebble, Kafka Streams, TiKV and many others): leveled compaction by default with a 10x size ratio between levels, bloom filters (about 10 bits per key gives about 1% false positives), and <b>write stalls</b>: when L0 file count or pending compaction bytes cross thresholds it slows, then stops, foreground writes so compaction can catch up. Facebook's MyRocks replaced InnoDB for its main MySQL user database and reported roughly half the storage of compressed InnoDB, plus far less SSD write volume.</p><p><b>Bigtable</b> (2006 paper): memtable plus SSTables in GFS; minor compaction is the flush, merging compaction combines a few SSTables, major compaction rewrites everything into one SSTable and is the only one that drops deleted data. HBase mirrors this on HDFS.</p><p><b>Cassandra</b>: commit log, memtable, immutable SSTables; per-table choice of STCS, LCS or TWCS (time-window, for TTL time series, which drops whole expired SSTables); Cassandra 5.0 added a Unified Compaction Strategy. Tombstones are kept for gc_grace_seconds (10 days by default) so repair can spread deletes to replicas that missed them.</p><p><b>MongoDB's WiredTiger</b> is a B-tree engine with copy-on-write page reconciliation and compression.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n W[\"put(k, v)\"] --> WAL[\"WAL append (fsync per group commit)\"]\n W --> MT[\"active memtable (skip list)\"]\n MT -- \"full: switch\" --> IMT[\"immutable memtable\"]\n IMT -- \"background flush\" --> SST0[\"L0 SSTable: data blocks, index, bloom\"]\n SST0 -- \"background compaction\" --> LN[\"L1 .. Ln\"]\n MAN[(\"MANIFEST: which files are live\")] --- SST0\n MAN --- LN"
+   },
+   "check": {
+    "q": "Which statements about real engines are correct?",
+    "options": [
+     "InnoDB stores rows in the leaves of the primary-key B+tree, and secondary index entries carry the primary key",
+     "PostgreSQL keeps rows in a heap; a HOT update can avoid index changes when no indexed column changes and the new tuple fits on the same page",
+     "In RocksDB, L0 files may overlap in key range, but files within each deeper level do not",
+     "The Bigtable paper describes minor, merging and major compactions over SSTables stored in GFS",
+     "Cassandra rewrites the affected SSTable in place when a row is updated"
+    ],
+    "answer": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "why": "The first four are documented designs. Cassandra's SSTables are immutable: an update is a new write in the memtable and a later SSTable, and old versions disappear only through compaction."
+   }
+  },
+  {
+   "title": "Choosing an engine and what fails in production",
+   "body": "<p>Pick by workload, not fashion:</p><ul><li><b>B+tree</b>: read-heavy OLTP with point and range reads that need predictable latency; moderate write rates; mature transactional engines. No compaction debt, but random-write page churn and fragmentation.</li><li><b>LSM</b>: write-heavy ingestion (events, time series, messaging, counters), large data sets where compression and low space use matter, SSDs where sequential writes reduce flash wear per user byte. Reads cost more and latency has a tail when compaction competes for I/O.</li></ul><p>Failure modes an interviewer probes:</p><ul><li><b>Compaction debt</b>: ingest outruns compaction, L0 fills, reads slow (more files) and then writes stall. Fix: more compaction threads, rate limits, faster disks, or a cheaper strategy.</li><li><b>Tombstone storms</b>: a queue-like pattern (insert, then delete) leaves ranges full of tombstones that every scan must skip until compaction purges them.</li><li><b>Crash recovery</b>: B+tree replays the WAL against pages (ARIES-style redo); LSM replays the WAL into a fresh memtable. New SSTables become visible only when the manifest records them, so a crash mid-compaction leaves the old files authoritative.</li><li><b>fsync policy</b>: acknowledging before the WAL is synced trades durability for latency; group commit batches many writes per fsync.</li></ul>",
+   "check": {
+    "q": "Which situations favour a B+tree engine over an LSM engine?",
+    "options": [
+     "Read-heavy OLTP with point reads and range scans that need predictable latency, at modest write rates",
+     "Ingesting 500K small writes per second on SSDs where write volume and wear matter",
+     "Storage cost dominates and the data compresses well under heavy write churn",
+     "Writes must never stall because background merging fell behind",
+     "Time-series appends where whole days expire by TTL"
+    ],
+    "answer": [
+     0,
+     3
+    ],
+    "why": "B+trees give steady reads and have no compaction to fall behind on. Heavy small-write ingestion, compression-friendly churn and TTL time series are LSM strengths: sequential writes, compact immutable files, and time-window compaction that drops expired files whole."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements for a node's storage engine",
+   "prompt": "<p>You are choosing and tuning the storage engine for one node of a distributed key-value service. Write the requirements you need from the interviewer before choosing.</p>",
+   "hints": [
+    "Read/write mix and sizes come first.",
+    "Point reads only, or range scans too?",
+    "What durability is promised when a write is acknowledged? What hardware?"
+   ],
+   "reference": "<p>Per node: 50K writes/s of about 200-byte values, 20K point reads/s, occasional range scans by key prefix; 2 TB of live data; p99 read under 5 ms; a write is durable once acknowledged (WAL fsync, group commit allowed); deletes and TTL; NVMe SSDs rated in drive writes per day (DWPD). Not needed: multi-key transactions inside the engine (handled above it).</p>",
+   "rubric": [
+    "asks for read/write ratio and value size",
+    "asks whether range scans are needed",
+    "asks the durability promise at acknowledgement",
+    "asks data size per node and latency targets",
+    "asks about deletes/TTL",
+    "asks about device type and endurance"
+   ]
+  },
+  {
+   "title": "Capacity estimate: bandwidth, endurance, memory",
+   "prompt": "<p>Using 50K writes/s x 200 B, 2 TB live data, estimate: user write bandwidth; device write bandwidth and TB/day for a leveled LSM (write amp about 15) and for a B+tree; bloom filter memory; B+tree internal-node memory. Compare against a 7.68 TB SSD rated 1 DWPD.</p>",
+   "hints": [
+    "User bandwidth = 50K x 200 B. Multiply by write amp, then by 86,400.",
+    "B+tree worst case: each write dirties a distinct 16 KB page.",
+    "Keys = 2 TB / 200 B. Bloom bits = keys x 10."
+   ],
+   "reference": "<p>User: 50K x 200 B = 10 MB/s.</p><p>LSM leveled, WA 15: 150 MB/s, x 86,400 = about 13 TB/day, plus 10 MB/s of WAL (0.86 TB/day). A 7.68 TB drive at 1 DWPD allows 7.68 TB/day: over budget. Options: a 3 DWPD drive, two drives, larger memtables and a size-tiered or hybrid strategy that cuts WA to about 5: 10 MB/s x 5 x 86,400 = about 4.3 TB/day, inside the budget.</p><p>B+tree worst case: each write dirties a 16 KB page: 50K x 16 KB = 800 MB/s, about 69 TB/day; in practice a large buffer pool absorbs repeated writes to hot pages, but random keys over 2 TB rarely share pages, so it stays far worse than the LSM.</p><p>Keys: 2 TB / 200 B = 10 billion. Bloom at 10 bits/key: 100 Gbit = 12.5 GB of RAM (or partitioned filters loaded on demand). B+tree: about 80 rows per 16 KB leaf, so 125M leaves; internal entries of about 20 B: 2.5 GB to keep all internal levels cached.</p><p>Conclusion: an LSM with careful compaction tuning; flash endurance is a first-class constraint.</p>",
+   "rubric": [
+    "computes 10 MB/s user write bandwidth",
+    "multiplies by write amp and seconds per day correctly",
+    "compares against DWPD endurance and proposes a fix",
+    "estimates B+tree page-write worst case",
+    "computes bloom filter memory from key count",
+    "estimates B+tree internal-level memory"
+   ]
+  },
+  {
+   "title": "API and on-disk format",
+   "prompt": "<p>Define the engine API and the on-disk layout of an SSTable and of the WAL. What metadata stays in memory?</p>",
+   "hints": [
+    "Reads need a consistent view while compaction swaps files.",
+    "What does a reader need to skip a file without reading it?",
+    "How does the engine know which files are live after a crash?"
+   ],
+   "reference": "<p>API: <code>put(k, v)</code>, <code>delete(k)</code>, <code>get(k, snapshot?)</code>, <code>scan(from, to, snapshot?)</code>, <code>writeBatch([...])</code> (atomic via one WAL record), <code>snapshot()</code> (a sequence number; reads ignore entries newer than it).</p><p>Each entry carries (key, sequence number, type put/delete, value). SSTable: data blocks of about 4-16 KB, sorted, prefix-compressed and compressed; an index block (last key of each data block to its offset); a bloom filter block; min and max key; footer with offsets and checksum. WAL: length, CRC, sequence number, batch of entries.</p><p>In memory: memtables, per-SSTable min/max keys and (top-level) index, bloom filters, block cache. MANIFEST: an append-only log of version edits (files added and removed per level), so the live file set is recoverable after a crash.</p><p>Rejected: one big sorted file rewritten on every flush (write amp grows with data size).</p>",
+   "rubric": [
+    "includes delete and snapshot semantics with sequence numbers",
+    "SSTable has sorted data blocks, index, bloom filter, footer with checksum",
+    "WAL records carry checksums and sequence numbers",
+    "keeps min/max key and bloom filters in memory",
+    "manifest records the live file set",
+    "rejects rewriting one big file"
+   ]
+  },
+  {
+   "title": "High-level design of the engine",
+   "prompt": "<p>Describe the write path, the read path and the background work, and how they share state safely.</p>",
+   "hints": [
+    "Writers append to the WAL and memtable; flushes and compactions run in background threads.",
+    "Readers should not block compaction or the reverse.",
+    "What does reference counting buy?"
+   ],
+   "reference": "<p>Write: group-commit to the WAL, then insert into the active memtable; when full, switch to a new memtable and WAL segment, queue the old one for flush. Flush writes an L0 SSTable, then appends a version edit to the MANIFEST; the old WAL segment is deleted once the flush is durable.</p><p>Read: take a reference to the current <b>version</b> (immutable list of memtables and files per level); search memtable, immutable memtables, L0 files newest first, then one candidate file per level using in-memory ranges and bloom filters. References keep files alive until no reader uses them, so compaction can install a new version without blocking reads.</p><p>Background: a scheduler scores levels by size over target and L0 by file count, and runs compactions in parallel when their key ranges do not overlap, under an I/O rate limiter so foreground reads keep their latency.</p>",
+   "rubric": [
+    "WAL before memtable, with group commit",
+    "flush installs files via manifest edit",
+    "readers pin an immutable version (reference counting)",
+    "read order memtable, L0 newest first, then one file per level",
+    "compaction scheduling by level score",
+    "rate-limits compaction I/O"
+   ]
+  },
+  {
+   "title": "Deep dive: compaction strategy and bloom filters",
+   "prompt": "<p>Choose a compaction strategy for this node and justify it with amplification numbers. Then size the bloom filters: what false-positive rate do you get with 10 bits per key, and what does a negative lookup cost across 6 levels?</p>",
+   "hints": [
+    "Leveled: WA about 10 per level boundary in the worst case, but space about 1.1x.",
+    "Size-tiered: WA about the number of tiers, space up to 2x.",
+    "Bloom FPR is about 0.6185^(bits per key) at the best number of hash functions."
+   ],
+   "reference": "<p>Workload is write-heavy with point reads that need p99 under 5 ms. Leveled gives one candidate file per level and about 1.1x space, but WA in the tens. Size-tiered gives WA around 4-5 but space up to 2x (2 TB data needs 4 TB of disk headroom) and more files per read. A hybrid (RocksDB's leveled with a size-tiered L0, or universal compaction for the hottest data) is a reasonable middle. Given the endurance budget, choose leveled with larger L0/L1 targets and larger memtables (fewer flushes, fewer rewrites), or move to a higher-DWPD drive.</p><p>Bloom: 0.6185^10 is about 0.8%, with about 7 hash functions. A negative lookup checks one file per level: 6 levels x 0.8% = about 0.05 wasted block reads; positive lookups pay one real block read. Without bloom filters a negative lookup reads an index and data block in every level: about 6 I/Os.</p>",
+   "rubric": [
+    "compares leveled and size-tiered on all three amplifications",
+    "ties choice to endurance and latency targets",
+    "proposes concrete tuning (memtable size, level targets, hybrid)",
+    "computes bloom FPR about 1% at 10 bits/key",
+    "computes expected wasted reads for a negative lookup",
+    "contrasts with no-bloom cost"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>Cover: power loss mid-write; crash during compaction; ingest outruns compaction; a disk sector returns corrupted data; a delete that must not resurrect.</p>",
+   "hints": [
+    "What is durable at acknowledgement?",
+    "When does a compaction's output become visible?",
+    "Checksums per block. Tombstones and replicas."
+   ],
+   "reference": "<p><b>Power loss</b>: acknowledged writes are in the synced WAL; recovery replays WAL segments newer than the last flushed sequence number into a memtable; a torn last record fails its CRC and is discarded (it was never acknowledged).</p><p><b>Crash in compaction</b>: outputs are written as new files; only the MANIFEST edit makes them live and the inputs dead. Without that edit, recovery ignores the half-written outputs and deletes them as orphans.</p><p><b>Compaction debt</b>: monitor L0 count and pending bytes; the engine slows then stops writes at thresholds (RocksDB write stalls); the service layer should shed or redirect load rather than time out, and you add compaction threads or capacity.</p><p><b>Corruption</b>: per-block checksums detect it on read; the replica layer repairs from another replica.</p><p><b>Resurrection</b>: in a replicated LSM store a tombstone must outlive the time for all replicas to receive it; purge too early and a replica that missed the delete brings the value back during repair. Cassandra holds tombstones for gc_grace_seconds and requires repair within that window.</p>",
+   "rubric": [
+    "WAL replay with CRC to discard torn tail",
+    "compaction outputs only become live via manifest edit",
+    "describes write stalls and an operational response",
+    "block checksums detect corruption, replicas repair",
+    "explains tombstone grace period to prevent resurrection"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why do LSM trees usually win on write-heavy SSD workloads even though compaction rewrites data many times?",
+   "rubric": [
+    "B+tree rewrites a full page per small random update",
+    "LSM writes are large sequential batches",
+    "compaction amortizes many small writes into big ones",
+    "better compression on immutable files"
+   ],
+   "model": "<p>A B+tree pays a page (8-16 KB) for each scattered small update, and random keys over a large data set rarely share dirty pages, so its effective write amplification can be in the hundreds. The LSM batches thousands of writes into one sequential flush, and compaction rewrites data in large sequential chunks. Even at write amp 10-30 it often writes fewer bytes per user byte, and immutable sorted files compress better, which reduces bytes again. Sequential large writes are also friendly to the SSD's own garbage collection.</p>"
+  },
+  {
+   "q": "What breaks if compaction falls permanently behind ingestion?",
+   "rubric": [
+    "L0 file count grows",
+    "reads check more files and latency rises",
+    "space amplification grows with old versions",
+    "engine stalls writes",
+    "need capacity or cheaper compaction"
+   ],
+   "model": "<p>L0 accumulates overlapping files, so every read checks more of them and tail latency climbs. Old versions and tombstones are not purged, so disk use grows. The engine then throttles and finally stops writes to protect reads, which upstream looks like an outage. The fix is capacity (threads, I/O, nodes), larger memtables, or a strategy with lower write amplification.</p>"
+  },
+  {
+   "q": "When would you not use an LSM-based store?",
+   "rubric": [
+    "read-heavy workloads needing predictable low latency",
+    "frequent range scans over recently updated data with many versions",
+    "small data sets that fit a B+tree comfortably",
+    "operational cost of tuning compaction"
+   ],
+   "model": "<p>When reads dominate and must be consistently fast (point reads and range scans in OLTP), when data is small enough that a B+tree's write cost is irrelevant, or when the team cannot afford to tune and watch compaction. Workloads that update the same keys constantly and scan them also suffer because scans merge many versions across files.</p>"
+  },
+  {
+   "q": "Why does a random UUID primary key hurt InnoDB more than it hurts an LSM engine?",
+   "rubric": [
+    "InnoDB clusters rows by primary key",
+    "random keys spread inserts over all leaf pages",
+    "buffer pool misses and page splits increase",
+    "LSM sorts in memory and flushes sequentially, insert order does not matter"
+   ],
+   "model": "<p>InnoDB stores rows in primary-key order. Sequential keys append to the rightmost leaf; random UUIDs hit a random leaf each time, so the working set is the whole tree, the buffer pool misses, pages split everywhere and end up partly full. An LSM engine sorts incoming keys in the memtable and writes them sequentially regardless of order, so random keys cost little more than sequential ones (time-ordered UUIDs like UUIDv7 fix it for InnoDB).</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build a toy LSM tree in one Java file (JDK 17+; run with <code>java MiniLsm.java</code>). <code>LsmStore</code> has a memtable (a <code>TreeMap</code>) and a list of immutable sorted runs, newest first.</p><ul><li><code>put</code>/<code>delete</code> write into the memtable (delete writes the <code>TOMBSTONE</code> marker) and flush when it reaches the limit.</li><li><code>get</code> checks the memtable, then runs newest to oldest, skipping runs whose [firstKey, lastKey] excludes the key, and records how many runs it searched (read amplification).</li><li><code>scan</code> merges everything with newest-wins and hides tombstones.</li><li><code>compact</code> merges all runs into one, drops shadowed versions and tombstones, and counts entries written (write amplification).</li></ul><p>Tests cover the empty store, overwrites, tombstones in memtable and in runs, range pruning, overlapping runs, full deletes, a write-amp measurement and a 50,000-key case.</p>",
+  "rubric": [
+   "memtable checked before runs and newest run first",
+   "tombstone stops the search and returns null",
+   "range pruning skips runs without counting them",
+   "scan applies newest-wins and hides tombstones",
+   "compaction drops shadowed versions and tombstones",
+   "flush and compaction both count entries written"
+  ],
+  "starter": "import java.util.*;\nimport java.util.function.BooleanSupplier;\n\npublic class MiniLsm {\n    public static void main(String[] args) {\n        int failed = 0;\n        failed += run(\"empty store: get null, no runs, empty scan\", () -> {\n            LsmStore s = new LsmStore(4);\n            return s.get(\"a\") == null && s.runCount() == 0 && s.scan(\"a\", \"z\").isEmpty();\n        });\n        failed += run(\"memtable: put, overwrite, get\", () -> {\n            LsmStore s = new LsmStore(4);\n            s.put(\"k\", \"v1\"); s.put(\"k\", \"v2\");\n            return \"v2\".equals(s.get(\"k\")) && s.runCount() == 0 && s.lastGetRunsProbed() == 0;\n        });\n        failed += run(\"flush happens when memtable reaches the limit\", () -> {\n            LsmStore s = new LsmStore(2);\n            s.put(\"a\", \"1\"); s.put(\"b\", \"2\");\n            return s.runCount() == 1 && s.memtableSize() == 0 && \"1\".equals(s.get(\"a\")) && s.lastGetRunsProbed() == 1;\n        });\n        failed += run(\"newest run wins and is probed first\", () -> {\n            LsmStore s = new LsmStore(1);\n            s.put(\"k\", \"old\");    // run 1\n            s.put(\"k\", \"new\");    // run 2 (newer)\n            return s.runCount() == 2 && \"new\".equals(s.get(\"k\")) && s.lastGetRunsProbed() == 1;\n        });\n        failed += run(\"tombstone in a newer run hides an older value\", () -> {\n            LsmStore s = new LsmStore(1);\n            s.put(\"k\", \"v\");\n            s.delete(\"k\");\n            return s.runCount() == 2 && s.get(\"k\") == null && s.scan(\"a\", \"z\").isEmpty();\n        });\n        failed += run(\"tombstone still in memtable hides a flushed value\", () -> {\n            LsmStore s = new LsmStore(10);\n            s.put(\"k\", \"v\"); s.flush();\n            s.delete(\"k\");\n            return s.get(\"k\") == null && s.lastGetRunsProbed() == 0;\n        });\n        failed += run(\"delete of a missing key is harmless\", () -> {\n            LsmStore s = new LsmStore(2);\n            s.delete(\"ghost\");\n            return s.get(\"ghost\") == null;\n        });\n        failed += run(\"key-range pruning: runs whose [min,max] excludes the key are not probed\", () -> {\n            LsmStore s = new LsmStore(3);\n            s.put(\"a\", \"1\"); s.put(\"b\", \"2\"); s.put(\"c\", \"3\");   // run [a..c]\n            s.put(\"x\", \"7\"); s.put(\"y\", \"8\"); s.put(\"z\", \"9\");   // run [x..z], newer\n            String y = s.get(\"y\"); int py = s.lastGetRunsProbed();\n            String b = s.get(\"b\"); int pb = s.lastGetRunsProbed();\n            String m = s.get(\"m\"); int pm = s.lastGetRunsProbed();\n            return \"8\".equals(y) && py == 1 && \"2\".equals(b) && pb == 1 && m == null && pm == 0;\n        });\n        failed += run(\"miss inside overlapping ranges probes every overlapping run\", () -> {\n            LsmStore s = new LsmStore(2);\n            s.put(\"a\", \"1\"); s.put(\"z\", \"1\");   // run [a..z]\n            s.put(\"b\", \"1\"); s.put(\"y\", \"1\");   // run [b..y]\n            s.put(\"c\", \"1\"); s.put(\"x\", \"1\");   // run [c..x]\n            return s.get(\"m\") == null && s.lastGetRunsProbed() == 3;\n        });\n        failed += run(\"scan merges memtable and runs: sorted, newest wins, [from,to), no tombstones\", () -> {\n            LsmStore s = new LsmStore(2);\n            s.put(\"a\", \"a1\"); s.put(\"c\", \"c1\");   // run\n            s.put(\"b\", \"b1\"); s.put(\"c\", \"c2\");   // run (newer)\n            s.delete(\"a\");                        // memtable\n            s.put(\"d\", \"d1\");                     // memtable -> flush (limit 2)\n            s.put(\"e\", \"e1\");                     // memtable\n            return s.scan(\"a\", \"e\").equals(List.of(\"b=b1\", \"c=c2\", \"d=d1\"));\n        });\n        failed += run(\"compaction: one run, shadowed versions and tombstones dropped\", () -> {\n            LsmStore s = new LsmStore(2);\n            s.put(\"a\", \"1\"); s.put(\"b\", \"1\");\n            s.put(\"a\", \"2\"); s.put(\"c\", \"1\");\n            s.delete(\"b\"); s.put(\"d\", \"1\");\n            long before = s.entriesWritten();          // 6 entries flushed\n            s.compact();\n            return s.runCount() == 1 && \"2\".equals(s.get(\"a\")) && s.get(\"b\") == null && \"1\".equals(s.get(\"c\"))\n                && before == 6 && s.entriesWritten() == 6 + 3 && s.scan(\"a\", \"z\").equals(List.of(\"a=2\", \"c=1\", \"d=1\"));\n        });\n        failed += run(\"compaction of fully deleted data leaves no runs\", () -> {\n            LsmStore s = new LsmStore(1);\n            s.put(\"a\", \"1\"); s.delete(\"a\");\n            s.compact();\n            return s.runCount() == 0 && s.get(\"a\") == null;\n        });\n        failed += run(\"write amplification: 100 keys flushed then compacted = 2.0\", () -> {\n            LsmStore s = new LsmStore(10);\n            for (int i = 0; i < 100; i++) s.put(String.format(\"k%03d\", i), \"v\");\n            s.compact();\n            return s.runCount() == 1 && s.entriesWritten() == 200 && Math.abs(s.entriesWritten() / 100.0 - 2.0) < 1e-9;\n        });\n        failed += run(\"large: 50,000 keys, read amp before and after compaction\", () -> {\n            LsmStore s = new LsmStore(1000);\n            int n = 50_000;\n            for (int i = 0; i < n; i++) { int k = (int) ((i * 7919L) % n); s.put(String.format(\"%06d\", k), \"v\" + k); }\n            boolean ok = s.runCount() == 50;\n            String miss = s.get(\"025000x\"); int before = s.lastGetRunsProbed();   // absent key mid-range\n            s.compact();\n            String v = s.get(\"012345\");\n            String miss2 = s.get(\"025000x\"); int after = s.lastGetRunsProbed();\n            return ok && miss == null && before > 40 && s.runCount() == 1 && \"v12345\".equals(v)\n                && miss2 == null && after == 1;\n        });\n        System.out.println(failed == 0 ? \"ALL PASSED\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int run(String name, BooleanSupplier t) {\n        try {\n            boolean ok = t.getAsBoolean();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n}\n\n// A toy LSM tree: a memtable plus immutable sorted runs (SSTables), newest first.\nclass LsmStore {\n    static final String TOMBSTONE = new String(\"<tombstone>\"); // compare with ==\n\n    private final int memtableLimit;\n    private TreeMap<String, String> memtable = new TreeMap<>();\n    private final List<TreeMap<String, String>> runs = new ArrayList<>(); // index 0 = newest\n    private long written = 0;   // entries written to \"disk\" by flushes and compactions\n    private int probed = 0;     // runs searched by the last get\n\n    LsmStore(int memtableLimit) { this.memtableLimit = memtableLimit; }\n\n    int runCount() { return runs.size(); }\n    int memtableSize() { return memtable.size(); }\n    long entriesWritten() { return written; }\n    int lastGetRunsProbed() { return probed; }\n\n    void put(String key, String value) {\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    // A delete is a write of a tombstone; the old value stays in older runs until compaction.\n    void delete(String key) {\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    // Turn the memtable into a new newest run (if non-empty); count entries written.\n    void flush() {\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    // Memtable first, then runs newest to oldest. Skip a run (without counting it) when the key\n    // is outside that run's [firstKey, lastKey]. Count each run actually searched in lastGetRunsProbed.\n    // A tombstone means \"deleted\": return null and stop.\n    String get(String key) {\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    // Live \"key=value\" entries with from <= key < to, ascending, newest version of each key.\n    List<String> scan(String from, String to) {\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    // Full compaction: merge every run into one (newest version wins). Because the result is the\n    // oldest data there is, tombstones can be dropped. Count surviving entries as written.\n    // The memtable is not touched. If nothing survives, leave no runs.\n    void compact() {\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.BooleanSupplier;\n\npublic class MiniLsm {\n    public static void main(String[] args) {\n        int failed = 0;\n        failed += run(\"empty store: get null, no runs, empty scan\", () -> {\n            LsmStore s = new LsmStore(4);\n            return s.get(\"a\") == null && s.runCount() == 0 && s.scan(\"a\", \"z\").isEmpty();\n        });\n        failed += run(\"memtable: put, overwrite, get\", () -> {\n            LsmStore s = new LsmStore(4);\n            s.put(\"k\", \"v1\"); s.put(\"k\", \"v2\");\n            return \"v2\".equals(s.get(\"k\")) && s.runCount() == 0 && s.lastGetRunsProbed() == 0;\n        });\n        failed += run(\"flush happens when memtable reaches the limit\", () -> {\n            LsmStore s = new LsmStore(2);\n            s.put(\"a\", \"1\"); s.put(\"b\", \"2\");\n            return s.runCount() == 1 && s.memtableSize() == 0 && \"1\".equals(s.get(\"a\")) && s.lastGetRunsProbed() == 1;\n        });\n        failed += run(\"newest run wins and is probed first\", () -> {\n            LsmStore s = new LsmStore(1);\n            s.put(\"k\", \"old\");    // run 1\n            s.put(\"k\", \"new\");    // run 2 (newer)\n            return s.runCount() == 2 && \"new\".equals(s.get(\"k\")) && s.lastGetRunsProbed() == 1;\n        });\n        failed += run(\"tombstone in a newer run hides an older value\", () -> {\n            LsmStore s = new LsmStore(1);\n            s.put(\"k\", \"v\");\n            s.delete(\"k\");\n            return s.runCount() == 2 && s.get(\"k\") == null && s.scan(\"a\", \"z\").isEmpty();\n        });\n        failed += run(\"tombstone still in memtable hides a flushed value\", () -> {\n            LsmStore s = new LsmStore(10);\n            s.put(\"k\", \"v\"); s.flush();\n            s.delete(\"k\");\n            return s.get(\"k\") == null && s.lastGetRunsProbed() == 0;\n        });\n        failed += run(\"delete of a missing key is harmless\", () -> {\n            LsmStore s = new LsmStore(2);\n            s.delete(\"ghost\");\n            return s.get(\"ghost\") == null;\n        });\n        failed += run(\"key-range pruning: runs whose [min,max] excludes the key are not probed\", () -> {\n            LsmStore s = new LsmStore(3);\n            s.put(\"a\", \"1\"); s.put(\"b\", \"2\"); s.put(\"c\", \"3\");   // run [a..c]\n            s.put(\"x\", \"7\"); s.put(\"y\", \"8\"); s.put(\"z\", \"9\");   // run [x..z], newer\n            String y = s.get(\"y\"); int py = s.lastGetRunsProbed();\n            String b = s.get(\"b\"); int pb = s.lastGetRunsProbed();\n            String m = s.get(\"m\"); int pm = s.lastGetRunsProbed();\n            return \"8\".equals(y) && py == 1 && \"2\".equals(b) && pb == 1 && m == null && pm == 0;\n        });\n        failed += run(\"miss inside overlapping ranges probes every overlapping run\", () -> {\n            LsmStore s = new LsmStore(2);\n            s.put(\"a\", \"1\"); s.put(\"z\", \"1\");   // run [a..z]\n            s.put(\"b\", \"1\"); s.put(\"y\", \"1\");   // run [b..y]\n            s.put(\"c\", \"1\"); s.put(\"x\", \"1\");   // run [c..x]\n            return s.get(\"m\") == null && s.lastGetRunsProbed() == 3;\n        });\n        failed += run(\"scan merges memtable and runs: sorted, newest wins, [from,to), no tombstones\", () -> {\n            LsmStore s = new LsmStore(2);\n            s.put(\"a\", \"a1\"); s.put(\"c\", \"c1\");   // run\n            s.put(\"b\", \"b1\"); s.put(\"c\", \"c2\");   // run (newer)\n            s.delete(\"a\");                        // memtable\n            s.put(\"d\", \"d1\");                     // memtable -> flush (limit 2)\n            s.put(\"e\", \"e1\");                     // memtable\n            return s.scan(\"a\", \"e\").equals(List.of(\"b=b1\", \"c=c2\", \"d=d1\"));\n        });\n        failed += run(\"compaction: one run, shadowed versions and tombstones dropped\", () -> {\n            LsmStore s = new LsmStore(2);\n            s.put(\"a\", \"1\"); s.put(\"b\", \"1\");\n            s.put(\"a\", \"2\"); s.put(\"c\", \"1\");\n            s.delete(\"b\"); s.put(\"d\", \"1\");\n            long before = s.entriesWritten();          // 6 entries flushed\n            s.compact();\n            return s.runCount() == 1 && \"2\".equals(s.get(\"a\")) && s.get(\"b\") == null && \"1\".equals(s.get(\"c\"))\n                && before == 6 && s.entriesWritten() == 6 + 3 && s.scan(\"a\", \"z\").equals(List.of(\"a=2\", \"c=1\", \"d=1\"));\n        });\n        failed += run(\"compaction of fully deleted data leaves no runs\", () -> {\n            LsmStore s = new LsmStore(1);\n            s.put(\"a\", \"1\"); s.delete(\"a\");\n            s.compact();\n            return s.runCount() == 0 && s.get(\"a\") == null;\n        });\n        failed += run(\"write amplification: 100 keys flushed then compacted = 2.0\", () -> {\n            LsmStore s = new LsmStore(10);\n            for (int i = 0; i < 100; i++) s.put(String.format(\"k%03d\", i), \"v\");\n            s.compact();\n            return s.runCount() == 1 && s.entriesWritten() == 200 && Math.abs(s.entriesWritten() / 100.0 - 2.0) < 1e-9;\n        });\n        failed += run(\"large: 50,000 keys, read amp before and after compaction\", () -> {\n            LsmStore s = new LsmStore(1000);\n            int n = 50_000;\n            for (int i = 0; i < n; i++) { int k = (int) ((i * 7919L) % n); s.put(String.format(\"%06d\", k), \"v\" + k); }\n            boolean ok = s.runCount() == 50;\n            String miss = s.get(\"025000x\"); int before = s.lastGetRunsProbed();   // absent key mid-range\n            s.compact();\n            String v = s.get(\"012345\");\n            String miss2 = s.get(\"025000x\"); int after = s.lastGetRunsProbed();\n            return ok && miss == null && before > 40 && s.runCount() == 1 && \"v12345\".equals(v)\n                && miss2 == null && after == 1;\n        });\n        System.out.println(failed == 0 ? \"ALL PASSED\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int run(String name, BooleanSupplier t) {\n        try {\n            boolean ok = t.getAsBoolean();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n}\n\n// A toy LSM tree: a memtable plus immutable sorted runs (SSTables), newest first.\nclass LsmStore {\n    static final String TOMBSTONE = new String(\"<tombstone>\"); // compare with ==\n\n    private final int memtableLimit;\n    private TreeMap<String, String> memtable = new TreeMap<>();\n    private final List<TreeMap<String, String>> runs = new ArrayList<>(); // index 0 = newest\n    private long written = 0;   // entries written to \"disk\" by flushes and compactions\n    private int probed = 0;     // runs searched by the last get\n\n    LsmStore(int memtableLimit) { this.memtableLimit = memtableLimit; }\n\n    int runCount() { return runs.size(); }\n    int memtableSize() { return memtable.size(); }\n    long entriesWritten() { return written; }\n    int lastGetRunsProbed() { return probed; }\n\n    void put(String key, String value) {\n        memtable.put(key, value);\n        if (memtable.size() >= memtableLimit) flush();\n    }\n\n    // A delete is a write of a tombstone; the old value stays in older runs until compaction.\n    void delete(String key) {\n        memtable.put(key, TOMBSTONE);\n        if (memtable.size() >= memtableLimit) flush();\n    }\n\n    // Turn the memtable into a new newest run (if non-empty); count entries written.\n    void flush() {\n        if (memtable.isEmpty()) return;\n        runs.add(0, memtable);\n        written += memtable.size();\n        memtable = new TreeMap<>();\n    }\n\n    // Memtable first, then runs newest to oldest. Skip a run (without counting it) when the key\n    // is outside that run's [firstKey, lastKey]. Count each run actually searched in lastGetRunsProbed.\n    // A tombstone means \"deleted\": return null and stop.\n    String get(String key) {\n        probed = 0;\n        if (memtable.containsKey(key)) {\n            String v = memtable.get(key);\n            return v == TOMBSTONE ? null : v;\n        }\n        for (TreeMap<String, String> run : runs) {\n            if (key.compareTo(run.firstKey()) < 0 || key.compareTo(run.lastKey()) > 0) continue;\n            probed++;\n            if (run.containsKey(key)) {\n                String v = run.get(key);\n                return v == TOMBSTONE ? null : v;\n            }\n        }\n        return null;\n    }\n\n    // Live \"key=value\" entries with from <= key < to, ascending, newest version of each key.\n    List<String> scan(String from, String to) {\n        TreeMap<String, String> merged = new TreeMap<>();\n        for (int i = runs.size() - 1; i >= 0; i--) merged.putAll(runs.get(i).subMap(from, true, to, false)); // oldest first\n        merged.putAll(memtable.subMap(from, true, to, false));                                               // newest last\n        List<String> out = new ArrayList<>();\n        for (Map.Entry<String, String> e : merged.entrySet())\n            if (e.getValue() != TOMBSTONE) out.add(e.getKey() + \"=\" + e.getValue());\n        return out;\n    }\n\n    // Full compaction: merge every run into one (newest version wins). Because the result is the\n    // oldest data there is, tombstones can be dropped. Count surviving entries as written.\n    // The memtable is not touched. If nothing survives, leave no runs.\n    void compact() {\n        TreeMap<String, String> merged = new TreeMap<>();\n        for (int i = runs.size() - 1; i >= 0; i--) merged.putAll(runs.get(i));\n        merged.values().removeIf(v -> v == TOMBSTONE);\n        runs.clear();\n        if (!merged.isEmpty()) runs.add(merged);\n        written += merged.size();\n    }\n}\n",
+  "filename": "MiniLsm.java",
+  "run": "java MiniLsm.java"
+ },
+ "test": [
+  {
+   "q": "A B+tree holds 1 billion rows with a fan-out of about 1,000 and its upper levels cached. Disk reads for a point lookup?",
+   "options": [
+    "About 30",
+    "About 1",
+    "About 1,000",
+    "Always log2(10^9), about 30 page reads"
+   ],
+   "answer": 1,
+   "why": "Three levels; root and internal pages are cached, so only the leaf is read from disk. log2 applies to binary trees, not to high fan-out B+trees."
+  },
+  {
+   "q": "An LSM get for an absent key checks 8 SSTables whose ranges cover it, with bloom filters at 10 bits per key. Expected data-block reads?",
+   "options": [
+    "About 0.08",
+    "Exactly 8",
+    "Exactly 1",
+    "Exactly 0, because bloom filters have no false positives"
+   ],
+   "answer": 0,
+   "why": "About 1% false positives per table: 8 x 0.01 = 0.08. Bloom filters have no false negatives, but they do have false positives."
+  },
+  {
+   "q": "What is the main source of write amplification in an LSM tree?",
+   "options": [
+    "The write-ahead log",
+    "The memtable",
+    "Compaction rewriting data as it merges files",
+    "Bloom filters"
+   ],
+   "answer": 2,
+   "why": "The WAL writes each byte once and the memtable is in memory; compaction rewrites the same data repeatedly as it moves down levels or tiers."
+  },
+  {
+   "q": "Which contribute to space amplification in an LSM tree?",
+   "options": [
+    "Old versions shadowed by newer writes but not yet compacted",
+    "Tombstones not yet purged",
+    "The memtable held in RAM",
+    "Temporary space during a large compaction, since inputs are deleted only after outputs are written"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Space amplification is disk bytes over live bytes: dead versions, tombstones and compaction headroom all occupy disk. The memtable is in memory."
+  },
+  {
+   "q": "Why does an InnoDB secondary-index lookup often cost two B+tree searches?",
+   "options": [
+    "Secondary indexes are hash tables",
+    "Rows are stored in insertion order",
+    "MySQL always does a full scan first",
+    "Secondary index entries hold the primary key, so the row is fetched by a second search of the clustered index"
+   ],
+   "answer": 3,
+   "why": "InnoDB's rows live in the primary-key tree. A covering index, which holds every column the query needs, avoids the second search."
+  },
+  {
+   "q": "When may compaction drop a tombstone?",
+   "options": [
+    "Whenever the memtable is empty",
+    "When the compaction includes all older data that could hold the key, and any replication grace period has passed",
+    "When the key is read again",
+    "At any compaction"
+   ],
+   "answer": 1,
+   "why": "Dropping it early lets an older version reappear (from a file not in this compaction, or from a replica that missed the delete)."
+  },
+  {
+   "q": "50K writes/s of 200-byte values with write amplification about 15. Device writes per day?",
+   "options": [
+    "About 130 GB",
+    "About 1.3 TB",
+    "About 13 TB",
+    "About 130 TB"
+   ],
+   "answer": 2,
+   "why": "10 MB/s x 15 = 150 MB/s; x 86,400 s = about 13 TB/day, beyond a 7.68 TB drive rated 1 DWPD."
+  },
+  {
+   "q": "Cassandra table of sensor readings, 30-day TTL, written in time order. Best compaction strategy?",
+   "options": [
+    "TimeWindowCompactionStrategy",
+    "LeveledCompactionStrategy",
+    "Disable compaction",
+    "Size-tiered with an explicit delete per row"
+   ],
+   "answer": 0,
+   "why": "TWCS groups SSTables by time window, so a whole expired window is dropped as files, with no rewriting. Leveled rewrites data repeatedly; disabling compaction grows reads and space without bound."
+  },
+  {
+   "q": "In the lab, why does get skip a run without counting it when the key is outside its [firstKey, lastKey]?",
+   "options": [
+    "It is a bug; every run must be searched",
+    "Runs are not sorted, so ranges mean nothing",
+    "Only the newest run can hold the key",
+    "The range is in-memory metadata, as with SSTables, so ruling a run out costs no disk read"
+   ],
+   "answer": 3,
+   "why": "Real engines keep min and max keys (and bloom filters) in memory per file. Runs are sorted, and older runs can hold the key."
+  },
+  {
+   "q": "RocksDB starts slowing, then stopping, foreground writes. Most likely cause?",
+   "options": [
+    "The WAL is too small",
+    "Too many L0 files or pending compaction bytes: compaction is falling behind",
+    "Bloom filters are too accurate",
+    "The memtable is mostly empty"
+   ],
+   "answer": 1,
+   "why": "Write stalls are RocksDB's backpressure for compaction debt, triggered by L0 file counts and pending compaction bytes."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Define write, read and space amplification.",
+   "a": "<p>Device bytes written per user byte; I/Os or files checked per query; disk bytes per live byte.</p>"
+  },
+  {
+   "q": "B+tree depth for N keys?",
+   "a": "<p>About log base fan-out of N; with fan-out 1,000, a billion keys in 3 levels. Upper levels are cached, so a lookup is about one read.</p>"
+  },
+  {
+   "q": "LSM write path in four steps?",
+   "a": "<p>WAL append, memtable insert, flush to an immutable SSTable, background compaction.</p>"
+  },
+  {
+   "q": "Why tombstones?",
+   "a": "<p>SSTables are immutable, so a delete is a newer marker that shadows older versions until compaction removes both.</p>"
+  },
+  {
+   "q": "Bloom filter at 10 bits per key?",
+   "a": "<p>About 1% false positives, no false negatives; lets reads skip SSTables that cannot hold the key.</p>"
+  },
+  {
+   "q": "Leveled vs size-tiered in one line each?",
+   "a": "<p>Leveled: low space and read amplification, high write amplification. Size-tiered: low write amplification, higher space (up to 2x) and read amplification.</p>"
+  },
+  {
+   "q": "How does a crash mid-compaction stay safe?",
+   "a": "<p>Outputs become live only when the MANIFEST records the edit; otherwise recovery treats them as orphans and keeps the inputs.</p>"
+  },
+  {
+   "q": "What is a write stall?",
+   "a": "<p>The engine slows or stops foreground writes when L0 files or pending compaction bytes exceed thresholds, so compaction can catch up.</p>"
+  }
+ ]
+}

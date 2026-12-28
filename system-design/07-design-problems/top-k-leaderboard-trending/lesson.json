@@ -1,0 +1,593 @@
+{
+ "id": "sd-top-k-leaderboard-trending-v1",
+ "title": "Design top-k: leaderboards with sorted sets, trending with count-min sketch and a heap",
+ "kind": "system-design",
+ "level": "medium",
+ "category": "07-design-problems",
+ "minutes": 65,
+ "learner": "cloud engineer strong in distributed storage and OS internals, codes Java, preparing for L5/SD3 and building deep knowledge; angle: exact top-k on a bounded key set (Redis sorted sets) versus approximate heavy hitters on an unbounded stream (count-min sketch plus heap)",
+ "why": "<p>Two questions look alike but need different machinery. <b>\"What is my rank among 50 million players, and who is in the top 100?\"</b> has a bounded key set (players) and needs exact answers that change on every game. <b>\"Which hashtags are trending in the last 10 minutes?\"</b> has an unbounded key space (any string), a firehose of events, and only the head of the distribution matters.</p><p>A SQL <code>ORDER BY score LIMIT 100</code> plus <code>COUNT(*) WHERE score &gt; mine</code> per request does not survive millions of updates per minute, and keeping one exact counter per hashtag ever seen does not fit in memory. You need an <b>ordered index with rank</b> for the first and a <b>sketch</b> for the second.</p>",
+ "analogy": "<p>A leaderboard is a <b>B-tree index on score</b> where every internal node also remembers how many entries lie beneath it, so \"how many are ahead of me\" is a walk down the tree, not a scan. A count-min sketch is a <b>Bloom filter that counts</b>: several hash functions each bump a slot in their own small array, and the smallest slot is your answer.</p><p>Where it breaks: a B-tree page lives on disk and is designed around block reads; Redis keeps the whole sorted set in RAM and uses a skip list, trading space for simpler concurrent-free code. And unlike a Bloom filter's yes/no, a count-min sketch's error grows with the total stream volume, so without windowing or decay yesterday's traffic slowly drowns today's signal.</p>",
+ "steps": [
+  {
+   "title": "The exact leaderboard and why SQL struggles",
+   "body": "<p>Naive design: <code>scores(player_id PK, score)</code> with an index on score. Top 100 is an index range scan, which is fine. But <b>my rank</b> is <code>SELECT COUNT(*) FROM scores WHERE score &gt; :mine</code>, and a B-tree index without per-node counts must walk every entry ahead of you: for a mid-table player in 50 million, tens of millions of index entries per request. Each score update also rewrites the index entry: a delete and insert in the B-tree, with page latches on hot pages near the top.</p><p>The data structure you want is an <b>order-statistic</b> index: sorted by score, with each node knowing the size of its subtree so rank costs O(log n). Redis sorted sets (<code>ZADD</code>, <code>ZINCRBY</code>, <code>ZREVRANK</code>, <code>ZREVRANGE</code>) provide exactly this in memory.</p><p>Sizing: 50 million members x roughly 100 bytes each (member string, score, skip list node, hash entry) is about 5 GB: one large Redis instance, or a few shards.</p>",
+   "check": {
+    "q": "50 million players, 20,000 score updates per second, and every game-over screen shows the player's rank. Which statements are true?",
+    "options": [
+     "COUNT(*) WHERE score > mine on a plain B-tree index costs time proportional to the number of players ahead",
+     "Top 100 is cheap even in SQL, because it reads only the first 100 index entries",
+     "An order-statistic structure makes rank O(log n) by storing subtree or span counts",
+     "Caching each player's rank for an hour is accurate enough, because ranks rarely change"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "Counting entries ahead means visiting them unless nodes carry counts; that is exactly what order-statistic trees and Redis's skip list spans add, giving O(log n). The top of the index is a short range scan, so top 100 is cheap. Ranks change constantly in the middle of the table, where thousands of players share nearby scores, so an hour-old cached rank is usually wrong."
+   }
+  },
+  {
+   "title": "Inside a Redis sorted set",
+   "body": "<p>A large sorted set is two structures over the same members:</p><ul><li>a <b>hash table</b> member to score, for O(1) <code>ZSCORE</code> and for finding the old score on update;</li><li>a <b>skip list</b> ordered by (score, member). Each node has a random number of levels; each forward link stores a <b>span</b>, the number of level-0 nodes it jumps over. Summing spans along the search path gives the rank in O(log n).</li></ul><p>Equal scores are ordered by member bytes (lexicographic), so ordering is total and deterministic. Scores are IEEE doubles, so integers are exact only up to 2^53. Small sets use a compact encoding instead (a listpack since Redis 7, ziplist before), up to configurable limits, by default 128 entries and 64-byte members (<code>zset-max-listpack-entries</code>, <code>zset-max-listpack-value</code>). Above that the set converts to skip list plus hash table.</p><p>Why a skip list and not a balanced tree? The Redis author has said it is simpler to implement and debug, range operations are a natural walk at level 0, and its memory use is tunable by the level probability. Performance is comparable.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n subgraph L2[\"level 2\"]\n  H2[\"head\"] -- \"span 3\" --> C2[\"cat 70\"]\n  C2 -- \"span 2\" --> N2[\"nil\"]\n end\n subgraph L1[\"level 1\"]\n  H1[\"head\"] -- \"span 1\" --> A1[\"ann 90\"]\n  A1 -- \"span 2\" --> C1[\"cat 70\"]\n  C1 -- \"span 1\" --> D1[\"dan 40\"]\n end\n subgraph L0[\"level 0\"]\n  H0[\"head\"] --> A0[\"ann 90\"] --> B0[\"bob 80\"] --> C0[\"cat 70\"] --> D0[\"dan 40\"]\n end"
+   },
+   "check": {
+    "q": "In the skip list shown (ordered high score first, like ZREVRANK), how is cat's 0-based rank found, and what is it?",
+    "options": [
+     "Follow head to cat on level 2: span 3, so cat is the 3rd element, rank 2",
+     "Walk level 0 from the head and count nodes: O(n)",
+     "Rank is 3 because cat has 3 levels",
+     "Look it up in the hash table, which stores ranks"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "Only the first is right. The spans along the search path add up to cat's 1-based position (3), so the 0-based rank is 2, found in one hop here and O(log n) in general. Walking level 0 is the slow way the spans exist to avoid. The number of levels is random and says nothing about position. The hash table stores scores, not ranks; ranks would change for many members on every update."
+   }
+  },
+  {
+   "title": "Scaling the leaderboard past one node",
+   "body": "<p>One Redis instance handles on the order of 100,000 simple operations per second and holds the set in memory; past that, shard.</p><ul><li><b>Shard by player id</b> (hash). Writes spread evenly. Top-k = ask each of S shards for its top k and merge: the global top k is always contained in the union of the shards' top k. Rank = sum over shards of \"how many members have a higher score here\" (<code>ZCOUNT key (score +inf</code>), S calls per rank query.</li><li><b>Shard by score range</b>: top-k hits one shard, and rank = (members on higher shards, a cached count) + local rank. But hot ranges are uneven and a score change moves a player between shards.</li><li><b>Approximate rank</b> for the long tail: keep a histogram of scores in buckets; rank is about (players in higher buckets) + position inside the bucket. \"You are in the top 12%\" is honest and cheap.</li><li><b>Per-period boards</b> (daily, weekly) as separate keys with a TTL, instead of deleting members.</li></ul><p>Durability: Redis is the serving index, not the system of record. Score events go to a log (Kafka) and a database; the sorted set can be rebuilt from them.</p>",
+   "check": {
+    "q": "A leaderboard is hash-sharded by player id across 8 Redis shards. Which statements are true?",
+    "options": [
+     "Asking each shard for its top 10 and merging gives the exact global top 10",
+     "Global rank of a player needs a count of higher scores from every shard",
+     "Score-range sharding makes top-k a single-shard query but can create hot shards",
+     "Hash sharding means a score update must touch all 8 shards",
+     "If Redis loses the set, the board can be rebuilt from the score event log"
+    ],
+    "answer": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "why": "Any member of the global top 10 is in the top 10 of its own shard, so the merge is exact. Rank needs counts from every shard because higher-scoring players are spread everywhere. Score ranges put the top on one shard (good for top-k) but concentrate activity unevenly. With hash sharding an update touches only the player's shard. Keeping the event log as the source of truth makes the sorted set a rebuildable cache."
+   }
+  },
+  {
+   "title": "Trending: counting an unbounded key space with a count-min sketch",
+   "body": "<p>Hashtags are unbounded: millions of distinct strings per hour, most seen once. An exact hash map of counters grows without limit. A <b>count-min sketch</b> uses fixed memory: <code>d</code> rows of <code>w</code> counters, one hash function per row.</p><ul><li><b>add(key)</b>: in every row, increment counter <code>[row][h_row(key)]</code>.</li><li><b>estimate(key)</b>: the minimum of those d counters.</li></ul><p>Collisions only add to a counter, so every row overestimates and the minimum is the tightest bound: the sketch never undercounts. Cormode and Muthukrishnan's guarantee: with <code>w = ceil(e/epsilon)</code> and <code>d = ceil(ln(1/delta))</code>, the estimate exceeds the true count by at most <code>epsilon x N</code> (N = total events) with probability at least 1 - delta. For epsilon = 0.001 and delta = 0.01: w = 2,719 and d = 5, about 13,600 counters, 109 KB as 64-bit longs, whatever the number of distinct keys.</p><p>The trace uses a tiny sketch (w = 4, d = 2). Cells 0 to 3 are row 0, cells 4 to 7 are row 1. Assumed hashes: #a goes to row0 slot 1 and row1 slot 2; #b to row0 slot 3 and row1 slot 2; #c to row0 slot 1 and row1 slot 0.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0,
+       0
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "true counts: {}",
+      "note": "Empty sketch: 2 rows x 4 counters."
+     },
+     {
+      "cells": [
+       0,
+       1,
+       0,
+       0,
+       0,
+       0,
+       1,
+       0
+      ],
+      "hot": [
+       1,
+       6
+      ],
+      "pointers": {
+       "#a": 1
+      },
+      "state": "true: #a=1",
+      "note": "add #a: row 0 slot 1 and row 1 slot 2 (cell 6)."
+     },
+     {
+      "cells": [
+       0,
+       2,
+       0,
+       0,
+       0,
+       0,
+       2,
+       0
+      ],
+      "hot": [
+       1,
+       6
+      ],
+      "pointers": {
+       "#a": 1
+      },
+      "state": "true: #a=2",
+      "note": "add #a again."
+     },
+     {
+      "cells": [
+       0,
+       2,
+       0,
+       1,
+       0,
+       0,
+       3,
+       0
+      ],
+      "hot": [
+       3,
+       6
+      ],
+      "pointers": {
+       "#b": 3
+      },
+      "state": "true: #a=2 #b=1",
+      "note": "add #b: row 0 slot 3, row 1 slot 2. Row 1 collides with #a: cell 6 now mixes both."
+     },
+     {
+      "cells": [
+       0,
+       3,
+       0,
+       1,
+       1,
+       0,
+       3,
+       0
+      ],
+      "hot": [
+       1,
+       4
+      ],
+      "pointers": {
+       "#c": 1
+      },
+      "state": "true: #a=2 #b=1 #c=1",
+      "note": "add #c: row 0 slot 1 (collides with #a in row 0), row 1 slot 0."
+     },
+     {
+      "cells": [
+       0,
+       4,
+       0,
+       1,
+       1,
+       0,
+       4,
+       0
+      ],
+      "hot": [
+       1,
+       6
+      ],
+      "pointers": {
+       "#a": 1
+      },
+      "state": "true: #a=3 #b=1 #c=1",
+      "note": "add #a a third time."
+     },
+     {
+      "cells": [
+       0,
+       4,
+       0,
+       1,
+       1,
+       0,
+       4,
+       0
+      ],
+      "hot": [
+       1,
+       6
+      ],
+      "pointers": {
+       "q": 1
+      },
+      "state": "estimate(#a) = min(4, 4) = 4, true 3",
+      "note": "#a collided in BOTH rows (with #c in row 0, #b in row 1), so even the minimum overestimates by 1."
+     },
+     {
+      "cells": [
+       0,
+       4,
+       0,
+       1,
+       1,
+       0,
+       4,
+       0
+      ],
+      "hot": [
+       3,
+       6
+      ],
+      "pointers": {
+       "q": 3
+      },
+      "state": "estimate(#b) = min(1, 4) = 1, true 1",
+      "note": "Row 0 had no collision for #b, so the minimum is exact. More rows mean more chances that some row is clean."
+     }
+    ]
+   },
+   "check": {
+    "q": "A count-min sketch with w = 1,000 and d = 4 has absorbed N = 2,000,000 events. Which statements are true?",
+    "options": [
+     "estimate(k) can be lower than k's true count if k collided with many keys",
+     "The typical overestimate grows with N, so without windowing or decay old traffic keeps inflating estimates",
+     "Doubling w roughly halves the error bound epsilon x N",
+     "Adding rows (larger d) shrinks the error bound itself rather than the probability of exceeding it",
+     "The sketch can list which keys it has seen"
+    ],
+    "answer": [
+     1,
+     2
+    ],
+    "why": "Collisions only add, so the sketch never underestimates. The error bound is epsilon x N with epsilon about e/w, so it grows with total volume and shrinks as w grows. Depth controls the failure probability delta, not the bound. A sketch stores counters, not keys, so it cannot enumerate them, which is why you pair it with a heap of candidates."
+   }
+  },
+  {
+   "title": "Count-min plus a heap: top-k over time windows",
+   "body": "<p>The sketch answers \"how many times did I see #x?\" but not \"which keys are biggest?\". Pair it with a <b>min-heap of k candidates</b>:</p><ol><li>For each event: add to the sketch, read its estimate.</li><li>If the key is already a candidate, update its estimate. Else if the heap has fewer than k, insert. Else if the estimate beats the heap's minimum, evict the minimum and insert.</li></ol><p>Memory: the sketch plus k entries. Error: a key's estimate is inflated by at most about epsilon x N, so with N = 10 million events per window and epsilon = 0.0001 a hashtag needs a margin of about 1,000 over the k-th to be ranked reliably.</p><p><b>Time</b>: trending means \"now\", so count per window. Keep one sketch per minute and answer \"last 10 minutes\" by combining the last 10 (count-min sketches with the same hashes add cell by cell), or decay counters exponentially. <b>Trending is not the same as popular</b>: rank by acceleration, for example this window's count divided by a baseline from the previous hours, or a z-score, so that \"#goodmorning\" (big every day) does not top the list.</p><p>Alternatives: <b>Space-Saving</b> (Metwally et al.) and <b>Misra-Gries</b> keep k counters directly with deterministic error bounds; <b>HeavyKeeper</b> decays counters of colliding keys.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n E[\"tweet events\"] --> K[\"Kafka topic, partitioned by hashtag\"]\n K --> W1[\"worker 1: per-minute CMS + top-k heap\"]\n K --> W2[\"worker 2: per-minute CMS + top-k heap\"]\n W1 --> M[\"merger: union of candidates, add sketches, rank by velocity vs baseline\"]\n W2 --> M\n M --> C[(\"trending cache, per region\")]\n C --> API[\"GET /trending\"]"
+   },
+   "check": {
+    "q": "Workers each keep a top-100 heap over their own Kafka partitions, which are partitioned by hashtag. Which statements are true?",
+    "options": [
+     "Because a hashtag's events all land in one partition, merging the workers' top-100 lists gives a correct global top 100, up to sketch error",
+     "If events were partitioned randomly instead, a tag spread thinly across workers could miss every local top 100 yet be globally top",
+     "Ranking by raw count over the last hour is a good definition of trending",
+     "Per-minute sketches can be summed into a 10-minute sketch because they share the same hash functions and width"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Partitioning by key keeps each tag's full count on one worker, so the global top is the top of the union. Random partitioning splits a tag's count across workers, and a tag at rank 150 on each of 10 workers might be first globally. Raw count favours perennially popular tags; trending needs velocity relative to a baseline. Count-min sketches with identical dimensions and hash functions are linear, so cell-wise addition gives the sketch of the combined stream."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<p><b>Redis</b>: sorted sets as above (dict plus skip list with spans; compact listpack encoding for small sets). <code>ZADD</code>, <code>ZINCRBY</code> and <code>ZREVRANK</code> are O(log N); <code>ZREVRANGE</code> is O(log N + M) for M returned members. Game studios commonly run leaderboards this way, with per-season keys and periodic snapshots to durable storage.</p><p><b>Redis Stack / RedisBloom</b> adds probabilistic types: <code>CMS.INCRBY</code> and <code>CMS.QUERY</code> for count-min, and <code>TOPK.ADD</code> / <code>TOPK.LIST</code> for heavy hitters, which RedisBloom documents as based on the HeavyKeeper algorithm.</p><p><b>Twitter/X trends</b>: the company has said publicly that trends favour topics that are popular <i>now</i> over ones that have been popular for a while, and are tailored by location. Public material does not specify the exact algorithm, so treat \"count-min plus velocity\" as the standard interview design, not Twitter's documented internals.</p><p><b>Stream processors</b>: Flink and Kafka Streams implement the windowing (tumbling, sliding, session) with keyed state; Apache DataSketches provides production frequent-items and count-min style sketches used by Druid and others.</p>",
+   "check": {
+    "q": "Which statements match how these systems actually work?",
+    "options": [
+     "ZREVRANGE key 0 99 costs O(log N + 100)",
+     "A Redis sorted set with 50 members of 10 bytes each uses the skip list encoding by default",
+     "RedisBloom's TOPK type is documented as based on HeavyKeeper",
+     "Equal scores in a Redis sorted set are ordered by insertion time"
+    ],
+    "answer": [
+     0,
+     2
+    ],
+    "why": "Range by rank is a log-time seek plus M steps along level 0. Small sets (under 128 entries and 64-byte members by default) use the compact listpack encoding, not the skip list. RedisBloom documents TOPK as HeavyKeeper-based. Ties are ordered lexicographically by member, not by insertion time; to prefer whoever got there first, encode time into the score."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements",
+   "prompt": "<p>Design two features for a game platform with a social feed: a global and per-friend leaderboard, and a \"trending hashtags\" panel. List requirements and scope.</p>",
+   "hints": [
+    "Exact or approximate for each?",
+    "How fresh must each be?"
+   ],
+   "reference": "<p><b>Leaderboard</b>: update a player's score after each match; top 100 globally and per region; my rank; my neighbours (5 above and below); daily, weekly and all-time boards; exact for the top, approximate rank acceptable deep in the tail; updates visible within a second.</p><p><b>Trending</b>: top 10 hashtags per region for the last 10 minutes, ranked by acceleration not raw volume; refreshed every 30-60 s; approximate counts acceptable; filter spam and blocked terms.</p><p><b>Out of scope</b>: anti-cheat score validation (assumed upstream), personalised trends. Rejected: one generic \"counting service\" for both, which ignores that one needs exact rank over a bounded set and the other approximate heavy hitters over an unbounded one.</p>",
+   "rubric": [
+    "distinguishes exact leaderboard from approximate trending",
+    "includes my-rank and neighbours",
+    "includes time periods or windows",
+    "states freshness targets",
+    "defines trending as velocity, not raw count",
+    "states out-of-scope items"
+   ]
+  },
+  {
+   "title": "Capacity estimate",
+   "prompt": "<p>Estimate leaderboard memory and write rate, and the trending event rate and sketch size. Show the arithmetic.</p>",
+   "hints": [
+    "Members x bytes per member.",
+    "Events per second x window length gives N for the error bound."
+   ],
+   "reference": "<p><b>Leaderboard</b>: 50M players; 10M daily actives x 10 matches = 100M updates/day = about 1,160/s average, about 12,000/s peak. Memory: 50M x about 100 B = 5 GB per board; daily and weekly boards hold only that period's actives (10M x 100 B = 1 GB). Rank reads: 100M game-over screens/day = about 1,160/s plus leaderboard views. One Redis primary handles this; shard by region or hash for headroom.</p><p><b>Trending</b>: 500M posts/day x 0.3 hashtags = 150M tag events/day = about 1,700/s, peak 20,000/s. Per 10-minute window N = 1,700 x 600 = about 1M. Sketch with epsilon = 0.0001 (error 100 events at N = 1M) and delta = 0.001: w = 27,183, d = 7: 190,000 counters x 8 B = 1.5 MB per minute-sketch; 60 per hour = 90 MB. Tiny.</p><p>Conclusion: memory is not the problem for either; the challenges are rank queries across shards and choosing the trending signal.</p>",
+   "rubric": [
+    "leaderboard update rate with arithmetic",
+    "leaderboard memory per board",
+    "trending events per second and per window",
+    "sketch dimensions from epsilon and delta",
+    "draws a conclusion from the numbers"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the APIs and the Redis keys and durable tables behind them.</p>",
+   "hints": [
+    "One sorted-set key per board and period.",
+    "Where does the source of truth live?"
+   ],
+   "reference": "<pre>POST /scores {playerId, matchId, delta}           (idempotent on matchId)\nGET  /leaderboards/{board}?period=weekly&amp;top=100\nGET  /leaderboards/{board}/players/{id}?neighbours=5   -&gt; rank, score, around\nGET  /trending?region=IN&amp;window=10m                    -&gt; [{tag, count, velocity}]</pre><pre>Redis: lb:{board}:{period}  ZSET member=playerId score=points  (TTL for daily/weekly)\n       applied:{matchId}     SET NX EX 1d   (dedupe)\nDurable: score_events(match_id PK, player_id, delta, ts)  -&gt; Kafka + DB\n         player_totals(player_id, period, score)          (rebuild source)\nTrending: in-memory per-minute CMS + heap in workers; output\n         trending:{region} -&gt; JSON list, refreshed every 30 s</pre><p>Rejected: storing rank in the database, which changes for many rows on every update.</p>",
+   "rubric": [
+    "score update idempotent on a match id",
+    "sorted-set key per board and period",
+    "neighbours query via rank then range",
+    "durable event log or table as source of truth",
+    "trending output precomputed and cached"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Sketch both pipelines from event to API.</p>",
+   "hints": [
+    "Leaderboard: synchronous or via a stream?",
+    "Trending: partitioning key."
+   ],
+   "reference": "<p><b>Leaderboard</b>: game servers emit match results to Kafka; a score service consumes, dedupes on matchId, writes the durable total, then <code>ZINCRBY</code> on each period's key (pipelined). Reads hit Redis replicas; top-100 responses cached for one second. Nightly snapshot of each board to object storage.</p><p><b>Trending</b>: post service emits hashtag events to Kafka partitioned by hashtag; stream workers (Flink or Kafka Streams) keep per-minute count-min sketches and top-k heaps per region; a merger every 30 s unions candidates, sums the last 10 sketches, computes velocity against a baseline (e.g., same hour last week, or last 6 hours), filters blocklisted tags, writes <code>trending:{region}</code> to a cache served by the API.</p><p>Rejected for trending: exact counting in a database with <code>GROUP BY tag ORDER BY count</code> every 30 s, which scans the window repeatedly and grows with the number of distinct tags.</p>",
+   "rubric": [
+    "event log decouples producers from counters",
+    "dedupe before ZINCRBY",
+    "trending partitioned by hashtag",
+    "windowed sketches merged periodically",
+    "precomputed trending served from cache",
+    "names a rejected alternative"
+   ]
+  },
+  {
+   "title": "Deep dive: rank and neighbours at scale",
+   "prompt": "<p>The board has 200M members across 8 hash shards. Design \"my rank\" and \"5 players above and below me\".</p>",
+   "hints": [
+    "Rank = sum of per-shard counts of higher scores.",
+    "Neighbours across shards: think of it as a k-way merge around a score."
+   ],
+   "reference": "<p><b>Rank</b>: read my score from my shard (<code>ZSCORE</code>), then on every shard <code>ZCOUNT key (myScore +inf</code> in parallel and sum; ties need a consistent tie-break (member id), so also count equal scores with smaller ids via <code>ZRANGEBYSCORE</code> on the exact score or encode the tie-break into the score (score x 2^20 + inverted timestamp, within 2^53). Cost: 8 parallel O(log n) calls.</p><p><b>Neighbours</b>: from each shard fetch 5 members just above and 5 just below my score (<code>ZREVRANGEBYSCORE ... LIMIT 0 5</code> and <code>ZRANGEBYSCORE ...</code>), merge the 80 candidates, take the 5 nearest on each side.</p><p><b>Alternative</b>: for the tail, a score histogram (e.g., 10,000 buckets in a separate structure updated per score change) gives \"rank about 1,234,000 (top 0.6%)\" in one read. Exact for the top 10,000 via a dedicated top shard that holds only members above a threshold.</p><p>Rejected: a single 200M-member Redis instance (about 20 GB, a long fork for snapshots and a long full resync on replica failure), or score-range sharding with constant rebalancing.</p>",
+   "rubric": [
+    "rank as a scatter-gather sum of per-shard counts",
+    "handles ties consistently",
+    "neighbours via per-shard range queries and merge",
+    "offers approximate rank for the tail",
+    "explains why not one huge instance"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>What fails, and what does the system do?</p>",
+   "hints": [
+    "Redis primary loss, duplicate events, consumer lag.",
+    "Trending: spam, worker restart losing in-memory sketches."
+   ],
+   "reference": "<ul><li><b>Redis primary fails</b>: replica promoted; asynchronous replication may lose the last few increments. Rebuild or repair from durable player_totals (periodic diff job) so lost increments are restored.</li><li><b>Duplicate match events</b> (at-least-once Kafka): dedupe on matchId with <code>SET NX</code> before <code>ZINCRBY</code>, or make the update absolute (<code>ZADD</code> with the durable total) which is naturally idempotent.</li><li><b>Consumer lag</b>: leaderboard becomes stale but correct; show \"updated N s ago\".</li><li><b>Trending worker restart</b>: in-memory sketches lost; checkpoint state (Flink checkpoints) or rebuild by replaying the last window from Kafka.</li><li><b>Spam and bots</b>: count unique users per tag (a HyperLogLog per tag candidate) instead of raw events, and filter blocklisted tags before publishing.</li><li><b>Merger down</b>: serve the last published trending list with its timestamp.</li></ul>",
+   "rubric": [
+    "handles Redis failover data loss with a rebuild from source",
+    "makes score updates idempotent",
+    "degrades to stale rather than wrong",
+    "recovers sketch state via checkpoint or replay",
+    "addresses spam with unique users or filtering"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why can't a count-min sketch alone answer 'what are the top 10 hashtags'?",
+   "rubric": [
+    "sketch stores counters not keys",
+    "cannot enumerate keys",
+    "needs a candidate set such as a heap",
+    "query by key only"
+   ],
+   "model": "<p>The sketch is a table of counters indexed by hashes; the keys themselves are not stored, so there is nothing to iterate over. It can only answer \"how many for this key?\". To find the biggest keys you must keep candidates as they stream past, which is the heap of k (or a Space-Saving table), using the sketch's estimate to decide who enters and who is evicted.</p>"
+  },
+  {
+   "q": "What breaks if trending is ranked by raw count over the last hour?",
+   "rubric": [
+    "always-popular tags dominate",
+    "nothing new surfaces",
+    "need velocity or baseline comparison",
+    "region and time-of-day effects"
+   ],
+   "model": "<p>Tags that are big every day (#goodmorning, #music) sit at the top permanently and the panel stops showing what is new, which is the whole point. Trending needs a change signal: current window over a baseline (same hour yesterday or last week, or an exponentially decayed average), with a minimum volume so tiny tags with a jump from 1 to 5 do not win. Doing this per region also handles time zones.</p>"
+  },
+  {
+   "q": "When would you NOT use a Redis sorted set for a leaderboard?",
+   "rubric": [
+    "very small boards where a DB query is fine",
+    "boards too large for memory or requiring strict durability",
+    "approximate rank is enough for most users",
+    "complex filters like friends-only better computed on read"
+   ],
+   "model": "<p>For a few thousand entries a database index and a cached top-N is simpler and durable. For boards of billions of entries, or where every increment must be durable before acknowledgement, Redis's in-memory, asynchronously replicated model is the wrong core; use a durable store plus a histogram for approximate rank. Friends-only boards (a few hundred members) are better computed on read: fetch the friends' scores (<code>ZMSCORE</code> or a DB query) and sort in the service, rather than keeping millions of tiny sorted sets.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build the three cores in one file:</p><ul><li><code>Leaderboard</code>: like a Redis sorted set. <code>incr</code> (ZINCRBY), <code>score</code>, <code>rank</code> (0-based from the top, -1 if unknown), <code>top(n)</code>. Order by score descending, ties by member ascending. (Redis's own tie order is lexicographic by member, reversed for ZREVRANGE; we fix one rule to keep tests simple.)</li><li><code>CountMin</code>: <code>width</code> x <code>depth</code> counters, a different hash per row, estimate = minimum. Must never underestimate.</li><li><code>HeavyHitters</code>: count-min plus at most k candidates; a newcomer enters if there is room or its estimate beats the current minimum. <code>top()</code> by estimate descending, then key ascending.</li></ul><p>Run with JDK 21: <code>java TopK.java</code>.</p>",
+  "filename": "TopK.java",
+  "run": "java TopK.java",
+  "starter": "import java.util.*;\n\npublic class TopK {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // ---------- Leaderboard (sorted-set semantics) ----------\n        Leaderboard lb = new Leaderboard();\n        failed += check(\"empty: rank of unknown is -1\", lb.rank(\"ghost\") == -1);\n        failed += check(\"empty: top is empty\", lb.top(3).isEmpty());\n        lb.incr(\"ann\", 50);\n        lb.incr(\"bob\", 80);\n        lb.incr(\"cat\", 50);\n        lb.incr(\"dan\", 10);\n        failed += check(\"top 2 by score\", lb.top(2).equals(List.of(\"bob\", \"ann\")));\n        failed += check(\"ties broken by name ascending\", lb.top(4).equals(List.of(\"bob\", \"ann\", \"cat\", \"dan\")));\n        failed += check(\"rank is 0-based from the top\", lb.rank(\"bob\") == 0 && lb.rank(\"cat\") == 2 && lb.rank(\"dan\") == 3);\n        lb.incr(\"dan\", 100); // dan 110: update moves the member, it does not duplicate it\n        failed += check(\"increment moves member\", lb.rank(\"dan\") == 0 && lb.size() == 4 && lb.score(\"dan\") == 110);\n        lb.incr(\"bob\", -75); // bob 5\n        failed += check(\"negative increment\", lb.top(4).equals(List.of(\"dan\", \"ann\", \"cat\", \"bob\")));\n        failed += check(\"top(n) larger than size\", lb.top(10).size() == 4);\n        failed += check(\"score of unknown is 0\", lb.score(\"ghost\") == 0);\n\n        // ---------- Count-min sketch ----------\n        CountMin one = new CountMin(1, 1);\n        one.add(\"x\", 3);\n        one.add(\"y\", 4);\n        failed += check(\"width 1: every key collides, estimate = total\", one.estimate(\"x\") == 7 && one.estimate(\"never\") == 7);\n\n        CountMin cm = new CountMin(1024, 4);\n        failed += check(\"fresh sketch estimates 0\", cm.estimate(\"a\") == 0);\n        Map<String, Integer> truth = new HashMap<>();\n        long seed = 42;\n        for (int i = 0; i < 50_000; i++) {\n            seed = seed * 6364136223846793005L + 1442695040888963407L; // deterministic LCG\n            String k = \"k\" + Math.floorMod(seed >>> 33, 5_000);\n            cm.add(k, 1);\n            truth.merge(k, 1, Integer::sum);\n        }\n        boolean never = true;\n        long worst = 0;\n        for (var e : truth.entrySet()) {\n            long est = cm.estimate(e.getKey());\n            if (est < e.getValue()) never = false;\n            worst = Math.max(worst, est - e.getValue());\n        }\n        failed += check(\"never underestimates\", never);\n        // e / width * N = 2.718 / 1024 * 50,000 = about 133: the bound holds with high probability per key\n        failed += check(\"overestimate stays within about e*N/width\", worst <= 133);\n\n        // ---------- Heavy hitters: count-min + min-heap of size k ----------\n        HeavyHitters hh = new HeavyHitters(3, new CountMin(2048, 4));\n        failed += check(\"no events: empty top\", hh.top().isEmpty());\n        int u = 0;\n        for (int i = 0; i < 3_000; i++) {\n            if (i % 3 == 0) hh.offer(\"#a\");          // 1,000\n            if (i % 6 == 0) hh.offer(\"#b\");          // 500\n            if (i % 10 == 0) hh.offer(\"#c\");         // 300\n            if (i % 30 == 0) hh.offer(\"#d\");         // 100\n            hh.offer(\"#u\" + (u++));                  // 3,000 one-off tags\n        }\n        failed += check(\"top-3 heavy hitters in order\", hh.top().equals(List.of(\"#a\", \"#b\", \"#c\")));\n\n        HeavyHitters small = new HeavyHitters(5, new CountMin(256, 4));\n        small.offer(\"x\"); small.offer(\"x\"); small.offer(\"y\");\n        failed += check(\"fewer distinct keys than k\", small.top().equals(List.of(\"x\", \"y\")));\n\n        HeavyHitters late = new HeavyHitters(2, new CountMin(512, 4));\n        for (int i = 0; i < 50; i++) { late.offer(\"old1\"); late.offer(\"old2\"); }\n        for (int i = 0; i < 120; i++) late.offer(\"rising\");\n        failed += check(\"a late riser displaces the minimum\", late.top().equals(List.of(\"rising\", \"old1\")) || late.top().equals(List.of(\"rising\", \"old2\")));\n        failed += check(\"heap holds at most k\", late.top().size() == 2);\n\n        // ---------- Large leaderboard ----------\n        Leaderboard big = new Leaderboard();\n        for (int i = 0; i < 100_000; i++) big.incr(\"p\" + i, (i * 7919L) % 100_003);\n        long target = big.score(\"p12345\");\n        int above = 0;\n        long max = Long.MIN_VALUE;\n        for (int i = 0; i < 100_000; i++) {\n            long s = big.score(\"p\" + i);\n            String m = \"p\" + i;\n            max = Math.max(max, s);\n            if (s > target || (s == target && m.compareTo(\"p12345\") < 0)) above++;\n        }\n        failed += check(\"large: rank matches brute force\", big.rank(\"p12345\") == above);\n        failed += check(\"large: top-1 has the max score\", big.top(1).size() == 1 && big.score(big.top(1).get(0)) == max);\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    /**\n     * Sorted-set leaderboard (like a Redis ZSET). Order: score descending, then member ascending.\n     * Hint: a HashMap for scores plus an ordered set whose comparator reads the map.\n     * Careful: remove a member from the ordered set BEFORE changing its score.\n     */\n    static final class Leaderboard {\n        void incr(String member, long delta) { /* TODO: like ZINCRBY */ }\n\n        long score(String member) { return -1; /* TODO: 0 for unknown */ }\n\n        int size() { return -1; /* TODO */ }\n\n        /** 0-based position from the top, -1 if unknown. */\n        int rank(String member) { return -2; /* TODO */ }\n\n        /** First n members in order (fewer if the board is smaller). */\n        List<String> top(int n) { return List.of(\"TODO\"); }\n    }\n\n    /** Count-min sketch: depth rows of width counters; each row hashes the key differently. */\n    static final class CountMin {\n        CountMin(int width, int depth) { /* TODO */ }\n\n        void add(String key, long count) { /* TODO: bump one counter per row */ }\n\n        /** Never below the true count. Which row's counter is the tightest bound? */\n        long estimate(String key) { return -1; /* TODO */ }\n    }\n\n    /** Top-k heavy hitters: count every event in the sketch, keep only k candidates. */\n    static final class HeavyHitters {\n        HeavyHitters(int k, CountMin cms) { /* TODO */ }\n\n        /** Add one occurrence. A non-candidate enters if there is room or its estimate beats the minimum. */\n        void offer(String key) { /* TODO */ }\n\n        /** Candidates by estimate descending, then key ascending. */\n        List<String> top() { return List.of(\"TODO\"); }\n    }\n}\n",
+  "solution": "import java.util.*;\n\npublic class TopK {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // ---------- Leaderboard (sorted-set semantics) ----------\n        Leaderboard lb = new Leaderboard();\n        failed += check(\"empty: rank of unknown is -1\", lb.rank(\"ghost\") == -1);\n        failed += check(\"empty: top is empty\", lb.top(3).isEmpty());\n        lb.incr(\"ann\", 50);\n        lb.incr(\"bob\", 80);\n        lb.incr(\"cat\", 50);\n        lb.incr(\"dan\", 10);\n        failed += check(\"top 2 by score\", lb.top(2).equals(List.of(\"bob\", \"ann\")));\n        failed += check(\"ties broken by name ascending\", lb.top(4).equals(List.of(\"bob\", \"ann\", \"cat\", \"dan\")));\n        failed += check(\"rank is 0-based from the top\", lb.rank(\"bob\") == 0 && lb.rank(\"cat\") == 2 && lb.rank(\"dan\") == 3);\n        lb.incr(\"dan\", 100); // dan 110: update moves the member, it does not duplicate it\n        failed += check(\"increment moves member\", lb.rank(\"dan\") == 0 && lb.size() == 4 && lb.score(\"dan\") == 110);\n        lb.incr(\"bob\", -75); // bob 5\n        failed += check(\"negative increment\", lb.top(4).equals(List.of(\"dan\", \"ann\", \"cat\", \"bob\")));\n        failed += check(\"top(n) larger than size\", lb.top(10).size() == 4);\n        failed += check(\"score of unknown is 0\", lb.score(\"ghost\") == 0);\n\n        // ---------- Count-min sketch ----------\n        CountMin one = new CountMin(1, 1);\n        one.add(\"x\", 3);\n        one.add(\"y\", 4);\n        failed += check(\"width 1: every key collides, estimate = total\", one.estimate(\"x\") == 7 && one.estimate(\"never\") == 7);\n\n        CountMin cm = new CountMin(1024, 4);\n        failed += check(\"fresh sketch estimates 0\", cm.estimate(\"a\") == 0);\n        Map<String, Integer> truth = new HashMap<>();\n        long seed = 42;\n        for (int i = 0; i < 50_000; i++) {\n            seed = seed * 6364136223846793005L + 1442695040888963407L; // deterministic LCG\n            String k = \"k\" + Math.floorMod(seed >>> 33, 5_000);\n            cm.add(k, 1);\n            truth.merge(k, 1, Integer::sum);\n        }\n        boolean never = true;\n        long worst = 0;\n        for (var e : truth.entrySet()) {\n            long est = cm.estimate(e.getKey());\n            if (est < e.getValue()) never = false;\n            worst = Math.max(worst, est - e.getValue());\n        }\n        failed += check(\"never underestimates\", never);\n        // e / width * N = 2.718 / 1024 * 50,000 = about 133: the bound holds with high probability per key\n        failed += check(\"overestimate stays within about e*N/width\", worst <= 133);\n\n        // ---------- Heavy hitters: count-min + min-heap of size k ----------\n        HeavyHitters hh = new HeavyHitters(3, new CountMin(2048, 4));\n        failed += check(\"no events: empty top\", hh.top().isEmpty());\n        int u = 0;\n        for (int i = 0; i < 3_000; i++) {\n            if (i % 3 == 0) hh.offer(\"#a\");          // 1,000\n            if (i % 6 == 0) hh.offer(\"#b\");          // 500\n            if (i % 10 == 0) hh.offer(\"#c\");         // 300\n            if (i % 30 == 0) hh.offer(\"#d\");         // 100\n            hh.offer(\"#u\" + (u++));                  // 3,000 one-off tags\n        }\n        failed += check(\"top-3 heavy hitters in order\", hh.top().equals(List.of(\"#a\", \"#b\", \"#c\")));\n\n        HeavyHitters small = new HeavyHitters(5, new CountMin(256, 4));\n        small.offer(\"x\"); small.offer(\"x\"); small.offer(\"y\");\n        failed += check(\"fewer distinct keys than k\", small.top().equals(List.of(\"x\", \"y\")));\n\n        HeavyHitters late = new HeavyHitters(2, new CountMin(512, 4));\n        for (int i = 0; i < 50; i++) { late.offer(\"old1\"); late.offer(\"old2\"); }\n        for (int i = 0; i < 120; i++) late.offer(\"rising\");\n        failed += check(\"a late riser displaces the minimum\", late.top().equals(List.of(\"rising\", \"old1\")) || late.top().equals(List.of(\"rising\", \"old2\")));\n        failed += check(\"heap holds at most k\", late.top().size() == 2);\n\n        // ---------- Large leaderboard ----------\n        Leaderboard big = new Leaderboard();\n        for (int i = 0; i < 100_000; i++) big.incr(\"p\" + i, (i * 7919L) % 100_003);\n        long target = big.score(\"p12345\");\n        int above = 0;\n        long max = Long.MIN_VALUE;\n        for (int i = 0; i < 100_000; i++) {\n            long s = big.score(\"p\" + i);\n            String m = \"p\" + i;\n            max = Math.max(max, s);\n            if (s > target || (s == target && m.compareTo(\"p12345\") < 0)) above++;\n        }\n        failed += check(\"large: rank matches brute force\", big.rank(\"p12345\") == above);\n        failed += check(\"large: top-1 has the max score\", big.top(1).size() == 1 && big.score(big.top(1).get(0)) == max);\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    /**\n     * Sorted-set leaderboard: a hash map for score lookup plus an ordered index, the same pairing\n     * Redis uses (dict + skiplist). Order: score descending, then member ascending.\n     * Note: rank() via headSet().size() is O(n) on java.util.TreeSet; Redis keeps a \"span\" on every\n     * skiplist link so ZRANK is O(log n).\n     */\n    static final class Leaderboard {\n        private final Map<String, Long> scores = new HashMap<>();\n        private final TreeSet<String> order = new TreeSet<>((a, b) -> {\n            int c = Long.compare(scores.get(b), scores.get(a));\n            return c != 0 ? c : a.compareTo(b);\n        });\n\n        void incr(String member, long delta) {\n            if (scores.containsKey(member)) order.remove(member); // remove BEFORE the key changes\n            scores.merge(member, delta, Long::sum);\n            order.add(member);\n        }\n\n        long score(String member) { return scores.getOrDefault(member, 0L); }\n\n        int size() { return scores.size(); }\n\n        int rank(String member) {\n            if (!scores.containsKey(member)) return -1;\n            return order.headSet(member).size();\n        }\n\n        List<String> top(int n) {\n            List<String> out = new ArrayList<>();\n            for (String m : order) {\n                if (out.size() == n) break;\n                out.add(m);\n            }\n            return out;\n        }\n    }\n\n    /** Count-min sketch: depth rows of width counters; each row has its own hash. */\n    static final class CountMin {\n        private final int width, depth;\n        private final long[][] table;\n\n        CountMin(int width, int depth) {\n            this.width = width;\n            this.depth = depth;\n            this.table = new long[depth][width];\n        }\n\n        private int slot(String key, int row) {\n            long h = key.hashCode() * 0x9E3779B97F4A7C15L + (row + 1) * 0xC2B2AE3D27D4EB4FL;\n            h ^= h >>> 33; h *= 0xFF51AFD7ED558CCDL; h ^= h >>> 33; h *= 0xC4CEB9FE1A85EC53L; h ^= h >>> 33;\n            return (int) Math.floorMod(h, (long) width);\n        }\n\n        void add(String key, long count) {\n            for (int r = 0; r < depth; r++) table[r][slot(key, r)] += count;\n        }\n\n        /** Minimum over rows: collisions only ever add, so the smallest counter is the tightest upper bound. */\n        long estimate(String key) {\n            long best = Long.MAX_VALUE;\n            for (int r = 0; r < depth; r++) best = Math.min(best, table[r][slot(key, r)]);\n            return best;\n        }\n    }\n\n    /** Top-k heavy hitters: count every event in the sketch, keep only k candidates in a min-ordered set. */\n    static final class HeavyHitters {\n        private final int k;\n        private final CountMin cms;\n        private final Map<String, Long> est = new HashMap<>();\n        private final TreeSet<String> heap = new TreeSet<>((a, b) -> {\n            int c = Long.compare(est.get(a), est.get(b)); // smallest estimate first\n            return c != 0 ? c : b.compareTo(a);\n        });\n\n        HeavyHitters(int k, CountMin cms) { this.k = k; this.cms = cms; }\n\n        void offer(String key) {\n            cms.add(key, 1);\n            long e = cms.estimate(key);\n            if (est.containsKey(key)) {          // already a candidate: re-key it\n                heap.remove(key);\n                est.put(key, e);\n                heap.add(key);\n            } else if (heap.size() < k) {\n                est.put(key, e);\n                heap.add(key);\n            } else if (e > est.get(heap.first())) { // beats the current minimum\n                String evicted = heap.pollFirst();\n                est.remove(evicted);\n                est.put(key, e);\n                heap.add(key);\n            }\n        }\n\n        /** Candidates by estimate descending, then key ascending. */\n        List<String> top() {\n            List<String> out = new ArrayList<>(heap.descendingSet());\n            out.sort((a, b) -> {\n                int c = Long.compare(est.get(b), est.get(a));\n                return c != 0 ? c : a.compareTo(b);\n            });\n            return out;\n        }\n    }\n}\n",
+  "rubric": [
+   "removes a member from the ordered index before changing its score",
+   "ties broken deterministically",
+   "rank -1 for unknown, 0-based otherwise",
+   "count-min estimate is the minimum over rows",
+   "independent hash per row",
+   "heap never exceeds k and evicts the minimum",
+   "passes the large leaderboard case"
+  ]
+ },
+ "test": [
+  {
+   "q": "Why does Redis pair a hash table with the skip list in a sorted set?",
+   "options": [
+    "To store ranks",
+    "To replicate the data",
+    "Because skip lists cannot store strings",
+    "For O(1) score lookup by member, needed for ZSCORE and to find the node to move on update"
+   ],
+   "answer": 3,
+   "why": "Finding a member's current score by name in the skip list alone would be O(n); the hash table makes it O(1), after which the skip-list node is located by (score, member)."
+  },
+  {
+   "q": "What makes ZREVRANK O(log N) in Redis?",
+   "options": [
+    "Each skip-list link stores a span; summing spans along the search path gives the rank",
+    "Ranks are cached in the hash table",
+    "Redis scans in parallel",
+    "The listpack encoding"
+   ],
+   "answer": 0,
+   "why": "Spans turn the search path into a running position count."
+  },
+  {
+   "q": "A count-min sketch has w = 2,000, d = 5 and has seen N = 4,000,000 events. Roughly what is the error bound epsilon x N, with epsilon = e/w?",
+   "options": [
+    "about 54",
+    "about 544",
+    "about 5,437",
+    "about 54,366"
+   ],
+   "answer": 2,
+   "why": "epsilon = 2.718 / 2,000 = 0.00136; x 4,000,000 = about 5,437. It holds with probability about 1 - e^-5, about 99.3%."
+  },
+  {
+   "q": "Which statements about count-min sketches are true?",
+   "options": [
+    "They never underestimate",
+    "Sketches with the same dimensions and hash functions can be added cell by cell",
+    "They store every distinct key",
+    "Error depends on total stream volume N"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Collisions only add, so no underestimate; the structure is linear, so sketches merge by addition; the bound is epsilon x N. Keys are not stored."
+  },
+  {
+   "q": "8 hash shards each return their top 100. Is the merged top 100 exact?",
+   "options": [
+    "Yes, every global top-100 member is in its own shard's top 100",
+    "No, you need each shard's top 800",
+    "Only if shards are equal size",
+    "Only with score-range sharding"
+   ],
+   "answer": 0,
+   "why": "If a member is in the global top 100, at most 99 members anywhere beat it, so at most 99 on its shard: it is in its shard's top 100."
+  },
+  {
+   "q": "Trending should be ranked by...",
+   "options": [
+    "raw count in the last 24 hours",
+    "current-window volume relative to a baseline, with a minimum volume",
+    "number of distinct hashtags",
+    "alphabetical order of tags"
+   ],
+   "answer": 1,
+   "why": "Trending means unusually active now, so it is a velocity or anomaly signal; the minimum volume stops tiny tags from winning on ratio alone."
+  },
+  {
+   "q": "Score events arrive at least once from Kafka. How do you keep ZINCRBY from double-counting?",
+   "options": [
+    "Use ZADD with the authoritative total from the durable store, or dedupe on matchId with SET NX before incrementing",
+    "Turn on Redis AOF",
+    "Use a bigger Redis instance",
+    "Read from a replica"
+   ],
+   "answer": 0,
+   "why": "An absolute set is idempotent; a dedupe key turns the increment into effectively-once. AOF makes Redis durable, but it does not stop a duplicate event from being applied twice."
+  },
+  {
+   "q": "Why is a 200M-member single Redis instance a poor choice for one board?",
+   "options": [
+    "Redis cannot hold more than 2^32 members in a set",
+    "Sorted sets do not support that many members",
+    "Skip lists degrade to O(n) above 100M",
+    "About 20 GB in one process means long fork/snapshot times and slow full resyncs after a replica failure"
+   ],
+   "answer": 3,
+   "why": "Redis sets can hold far more; the operational cost of a huge single instance (snapshots, resync, one-node blast radius) is the problem."
+  },
+  {
+   "q": "Which algorithms find heavy hitters in a stream with bounded memory?",
+   "options": [
+    "Space-Saving",
+    "Misra-Gries",
+    "Count-min sketch with a min-heap",
+    "Sorting the whole stream at the end of the day"
+   ],
+   "answer": [
+    0,
+    1,
+    2
+   ],
+   "why": "The first three keep bounded state while streaming. Sorting the whole stream needs memory proportional to the stream (or external sorting), and only answers after the fact."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Redis sorted set internals for a large set?",
+   "a": "<p>A hash table (member to score) plus a skip list ordered by (score, member) with spans on links.</p>"
+  },
+  {
+   "q": "How are ties ordered in a Redis sorted set?",
+   "a": "<p>Lexicographically by member bytes (reversed in ZREVRANGE); encode time in the score to prefer earlier achievers.</p>"
+  },
+  {
+   "q": "Count-min sketch dimensions for error epsilon and confidence 1 - delta?",
+   "a": "<p>w = ceil(e / epsilon), d = ceil(ln(1 / delta)); error at most epsilon x N with probability at least 1 - delta.</p>"
+  },
+  {
+   "q": "Why is the count-min estimate the minimum over rows?",
+   "a": "<p>Every row only overestimates (collisions add), so the smallest counter is the tightest upper bound.</p>"
+  },
+  {
+   "q": "What do you pair with a count-min sketch to get top-k?",
+   "a": "<p>A min-heap (or ordered set) of k candidate keys with their estimates.</p>"
+  },
+  {
+   "q": "Global rank with hash-sharded sorted sets?",
+   "a": "<p>Sum over shards of the count of members with higher scores (ZCOUNT), plus a consistent tie rule.</p>"
+  },
+  {
+   "q": "Trending vs popular?",
+   "a": "<p>Trending = current window compared with a baseline (velocity); popular = raw volume.</p>"
+  },
+  {
+   "q": "Default threshold for Redis's compact sorted-set encoding?",
+   "a": "<p>128 entries and 64-byte members (zset-max-listpack-entries / -value); above that, skip list plus hash table.</p>"
+  }
+ ]
+}

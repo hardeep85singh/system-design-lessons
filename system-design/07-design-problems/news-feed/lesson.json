@@ -1,0 +1,510 @@
+{
+ "id": "sd-news-feed-v1",
+ "title": "Design a News Feed (fan-out, celebrities, ranking)",
+ "kind": "system-design",
+ "level": "medium",
+ "category": "07-design-problems",
+ "minutes": 60,
+ "learner": "cloud engineer on a MapR team, strong in distributed systems, storage, OS and file systems; codes Java/Go/C++; preparing for L5/SD3 at MANGO and building deep internal knowledge; angle: read vs write amplification, the hybrid fan-out for celebrities, and the candidate-then-rank pipeline real feeds use",
+ "why": "<p>A home feed answers one query over and over: <b>the best recent posts from the people I follow</b>. It is read far more often than anything is posted, it touches hundreds of authors per read, and a few authors have tens of millions of followers.</p><p>You can pay for that merge at read time (fan-out on read), at write time (fan-out on write), or split it. Each choice moves cost between two very different load shapes, and the celebrity case breaks whichever single choice you make.</p>",
+ "analogy": "<p>Fan-out on write is like a materialised view: you keep a precomputed result per user and update it on every insert, so reads are a single lookup. Fan-out on read is like running the join at query time. The celebrity problem is the classic case where maintaining the view costs more than it saves, so you leave that part un-materialised and join it at read time.</p><p>Where it breaks: a database view is exact and consistent. A feed is deliberately lossy (capped length, skipped inactive users, late fan-out) and ranked, so \"correct\" means \"good enough and fast\", not \"equal to the query\".</p>",
+ "steps": [
+  {
+   "title": "Fan-out on read: the obvious query",
+   "body": "<p>Store each post once in an author-ordered timeline. To build alice's feed, look up the ~300 accounts she follows, fetch the newest posts from each author timeline, merge by time, return the top 50.</p><p>Writes are cheap: one insert. Reads are expensive: 300 lookups that land on many shards (posts are partitioned by author), then a merge. Feeds are read far more than posts are written, so you are optimising the rare operation and punishing the common one. Tail latency is the real killer: a read that fans out to 300 shards waits for the slowest of them.</p>",
+   "check": {
+    "q": "Alice follows 300 authors spread across 300 shards. Each shard has p99 latency of 50 ms, independently. Which statements are true?",
+    "options": [
+     "Her feed read almost always waits for at least one shard's slow tail",
+     "The chance that none of the 300 shards is slower than its p99 is about 0.99^300, roughly 5%",
+     "Fan-out on read keeps each post stored once, so posting is cheap",
+     "The p99 of the feed read equals the p99 of one shard, 50 ms",
+     "Fan-out on read cannot show a post to a user who followed the author after it was written"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "0.99^300 is about 0.049, so about 95% of reads hit at least one slow shard: the read's tail is far worse than one shard's p99 (this is the tail-at-scale effect). Posting is one insert. Fan-out on read reads the author's timeline at query time, so a new follower does see older posts; it is fan-out on write that misses them without a backfill."
+   }
+  },
+  {
+   "title": "Fan-out on write: precompute every inbox",
+   "body": "<p>When bob posts, a fan-out worker looks up his followers and appends the post id to each follower's <b>inbox</b> (a capped list kept in memory, for example a Redis list). A feed read is now one inbox read plus hydration (turning ids into post objects from a cache).</p><ul><li><b>Store ids, not posts:</b> an inbox entry is a post id, author id and a few flags, about 16-24 bytes. Edits and deletes then happen in one place and are seen everywhere.</li><li><b>Cap the inbox:</b> nobody scrolls back 10,000 posts. Keep the newest N (Twitter described about 800) and fall back to the slow path for deeper scrolls.</li><li><b>Write amplification</b> = follower count. A user with 200 followers costs 200 writes per post. Fine. A user with 100M followers costs 100M writes per post.</li></ul>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  C[\"client: POST /posts\"] --> PS[\"post service\"]\n  PS --> DB[(\"post store\")]\n  PS --> K[(\"Kafka: new posts\")]\n  K --> FO[\"fan-out workers\"]\n  FO --> G[(\"follow graph: followers of author\")]\n  FO --> R1[(\"inbox shard 1\")]\n  FO --> R2[(\"inbox shard 2\")]\n  FO --> R3[(\"inbox shard N\")]\n  R[\"client: GET /feed\"] --> FS[\"feed service\"]\n  FS --> R2\n  FS --> H[\"hydrate ids: post cache, user cache\"]"
+   },
+   "check": {
+    "q": "Why do inboxes store post ids instead of full post bodies?",
+    "options": [
+     "A delete or edit is applied once in the post store instead of in millions of inboxes",
+     "Memory per entry drops from about a kilobyte to a few tens of bytes",
+     "It makes the fan-out write path free",
+     "Hydration from a shared post cache reuses the same hot objects across many readers",
+     "Post bodies cannot be stored in Redis"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Ids keep a single source of truth for content, cut inbox memory by more than an order of magnitude, and let one cached copy of a popular post serve all its readers. The fan-out still costs one write per follower, just a smaller write. Redis can store blobs; it would just waste memory and make edits impossible to propagate."
+   }
+  },
+  {
+   "title": "The celebrity problem and the hybrid",
+   "body": "<p>An account with 100M followers posts. If your inbox cluster absorbs, say, 1M writes/s for this, that single post takes 100 s to reach everyone and blocks other authors' fan-out behind it. Ten such posts a minute and you never catch up.</p><p>The hybrid: <b>push for normal authors, pull for celebrities</b>. At read time the feed service merges the user's inbox with the newest posts of the few celebrities they follow. Celebrity timelines are tiny in number and read by everyone, so they cache extremely well. The merge is a k-way merge of sorted lists using a heap: O(k log s) for k results and s sources.</p><p>Trace u1's read (k = 3): inbox from pushes holds posts 3 (t=30) and 2 (t=20); celebrity <code>star</code>'s timeline holds 101 (t=30) and 100 (t=15). Ties on time break by higher id.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "3@30",
+       "2@20",
+       "101@30",
+       "100@15"
+      ],
+      "hot": [
+       0,
+       2
+      ],
+      "pointers": {
+       "inbox": 0,
+       "star": 2
+      },
+      "state": "heap = {3@30, 101@30}\nout = []",
+      "note": "Push the head of each sorted source into a max-heap."
+     },
+     {
+      "cells": [
+       "3@30",
+       "2@20",
+       "101@30",
+       "100@15"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "inbox": 0,
+       "star": 2
+      },
+      "state": "pop 101@30 (tie on time, higher id wins)\nout = [101]",
+      "note": "Advance the star source: push 100@15."
+     },
+     {
+      "cells": [
+       "3@30",
+       "2@20",
+       "101@30",
+       "100@15"
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "inbox": 0,
+       "star": 3
+      },
+      "state": "heap = {3@30, 100@15}\npop 3@30, out = [101, 3]",
+      "note": "Advance the inbox source: push 2@20."
+     },
+     {
+      "cells": [
+       "3@30",
+       "2@20",
+       "101@30",
+       "100@15"
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "inbox": 1,
+       "star": 3
+      },
+      "state": "heap = {2@20, 100@15}\npop 2@20, out = [101, 3, 2]",
+      "note": "k = 3 reached. We touched only 3 + 2 entries, not every post of every source."
+     }
+    ]
+   },
+   "check": {
+    "q": "In the hybrid, which single statement is correct?",
+    "options": [
+     "Celebrity posts are fanned out to active followers only, which removes the read-time merge",
+     "A celebrity's timeline is a good cache candidate because millions of feed reads fetch the same short list",
+     "The read-time merge must scan every post of every celebrity the user follows",
+     "The hybrid removes write amplification for all authors"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "Every reader who follows the celebrity fetches the same newest-N list, so it stays hot in cache. Celebrities are pulled, not pushed, so a merge is still needed at read time. A heap merge stops after k results and reads only the heads it needs. Normal authors are still pushed, so their write amplification remains; it is just bounded by their modest follower count."
+   }
+  },
+  {
+   "title": "Edge cases that make or break it",
+   "body": "<ul><li><b>Follow:</b> with push, a new follow of a normal author shows nothing old until a backfill job copies their recent posts into the inbox. Celebrities need no backfill because they are pulled.</li><li><b>Unfollow:</b> do not scan the inbox to delete entries. Filter at read time against the current follow set (lazy delete), and let the cap push them out.</li><li><b>Threshold crossing:</b> an author who becomes a celebrity is pulled from then on while old pushed copies sit in inboxes, so the merge must dedup by post id. An author who drops below the threshold can leave a gap; real systems use hysteresis (different up and down thresholds) and a backfill.</li><li><b>Inactive users:</b> do not fan out to users who have not opened the app in weeks. Rebuild their inbox on login with fan-out on read. This can remove a large share of writes.</li><li><b>Deletes and blocks:</b> filter during hydration; the id may still be in inboxes.</li></ul>",
+   "check": {
+    "q": "Which statements about the lab's behaviour are true?",
+    "options": [
+     "After dave follows a normal author, older posts by that author do not appear (no backfill in the lab)",
+     "After dave follows a celebrity, the celebrity's older posts appear immediately",
+     "After bob unfollows alice, her posts are removed from bob's inbox storage at once",
+     "If a post was pushed and later also pulled because its author crossed the threshold, it appears twice"
+    ],
+    "answer": [
+     0,
+     1
+    ],
+    "why": "Pushed posts exist only from the moment of the follow, so without a backfill dave sees nothing old from a normal author; celebrities are read from their own timeline, which has the history. Unfollow is lazy: entries stay in storage and are filtered at read time. The merge dedups by post id, so a post reachable through both paths appears once."
+   }
+  },
+  {
+   "title": "From chronological to ranked",
+   "body": "<p>Modern feeds are ranked, which changes the shape of the system. Ranking is a pipeline:</p><ol><li><b>Candidate generation:</b> gather a few hundred to a few thousand candidates: the inbox (in-network), pulled celebrity posts, and out-of-network sources (posts liked by people you follow, embedding nearest neighbours).</li><li><b>Feature hydration:</b> for each candidate, fetch author affinity, engagement so far, post age, media type.</li><li><b>Light ranker</b> trims cheaply, then a <b>heavy ranker</b> (a neural network) predicts probabilities of like, reply, reshare, dwell and combines them into a score.</li><li><b>Policy and mixing:</b> diversity (not five posts from one author), remove seen posts, insert ads.</li></ol><p>The fan-out decision still matters: in-network candidates must arrive fast, and the inbox is the cheap way to get them. But ranking needs many candidates per read anyway, which weakens the argument for perfect precomputation.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  IN[\"inbox (in-network)\"] --> CG[\"candidate set ~1-2K\"]\n  CEL[\"celebrity timelines\"] --> CG\n  OON[\"out-of-network: graph, embeddings\"] --> CG\n  CG --> FH[\"feature hydration\"]\n  FH --> LR[\"light ranker\"]\n  LR --> HR[\"heavy ranker NN\"]\n  HR --> POL[\"filters, diversity, ads\"]\n  POL --> PAGE[\"page of ~50\"]"
+   },
+   "check": {
+    "q": "A ranked feed has a 200 ms budget and 1,500 candidates. Which design moves make sense?",
+    "options": [
+     "Use a cheap light ranker to cut candidates before the expensive model",
+     "Batch candidate scoring on the model servers instead of one RPC per candidate",
+     "Run the heavy model on every post in the system for each request",
+     "Cache the hydrated features of popular posts, since many readers score the same posts",
+     "Drop candidate generation and rank posts in strict time order"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Cascades (light then heavy), batching and caching shared features are the standard ways to fit a model into a latency budget. Scoring every post is impossible at this scale, which is the whole reason candidate generation exists. Strict time order is a chronological feed, not a cheaper way to build a ranked one."
+   }
+  },
+  {
+   "title": "How real systems do it: Twitter and Facebook",
+   "body": "<p><b>Twitter, early 2010s (public talks):</b> home timelines were fan-out on write into a Redis-based cache, each timeline a list of tweet ids plus a little metadata, capped at roughly 800 entries and replicated (three copies were described) across machines. A read pulled the ids and hydrated them from tweet and user services. Very large accounts were handled by merging at read time instead of pushing, the hybrid you just built.</p><p><b>Twitter, 2023 (open-sourced recommendation code and blog):</b> the For You timeline is served by a service called Home Mixer, built on an internal Scala framework (Product Mixer). Each request gathers about 1,500 candidates, on average roughly half in-network and half out-of-network, and ranks them with a neural network of about 48M parameters that predicts several kinds of engagement. The blog describes the old fan-out service as a long-lived per-user cache being retired; in-network candidates now come from a search index instead. The current system is <i>less</i> dependent on precomputed inboxes because ranking needs a large candidate pool anyway.</p><p><b>Facebook:</b> public talks on its feed backend (Multifeed) describe mostly fan-out on read: leaf servers hold recent activity in memory, sharded by user, and an aggregator queries them and ranks at read time. It chose read-time work because ranking changes all the time and storing every user's merged feed was expensive. Current details are not public, so treat this as the historical design.</p><p><b>Lesson:</b> push vs pull is not one global answer. It depends on follower distribution, read/write ratio, and how much ranking happens at read time.</p>",
+   "check": {
+    "q": "Which statements match the designs described above?",
+    "options": [
+     "Twitter's early home timelines were capped lists of ids in an in-memory cache",
+     "Twitter's 2023 For You pipeline ranks about 1,500 candidates per request",
+     "Facebook's historical Multifeed design stored each user's fully merged feed on disk",
+     "A heavy reliance on read-time ranking makes precomputed inboxes less important"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "The 2013-era Twitter design was capped id lists in a Redis-based cache, and the 2023 write-up describes about 1,500 candidates per request. Because ranking needs a large pool at read time anyway, precomputed inboxes become one candidate source among several. Multifeed was described as read-time aggregation over in-memory leaf servers, not stored merged feeds."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "1. Requirements",
+   "prompt": "<p>\"Design the home feed for a Twitter-like app.\" What do you pin down before designing?</p>",
+   "hints": [
+    "Chronological or ranked? Text only or media?",
+    "What freshness is acceptable between posting and showing up?",
+    "Ask about the follower distribution: is there a long tail of huge accounts?"
+   ],
+   "reference": "<p><b>Functional:</b> post (text plus media references), follow/unfollow, home feed of followed accounts newest-first (ranked as an extension), pagination by cursor, deletes respected.</p><p><b>Non-functional:</b> feed read p99 under about 200 ms; post visible to followers within seconds (eventual consistency is fine); highly available reads (a slightly stale feed beats an error); read-heavy (reads around 100x posts).</p><p><b>Questions:</b> DAU, average and maximum follower counts, posts per user per day, feed opens per day, whether out-of-network content is in scope, global or single region.</p><p><b>Out of scope:</b> media upload and transcoding (blob store plus CDN), search, ads.</p>",
+   "rubric": [
+    "asks chronological vs ranked",
+    "states eventual consistency and freshness target",
+    "asks about follower distribution or celebrities",
+    "states read-heavy ratio",
+    "cursor pagination"
+   ]
+  },
+  {
+   "title": "2. Capacity estimate",
+   "prompt": "<p>Assume 300M DAU, each opens the feed 10 times a day, posts 0.5 times a day, and has 200 followers on average. Inbox entries are 16 bytes, capped at 800. Estimate read QPS, post QPS, fan-out writes per second, and inbox memory.</p>",
+   "hints": [
+    "Reads: 300M x 10 / 86,400.",
+    "Fan-out writes = posts x average followers.",
+    "Inbox memory = users x cap x bytes x replicas."
+   ],
+   "reference": "<p><b>Reads:</b> 3B/day / 86,400 is about 35K/s average, ~100K/s at a 3x peak.</p><p><b>Posts:</b> 150M/day is about 1.7K/s.</p><p><b>Fan-out writes:</b> 150M x 200 = 30B inbox appends/day, about 350K/s average. This is why the write path is a queue plus workers, and why skipping inactive users and celebrities matters (one 100M-follower post equals the fan-out of 500K average posts).</p><p><b>Inbox memory:</b> 300M x 800 x 16 B = 3.84 TB; x3 replicas = about 11.5 TB. At 128 GB of usable memory per node, about 90-100 nodes. Storing full ~1 KB posts instead would be 60x more, which rules it out.</p><p><b>Post storage:</b> 150M x 1 KB = 150 GB/day of text and metadata, about 55 TB/year before replication; media goes to blob storage.</p>",
+   "rubric": [
+    "reads about 35K/s average",
+    "fan-out writes about 30B/day or 350K/s",
+    "inbox memory in terabytes with replication",
+    "compares ids vs full posts",
+    "notes a single celebrity post's fan-out cost"
+   ]
+  },
+  {
+   "title": "3. API and data model",
+   "prompt": "<p>Define the API and the stores: posts, follow graph, author timelines, inboxes. Give the keys and why.</p>",
+   "hints": [
+    "How do you paginate a feed that changes while the user scrolls?",
+    "Which direction of the follow edge does the fan-out need, and which does the read need?",
+    "What makes a post id sortable by time?"
+   ],
+   "reference": "<pre>POST /v1/posts {text, media_ids}            -> {post_id}\nGET  /v1/feed?cursor=&lt;post_id&gt;&amp;limit=50    -> {posts[], next_cursor}\nPUT  /v1/follows/{author_id}  / DELETE ...</pre><p><b>Cursor, not offset:</b> new posts arrive at the top while you scroll; offset 50 would show duplicates. A cursor \"older than post id X\" is stable.</p><p><b>Post ids:</b> Snowflake-style (timestamp, worker, sequence) so ids sort by time and the cursor is just an id.</p><p><b>Stores:</b></p><ul><li><code>posts(post_id PK, author_id, created_at, text, media, deleted)</code>: KV or wide-column, cached.</li><li><code>author_timeline(author_id PK, post_id CK desc)</code>: used for pull and backfill.</li><li><code>followers(author_id PK, follower_id CK)</code> and <code>following(user_id PK, author_id CK)</code>: both directions stored, because fan-out needs followers and reads need following.</li><li><code>inbox:user_id</code>: Redis list or sorted set of (post_id, author_id), capped at 800.</li></ul><p><b>Rejected:</b> a single SQL table queried with <code>author_id IN (...)</code> at read time: it is fan-out on read with cross-shard scatter, the slow path from step 1.</p>",
+   "rubric": [
+    "cursor-based pagination with reason",
+    "time-sortable ids",
+    "follow graph stored in both directions",
+    "inbox holds ids capped at N",
+    "names rejected alternative"
+   ]
+  },
+  {
+   "title": "4. High-level design",
+   "prompt": "<p>Draw the write path and the read path of a hybrid feed.</p>",
+   "hints": [
+    "Write: post store, event, fan-out workers that consult the graph.",
+    "Read: inbox plus celebrity timelines, merge, hydrate, filter.",
+    "Where do caches sit?"
+   ],
+   "reference": "<p><b>Write:</b> post service stores the post and appends to the author timeline, then publishes to Kafka. Fan-out workers read followers in pages from the graph service; if the author is above the celebrity threshold they stop; otherwise they append to the inboxes of active followers (pipelined Redis writes, then trim to the cap).</p><p><b>Read:</b> feed service reads the inbox ids older than the cursor, fetches the newest posts of followed celebrities (heavily cached), k-way merges, filters (unfollowed authors, deleted posts, blocks), hydrates from post and user caches, and returns the page with a new cursor. For ranking, the merged set is the in-network candidate pool.</p><p><b>Caches:</b> post cache, user cache, celebrity timeline cache, and the inboxes themselves.</p><p><b>Rejected:</b> pure push (celebrity posts take minutes and swamp the fan-out queue) and pure pull (tail latency of hundreds of shard reads per feed open).</p>",
+   "rubric": [
+    "write path through queue to fan-out workers",
+    "skips celebrities and inactive users in fan-out",
+    "read path merges inbox and celebrity timelines",
+    "hydration and filtering on read",
+    "rejects pure push and pure pull with reasons"
+   ]
+  },
+  {
+   "title": "5. Deep dive: the hybrid merge",
+   "prompt": "<p>Specify exactly how the feed service builds a page from the inbox and celebrity timelines, including ties, duplicates, unfollows and the inbox cap. Then implement it in the lab.</p>",
+   "hints": [
+    "Each source is already sorted newest first.",
+    "What if the same post id arrives from both sources?",
+    "How do you hide an unfollowed author without rewriting the inbox?"
+   ],
+   "reference": "<p>Each source (inbox, each followed celebrity's timeline) is sorted by (ts desc, id desc). Put the head of each source into a max-heap; pop, emit if the id was not emitted already, push that source's next entry; stop at k. Filter inbox entries whose author is no longer followed. Cost is O(k log s) for s sources, and only O(k + s) entries are touched.</p><p>Pagination: apply the cursor as \"strictly older than (ts, id)\" to each source before merging. Celebrity threshold with hysteresis (for example push below 50K followers, pull above 100K, keep the current mode in between) so authors do not flip on every follow. On a threshold change, schedule a backfill (pull to push) or rely on dedup (push to pull).</p>",
+   "rubric": [
+    "heap-based k-way merge over sorted sources",
+    "dedup by post id",
+    "lazy unfollow filter",
+    "deterministic tie-break",
+    "threshold hysteresis or backfill on change"
+   ]
+  },
+  {
+   "title": "6. Failure handling",
+   "prompt": "<p>What happens when an inbox shard is lost, fan-out lags by 10 minutes, a celebrity post goes viral, or a post is deleted after being fanned out?</p>",
+   "hints": [
+    "Inboxes are a cache of derivable data.",
+    "Which users should fan-out serve first?",
+    "Hot keys and request coalescing.",
+    "Read-time filtering."
+   ],
+   "reference": "<p><b>Inbox shard lost:</b> inboxes are derived data. Serve affected users by fan-out on read (slower but correct) and rebuild their inboxes in the background from author timelines. Replicas make this rare.</p><p><b>Fan-out lag:</b> feeds are stale but available. Partition the fan-out work so recently active users are served first; autoscale workers on queue lag; skip inactive users entirely.</p><p><b>Viral celebrity post:</b> every read fetches the same timeline and post: cache in-process plus in a distributed cache, coalesce concurrent misses into one backend request, and replicate hot keys across several cache nodes.</p><p><b>Delete:</b> mark the post deleted in the post store; hydration drops it; a background job may lazily clean inboxes, but correctness does not depend on it.</p><p><b>Graph service down:</b> fan-out pauses (queue absorbs); reads still work from inboxes.</p>",
+   "rubric": [
+    "treats inbox as rebuildable cache with read-time fallback",
+    "prioritises active users during lag",
+    "hot-key mitigation for viral posts",
+    "deletes filtered at hydration",
+    "reads stay available when write path is degraded"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "When would you choose pure fan-out on read for a feed?",
+   "rubric": [
+    "ranking needs many candidates at read time anyway",
+    "follow counts are large and posting is frequent relative to reads",
+    "storage for per-user feeds is too expensive",
+    "fast in-memory per-user indexes make reads affordable"
+   ],
+   "model": "<p>When most of the value is added at read time: if every request ranks thousands of candidates with features that change constantly, a precomputed chronological inbox saves little. Also when users follow many sources that post a lot (write amplification would be huge) or when per-user feed storage is too expensive. Facebook's historical Multifeed made that choice, backed by in-memory leaf indexes that keep the read affordable.</p>"
+  },
+  {
+   "q": "What breaks if you fan out every post to every follower, including inactive ones and celebrities' followers?",
+   "rubric": [
+    "celebrity posts take minutes to fan out and block others",
+    "writes and memory wasted on users who never read",
+    "queue lag grows during spikes",
+    "hot inbox shards"
+   ],
+   "model": "<p>A 100M-follower post becomes 100M writes and, at about 1M writes/s, delays every other author's fan-out queued behind it. Many of those inboxes belong to users who never open the app, so you pay memory and write bandwidth for nothing. Under bursts (live events) lag grows and feeds go stale for everyone. Skipping inactive users and pulling celebrities removes the worst of both.</p>"
+  },
+  {
+   "q": "Why must the merge dedup by post id, and why is a deterministic tie-break needed?",
+   "rubric": [
+    "same post can come via push and pull after threshold change",
+    "out-of-network sources may repeat in-network posts",
+    "tie-break keeps pagination stable",
+    "cursor must identify a unique position"
+   ],
+   "model": "<p>A post can reach the merge through two paths: pushed before its author crossed the threshold and pulled after, or in-network and out-of-network sources both returning it. Without dedup it shows twice. Ties on timestamp are common at scale; without a tie-break (id) the order of equal-time posts can change between requests, and a cursor of (ts, id) would skip or repeat posts across pages.</p>"
+  },
+  {
+   "q": "Why store only post ids in inboxes, and what does it cost at read time?",
+   "rubric": [
+    "memory 60x smaller",
+    "edits and deletes in one place",
+    "cost: hydration fan-out to post cache",
+    "mitigated by caching hot posts and batched multi-get"
+   ],
+   "model": "<p>Ids are about 16 bytes against about 1 KB for a post, so inbox memory shrinks by roughly 60x, and edits, deletes and counters live in one place. The cost is hydration: a page of 50 ids becomes a batched multi-get against the post and user caches. Popular posts are hot in cache, so the hit rate is high and the extra hop is a few milliseconds.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build <code>FeedService</code>, the core of a hybrid feed.</p><ul><li><code>follow(follower, author)</code>, <code>unfollow(follower, author)</code>.</li><li><code>post(author, id, ts)</code>: always add to the author's timeline. If the author currently has fewer than <code>celebThreshold</code> followers, also push into every follower's inbox (count one write per follower in <code>pushWrites()</code>) and trim each inbox to the <code>inboxCap</code> newest entries.</li><li><code>feed(user, k)</code>: merge (1) inbox entries whose author the user still follows and (2) the timelines of followed authors who are celebrities now. Order newest first: ts descending, then id descending. No duplicate ids. At most k. Own posts are not included.</li></ul><p>A heap-based k-way merge is the intended approach. Needs Java 17 or later (records). Run with <code>java FeedLab.java</code>.</p>",
+  "filename": "FeedLab.java",
+  "run": "java FeedLab.java",
+  "starter": "import java.util.*;\n\npublic class FeedLab {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        FeedService f = new FeedService(3, 100);\n        failed += check(\"empty feed\", f.feed(\"nobody\", 10), List.of());\n\n        f.follow(\"bob\", \"alice\");\n        f.post(\"alice\", 1, 10);\n        f.post(\"alice\", 2, 20);\n        failed += check(\"push: newest first\", f.feed(\"bob\", 10), List.of(2L, 1L));\n        failed += check(\"k limits the page\", f.feed(\"bob\", 1), List.of(2L));\n        failed += check(\"non-follower sees nothing\", f.feed(\"carol\", 10), List.of());\n        failed += check(\"own posts not in own feed\", f.feed(\"alice\", 10), List.of());\n        failed += check(\"two inbox writes so far\", f.pushWrites(), 2L);\n\n        f.follow(\"u1\", \"star\"); f.follow(\"u2\", \"star\"); f.follow(\"u3\", \"star\");\n        long before = f.pushWrites();\n        f.post(\"star\", 100, 15);\n        failed += check(\"celebrity post is not fanned out\", f.pushWrites() - before, 0L);\n        failed += check(\"celebrity post is pulled at read\", f.feed(\"u1\", 10), List.of(100L));\n        f.follow(\"u1\", \"alice\");\n        f.post(\"alice\", 3, 30);\n        failed += check(\"merge pushed and pulled by time\", f.feed(\"u1\", 10), List.of(3L, 100L));\n        f.post(\"star\", 101, 30);\n        failed += check(\"same timestamp: higher id first\", f.feed(\"u1\", 10), List.of(101L, 3L, 100L));\n\n        f.unfollow(\"bob\", \"alice\");\n        failed += check(\"unfollow hides inbox entries\", f.feed(\"bob\", 10), List.of());\n        f.follow(\"dave\", \"alice\");\n        failed += check(\"no backfill on follow of normal user\", f.feed(\"dave\", 10), List.of());\n        f.follow(\"dave\", \"star\");\n        failed += check(\"follow celebrity shows history\", f.feed(\"dave\", 10), List.of(101L, 100L));\n\n        FeedService g = new FeedService(1000, 3);\n        g.follow(\"bob\", \"alice\");\n        for (int i = 1; i <= 5; i++) g.post(\"alice\", i, i * 10);\n        failed += check(\"inbox capped at newest 3\", g.feed(\"bob\", 10), List.of(5L, 4L, 3L));\n        g.post(\"alice\", 6, 5);\n        failed += check(\"late old post is trimmed by cap\", g.feed(\"bob\", 10), List.of(5L, 4L, 3L));\n        g.post(\"alice\", 7, 45);\n        failed += check(\"late post sorts into place\", g.feed(\"bob\", 10), List.of(5L, 7L, 4L));\n\n        FeedService h = new FeedService(5000, 800);\n        for (int i = 0; i < 2000; i++) h.follow(\"f\" + i, \"mid\");\n        for (int i = 0; i < 10000; i++) h.follow(\"f\" + i, \"mega\");\n        for (int p = 0; p < 1000; p++) { h.post(\"mid\", p, 2L * p); h.post(\"mega\", 100000 + p, 2L * p + 1); }\n        failed += check(\"large: fan-out cost only for normal author\", h.pushWrites(), 2000L * 1000);\n        List<Long> want = new ArrayList<>();\n        for (int p = 999; want.size() < 6; p--) { want.add(100000L + p); want.add((long) p); }\n        failed += check(\"large: merged page\", h.feed(\"f7\", 6), want);\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, Object got, Object want) {\n        boolean ok = Objects.equals(String.valueOf(got), String.valueOf(want));\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name + (ok ? \"\" : \" got \" + got + \" want \" + want));\n        return ok ? 0 : 1;\n    }\n}\n\nclass FeedService {\n    // Suggested state: followers and following maps, per-author timelines and per-user inboxes\n    // (both sorted newest first: ts desc, then id desc), and a counter of inbox writes.\n\n    FeedService(int celebThreshold, int inboxCap) {\n        // TODO\n    }\n\n    void follow(String follower, String author) {\n        // TODO\n    }\n\n    void unfollow(String follower, String author) {\n        // TODO\n    }\n\n    // Always append to the author's timeline. If the author has fewer than celebThreshold followers,\n    // also push into each follower's inbox (count each write) and trim the inbox to inboxCap newest.\n    void post(String author, long id, long ts) {\n        // TODO\n    }\n\n    // Merge: inbox entries whose author the user still follows + timelines of followed celebrities.\n    // Newest first (ts desc, id desc), no duplicate ids, at most k.\n    List<Long> feed(String user, int k) {\n        // TODO\n        return new ArrayList<>();\n    }\n\n    long pushWrites() {\n        // TODO\n        return 0;\n    }\n}\n",
+  "solution": "import java.util.*;\n\npublic class FeedLab {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        FeedService f = new FeedService(3, 100);\n        failed += check(\"empty feed\", f.feed(\"nobody\", 10), List.of());\n\n        f.follow(\"bob\", \"alice\");\n        f.post(\"alice\", 1, 10);\n        f.post(\"alice\", 2, 20);\n        failed += check(\"push: newest first\", f.feed(\"bob\", 10), List.of(2L, 1L));\n        failed += check(\"k limits the page\", f.feed(\"bob\", 1), List.of(2L));\n        failed += check(\"non-follower sees nothing\", f.feed(\"carol\", 10), List.of());\n        failed += check(\"own posts not in own feed\", f.feed(\"alice\", 10), List.of());\n        failed += check(\"two inbox writes so far\", f.pushWrites(), 2L);\n\n        f.follow(\"u1\", \"star\"); f.follow(\"u2\", \"star\"); f.follow(\"u3\", \"star\");\n        long before = f.pushWrites();\n        f.post(\"star\", 100, 15);\n        failed += check(\"celebrity post is not fanned out\", f.pushWrites() - before, 0L);\n        failed += check(\"celebrity post is pulled at read\", f.feed(\"u1\", 10), List.of(100L));\n        f.follow(\"u1\", \"alice\");\n        f.post(\"alice\", 3, 30);\n        failed += check(\"merge pushed and pulled by time\", f.feed(\"u1\", 10), List.of(3L, 100L));\n        f.post(\"star\", 101, 30);\n        failed += check(\"same timestamp: higher id first\", f.feed(\"u1\", 10), List.of(101L, 3L, 100L));\n\n        f.unfollow(\"bob\", \"alice\");\n        failed += check(\"unfollow hides inbox entries\", f.feed(\"bob\", 10), List.of());\n        f.follow(\"dave\", \"alice\");\n        failed += check(\"no backfill on follow of normal user\", f.feed(\"dave\", 10), List.of());\n        f.follow(\"dave\", \"star\");\n        failed += check(\"follow celebrity shows history\", f.feed(\"dave\", 10), List.of(101L, 100L));\n\n        FeedService g = new FeedService(1000, 3);\n        g.follow(\"bob\", \"alice\");\n        for (int i = 1; i <= 5; i++) g.post(\"alice\", i, i * 10);\n        failed += check(\"inbox capped at newest 3\", g.feed(\"bob\", 10), List.of(5L, 4L, 3L));\n        g.post(\"alice\", 6, 5);\n        failed += check(\"late old post is trimmed by cap\", g.feed(\"bob\", 10), List.of(5L, 4L, 3L));\n        g.post(\"alice\", 7, 45);\n        failed += check(\"late post sorts into place\", g.feed(\"bob\", 10), List.of(5L, 7L, 4L));\n\n        FeedService h = new FeedService(5000, 800);\n        for (int i = 0; i < 2000; i++) h.follow(\"f\" + i, \"mid\");\n        for (int i = 0; i < 10000; i++) h.follow(\"f\" + i, \"mega\");\n        for (int p = 0; p < 1000; p++) { h.post(\"mid\", p, 2L * p); h.post(\"mega\", 100000 + p, 2L * p + 1); }\n        failed += check(\"large: fan-out cost only for normal author\", h.pushWrites(), 2000L * 1000);\n        List<Long> want = new ArrayList<>();\n        for (int p = 999; want.size() < 6; p--) { want.add(100000L + p); want.add((long) p); }\n        failed += check(\"large: merged page\", h.feed(\"f7\", 6), want);\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, Object got, Object want) {\n        boolean ok = Objects.equals(String.valueOf(got), String.valueOf(want));\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name + (ok ? \"\" : \" got \" + got + \" want \" + want));\n        return ok ? 0 : 1;\n    }\n}\n\nclass FeedService {\n    record Entry(long ts, long id, String author) {}\n    static final Comparator<Entry> NEWEST_FIRST =\n        Comparator.comparingLong(Entry::ts).reversed().thenComparing(Comparator.comparingLong(Entry::id).reversed());\n\n    private final int celebThreshold, inboxCap;\n    private final Map<String, Set<String>> followers = new HashMap<>();   // author -> followers\n    private final Map<String, Set<String>> following = new HashMap<>();   // user -> authors\n    private final Map<String, TreeSet<Entry>> timelines = new HashMap<>(); // author -> own posts\n    private final Map<String, TreeSet<Entry>> inboxes = new HashMap<>();   // user -> pushed posts\n    private long pushWrites = 0;\n\n    FeedService(int celebThreshold, int inboxCap) { this.celebThreshold = celebThreshold; this.inboxCap = inboxCap; }\n\n    void follow(String follower, String author) {\n        followers.computeIfAbsent(author, x -> new HashSet<>()).add(follower);\n        following.computeIfAbsent(follower, x -> new HashSet<>()).add(author);\n    }\n\n    void unfollow(String follower, String author) {\n        followers.getOrDefault(author, Set.of()).remove(follower);\n        following.getOrDefault(follower, Set.of()).remove(author);\n    }\n\n    private boolean isCelebrity(String author) { return followers.getOrDefault(author, Set.of()).size() >= celebThreshold; }\n\n    void post(String author, long id, long ts) {\n        Entry e = new Entry(ts, id, author);\n        timelines.computeIfAbsent(author, x -> new TreeSet<>(NEWEST_FIRST)).add(e);\n        if (isCelebrity(author)) return;                       // fan-out on read\n        for (String f : followers.getOrDefault(author, Set.of())) { // fan-out on write\n            TreeSet<Entry> inbox = inboxes.computeIfAbsent(f, x -> new TreeSet<>(NEWEST_FIRST));\n            inbox.add(e);\n            pushWrites++;\n            while (inbox.size() > inboxCap) inbox.pollLast();\n        }\n    }\n\n    List<Long> feed(String user, int k) {\n        Set<String> follows = following.getOrDefault(user, Set.of());\n        List<Iterator<Entry>> sources = new ArrayList<>();\n        sources.add(inboxes.getOrDefault(user, new TreeSet<>(NEWEST_FIRST)).stream()\n            .filter(e -> follows.contains(e.author())).iterator());\n        for (String a : follows)\n            if (isCelebrity(a) && timelines.containsKey(a)) sources.add(timelines.get(a).iterator());\n\n        record Head(Entry e, Iterator<Entry> it) {}\n        PriorityQueue<Head> pq = new PriorityQueue<>((x, y) -> NEWEST_FIRST.compare(x.e(), y.e()));\n        for (Iterator<Entry> it : sources) if (it.hasNext()) pq.add(new Head(it.next(), it));\n        List<Long> out = new ArrayList<>();\n        Set<Long> seen = new HashSet<>();\n        while (!pq.isEmpty() && out.size() < k) {\n            Head h = pq.poll();\n            if (seen.add(h.e().id())) out.add(h.e().id());\n            if (h.it().hasNext()) pq.add(new Head(h.it().next(), h.it()));\n        }\n        return out;\n    }\n\n    long pushWrites() { return pushWrites; }\n}\n",
+  "rubric": [
+   "push only for non-celebrities",
+   "inbox capped to newest N",
+   "lazy unfollow filter at read",
+   "k-way merge with dedup and tie-break",
+   "celebrity history visible right after follow",
+   "large case fast"
+  ]
+ },
+ "test": [
+  {
+   "q": "300M DAU, 0.5 posts/user/day, 200 followers on average. Roughly how many inbox writes per day with fan-out on write?",
+   "options": [
+    "30B",
+    "150M",
+    "3B",
+    "300B"
+   ],
+   "answer": 0,
+   "why": "150M posts x 200 followers = 30B appends per day, about 350K/s."
+  },
+  {
+   "q": "What is the main reason to pull celebrity posts at read time instead of pushing them?",
+   "options": [
+    "Celebrity posts are larger",
+    "One post would need tens of millions of inbox writes, delaying everyone else's fan-out",
+    "Celebrities post less often",
+    "Their followers are inactive"
+   ],
+   "answer": 1,
+   "why": "Write amplification equals follower count; a 100M-follower post is 100M writes and blocks the fan-out queue."
+  },
+  {
+   "q": "Inbox: [5@50, 2@20]. Celebrity timeline: [7@50, 4@40]. k = 3, ties broken by higher id. Result?",
+   "options": [
+    "[5, 7, 4]",
+    "[7, 5, 2]",
+    "[7, 5, 4]",
+    "[5, 4, 7]"
+   ],
+   "answer": 2,
+   "why": "Both 5 and 7 have ts 50, and 7 has the higher id, so 7 then 5, then 4@40 beats 2@20."
+  },
+  {
+   "q": "Why do feeds paginate with a cursor rather than an offset?",
+   "options": [
+    "Offsets are slower to parse",
+    "New posts arrive at the top while scrolling, so offsets shift and repeat or skip posts",
+    "Cursors use less bandwidth",
+    "Redis does not support offsets"
+   ],
+   "answer": 1,
+   "why": "Offset N means something different after new posts are inserted above; a cursor of \"older than (ts, id)\" is stable."
+  },
+  {
+   "q": "Which changes reduce fan-out write load without hurting active users' feeds? Select all that apply.",
+   "options": [
+    "Skip inactive users and rebuild their inbox on login",
+    "Pull very large accounts at read time",
+    "Store full post bodies in each inbox",
+    "Cap inbox length at a few hundred entries"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Skipping inactive users and pulling celebrities remove writes; capping bounds memory and trim cost. Full bodies make each write larger, not fewer."
+  },
+  {
+   "q": "In the lab, bob unfollows alice. What happens to alice's posts in bob's inbox?",
+   "options": [
+    "They are deleted immediately",
+    "They stay in storage but are filtered out at read time",
+    "They stay visible until the cap pushes them out",
+    "Bob's inbox is rebuilt from scratch"
+   ],
+   "answer": 1,
+   "why": "Unfollow is lazy: the read path filters entries by the current follow set; the cap eventually removes them from storage."
+  },
+  {
+   "q": "Twitter's 2023 recommendation write-up describes the For You candidate pool as roughly:",
+   "options": [
+    "50 posts, all in-network",
+    "1,500 candidates, about half in-network and half out-of-network",
+    "1M candidates ranked by a linear model",
+    "800 inbox entries only"
+   ],
+   "answer": 1,
+   "why": "The blog describes about 1,500 candidates per request, on average roughly 50/50 in- and out-of-network, ranked by a ~48M parameter neural network."
+  },
+  {
+   "q": "An inbox Redis shard is lost with no replica. Best immediate behaviour?",
+   "options": [
+    "Return an error until the shard is restored",
+    "Show empty feeds",
+    "Serve affected users by fan-out on read and rebuild their inboxes in the background",
+    "Replay all posts since launch into the new shard before serving"
+   ],
+   "answer": 2,
+   "why": "Inboxes are derived data; author timelines can rebuild them. Fan-out on read keeps feeds correct while the rebuild runs."
+  },
+  {
+   "q": "Why does a heap-based merge of s sorted sources to produce k results beat concatenating and sorting everything?",
+   "options": [
+    "It touches about k + s entries and costs O(k log s), instead of reading every entry of every source",
+    "It avoids comparing timestamps",
+    "It needs no memory",
+    "It is the only way to dedup"
+   ],
+   "answer": 0,
+   "why": "Sources are already sorted, so only the heads matter; the heap stops after k pops."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Fan-out on write vs on read: where does each pay?",
+   "a": "<p>Write: on post, one write per follower; reads are one inbox lookup. Read: post is one write; each feed read scatters to every followed author and merges.</p>"
+  },
+  {
+   "q": "What is the celebrity problem?",
+   "a": "<p>Write amplification equals follower count, so one post by a 100M-follower account means 100M inbox writes and long fan-out lag.</p>"
+  },
+  {
+   "q": "The hybrid in one line?",
+   "a": "<p>Push for normal authors, pull celebrities at read time, k-way merge with dedup.</p>"
+  },
+  {
+   "q": "Why ids, not posts, in inboxes?",
+   "a": "<p>About 60x less memory, and edits/deletes live in one place; cost is a batched hydration lookup.</p>"
+  },
+  {
+   "q": "How is unfollow handled cheaply?",
+   "a": "<p>Lazily: filter inbox entries against the current follow set at read time.</p>"
+  },
+  {
+   "q": "Why skip inactive users in fan-out?",
+   "a": "<p>They may never read; rebuild their inbox on login with fan-out on read.</p>"
+  },
+  {
+   "q": "Ranking pipeline stages?",
+   "a": "<p>Candidate generation, feature hydration, light ranker, heavy ranker, policy/mixing (diversity, seen filter, ads).</p>"
+  },
+  {
+   "q": "Why hysteresis on the celebrity threshold?",
+   "a": "<p>So an author near the line does not flip between push and pull on every follow and unfollow.</p>"
+  }
+ ]
+}

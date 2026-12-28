@@ -1,0 +1,521 @@
+{
+ "id": "sd-api-design-rest-grpc-pagination-v1",
+ "title": "API design: REST vs gRPC, pagination, versioning and idempotency",
+ "kind": "system-design",
+ "level": "basic",
+ "category": "01-foundations",
+ "minutes": 50,
+ "learner": "cloud engineer strong in distributed storage and OS internals, codes Java; preparing for L5/SD3 and wants API choices explained through what the database and network actually do (keyset scans, retries, schema evolution)",
+ "why": "<p>The API is the one part of a design that is hard to change: once clients ship, every field, status code and paging behaviour is a promise. In interviews, the API step shows whether you think about <b>clients</b>: how they page through a million items without duplicates, how they retry after a timeout without charging a card twice, and how you add a field next year without breaking old apps. And the API decides load on your storage: an <code>OFFSET 1000000</code> query scans a million rows to throw them away.</p>",
+ "analogy": "<p>A library's lending desk. The REST style is a catalogue of shelves (resources) you act on with a few standard verbs: look, put back, remove. gRPC is a phone line to a specific librarian with a strict script (a typed contract). Offset pagination is \"give me books 41 to 60 on this shelf\": if someone shelves a new book at the front meanwhile, you see one book twice. Cursor pagination is a bookmark placed after the last book you read: new books at the front do not move it.</p><p>Where it breaks: a bookmark sits on a physical book, but an API cursor holds only a position in a sort order, so if the sort key itself changes (an item is edited and moves) the cursor cannot follow it. And a library does not have retries: a network client never knows if its request arrived, which is why idempotency keys exist.</p>",
+ "steps": [
+  {
+   "title": "REST: resources, verbs and their guarantees",
+   "body": "<p>REST models the domain as <b>resources</b> with URLs (<code>/v1/users/42/posts</code>) and acts on them with HTTP methods whose semantics are standardised (RFC 9110), which lets caches, proxies and clients behave correctly without knowing your app:</p><table><tr><th>Method</th><th>Safe</th><th>Idempotent</th><th>Typical use</th></tr><tr><td>GET</td><td>yes</td><td>yes</td><td>read, cacheable</td></tr><tr><td>PUT</td><td>no</td><td>yes</td><td>create or replace at a known URL</td></tr><tr><td>DELETE</td><td>no</td><td>yes</td><td>remove</td></tr><tr><td>POST</td><td>no</td><td>no</td><td>create in a collection, actions</td></tr><tr><td>PATCH</td><td>no</td><td>not guaranteed</td><td>partial update</td></tr></table><p><b>Idempotent</b> means doing it twice has the same effect on the server as once (the response may differ, e.g. the second DELETE returns 404). That is what makes automatic retries safe. Status codes carry the contract: 200/201/204 success, 400 bad input, 401/403 auth, 404, 409 conflict, 429 rate limited (with <code>Retry-After</code>), 5xx server fault (maybe retryable).</p>",
+   "check": {
+    "q": "A mobile client's request times out with no response. For which calls can the client retry automatically without risk of a duplicate effect, with no extra mechanism?",
+    "options": [
+     "GET /v1/posts/17",
+     "PUT /v1/users/42/avatar with the full new avatar",
+     "DELETE /v1/posts/17",
+     "POST /v1/payments with an amount",
+     "PATCH /v1/accounts/9 with {\"balance_delta\": +10}"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "GET is safe; PUT replaces with the same full value each time; DELETE leaves the post deleted however many times it runs. A POST that creates a payment would create two. A PATCH that adds a delta applies it twice. Those last two need an idempotency key (or a PUT to a client-chosen id) before blind retries are safe."
+   }
+  },
+  {
+   "title": "REST vs gRPC (vs GraphQL)",
+   "body": "<p><b>gRPC</b>: service methods defined in Protocol Buffers, code-generated clients and servers, binary encoding over HTTP/2. Strengths: compact and fast to parse, strict typed contract, streaming in both directions (unary, server-streaming, client-streaming, bidirectional), and <b>deadlines</b> that propagate across calls. Weaknesses: browsers need gRPC-Web or a proxy; payloads are not human-readable; HTTP caches and CDNs do not understand it; and long-lived HTTP/2 connections need L7 or client-side load balancing.</p><p><b>REST/JSON</b>: universal, debuggable with curl, cacheable by CDNs, easy for third parties. Costs: bigger payloads, looser contracts (OpenAPI helps), chatty for complex reads.</p><p><b>GraphQL</b>: clients ask for exactly the fields they need in one round trip; great for many different front ends, but harder to cache and to protect from expensive queries.</p><p>A common shape: <b>REST (or GraphQL) at the public edge, gRPC between internal services.</b></p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  B[\"browser / third parties\"] -->|\"REST + JSON over HTTPS\"| GW[\"API gateway: auth, rate limit\"]\n  M[\"mobile app\"] -->|\"REST or GraphQL\"| GW\n  GW -->|\"gRPC + protobuf, deadline 300 ms\"| PS[\"post service\"]\n  PS -->|\"gRPC, remaining deadline\"| US[\"user service\"]\n  PS -->|\"gRPC server-streaming\"| FS[\"feed service\"]"
+   },
+   "check": {
+    "q": "Pick the cases where gRPC is the better fit than REST/JSON.",
+    "options": [
+     "High-volume calls between internal microservices owned by teams sharing a protobuf repo",
+     "A public API that third-party developers call from scripts and browsers",
+     "Serving large static images directly to web browsers",
+     "Serving a public, cacheable product catalogue through a CDN",
+     "Calls where a deadline set at the edge must be honoured by every downstream hop"
+    ],
+    "answer": [
+     0,
+     4
+    ],
+    "why": "Internal, high-volume, typed calls are gRPC's home, and deadlines propagate as part of the protocol. Static images for browsers are plain HTTP GETs best served by a CDN; browsers cannot speak native gRPC anyway. Third-party script and browser access favour REST/JSON (no codegen, readable, no gRPC-Web proxy needed). CDNs cache HTTP GET responses by URL, which suits REST, not gRPC's POST-based binary calls."
+   }
+  },
+  {
+   "title": "Offset pagination and why it drifts",
+   "body": "<p>Offset pagination: <code>GET /posts?offset=40&amp;limit=20</code> → <code>ORDER BY created_at DESC LIMIT 20 OFFSET 40</code>. Simple, supports \"jump to page 7\". Two problems:</p><ol><li><b>Cost</b>: the database must produce and discard the first <i>offset</i> rows. Deep pages get slower linearly; page 50,000 of 20 means walking a million index entries.</li><li><b>Drift</b>: the offset counts positions in a list that is changing. Inserts at the front push items back, so the next page repeats items; deletes pull items forward, so the next page skips some.</li></ol><p>Step through a newest-first feed where two posts arrive between page 1 and page 2:</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       6,
+       5,
+       4,
+       3,
+       2,
+       1
+      ],
+      "hot": [
+       0,
+       1,
+       2
+      ],
+      "pointers": {
+       "offset": 0
+      },
+      "state": "page 1: OFFSET 0 LIMIT 3 -> [6, 5, 4]",
+      "note": "The client reads posts 6, 5, 4."
+     },
+     {
+      "cells": [
+       9,
+       7,
+       6,
+       5,
+       4,
+       3,
+       2,
+       1
+      ],
+      "hot": [
+       0,
+       1
+      ],
+      "pointers": {},
+      "state": "posts 7 and 9 are created",
+      "note": "New posts go to the front of a newest-first list; every old post moves back two positions."
+     },
+     {
+      "cells": [
+       9,
+       7,
+       6,
+       5,
+       4,
+       3,
+       2,
+       1
+      ],
+      "hot": [
+       3,
+       4,
+       5
+      ],
+      "pointers": {
+       "offset": 3
+      },
+      "state": "page 2: OFFSET 3 LIMIT 3 -> [5, 4, 3]",
+      "note": "Posts 5 and 4 are shown again. With deletes instead, items would be skipped silently."
+     },
+     {
+      "cells": [
+       9,
+       7,
+       6,
+       5,
+       4,
+       3,
+       2,
+       1
+      ],
+      "hot": [
+       5,
+       6,
+       7
+      ],
+      "pointers": {
+       "after": 4
+      },
+      "state": "cursor page 2: WHERE (created_at, id) < (t4, 4) LIMIT 3 -> [3, 2, 1]",
+      "note": "A cursor remembers the last item, not a position, so new posts at the front do not matter."
+     }
+    ]
+   },
+   "check": {
+    "q": "A newest-first list is paged with offset. Between page 1 and page 2, one item that was on page 1 is deleted. What does the client see on page 2?",
+    "options": [
+     "One item is skipped: the first item that should have started page 2 moved up onto page 1's range",
+     "One item is shown twice",
+     "Exactly the right items, because deletes do not affect offsets",
+     "An error, because the offset is now invalid"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "The delete shifts every later item one position forward, so the item that was at position 'offset' is now at 'offset − 1', which page 2 does not request: it is skipped. Duplicates come from inserts ahead of the read position, not deletes. Offsets never become invalid; they just point at different items."
+   }
+  },
+  {
+   "title": "Cursor (keyset) pagination: how the database does it",
+   "body": "<p>A cursor encodes the <b>sort key of the last item returned</b>. The next query seeks to that key in an index and reads forward:</p><pre>SELECT * FROM posts\nWHERE author_id = ?\n  AND (created_at, id) &lt; (?, ?)      -- the cursor\nORDER BY created_at DESC, id DESC\nLIMIT 21                              -- one extra to know if there is more</pre><ul><li><b>Index</b>: <code>(author_id, created_at DESC, id DESC)</code>. The seek is O(log n) in a B-tree, then k rows are read sequentially, so every page costs the same, however deep.</li><li><b>Tie-breaker</b>: the sort key must be unique. <code>created_at</code> alone can repeat, and a cursor on it would skip or repeat equal-timestamp rows; adding <code>id</code> makes it total.</li><li><b>Opaque token</b>: return it base64-encoded (ideally versioned, and signed or encrypted) so clients cannot build or depend on its contents, and you can change the format later.</li><li><b>Costs</b>: no \"jump to page 7\"; a total count needs a separate (expensive) query; sorting by a mutable field means an item can move past the cursor.</li></ul>",
+   "check": {
+    "q": "A feed uses cursor = last created_at only (no id), page size 20, and many posts share the same second-resolution timestamp. Which problems can occur?",
+    "options": [
+     "With a strict < comparison, posts sharing the boundary timestamp that did not fit on the page are skipped",
+     "With a <= comparison, posts at the boundary timestamp are repeated on the next page",
+     "Nothing, because timestamps are always unique",
+     "Adding the id as a tie-breaker to both the ORDER BY and the cursor fixes both",
+     "Each page still costs about the same regardless of how deep it is"
+    ],
+    "answer": [
+     0,
+     1,
+     3,
+     4
+    ],
+    "why": "If 25 posts share one timestamp and only 20 fit, '<' jumps past the remaining 5, while '<=' returns the first 20 again. Timestamps collide at second (even millisecond) resolution. A unique compound key (created_at, id) used consistently in ORDER BY and WHERE removes both errors. Depth cost is unaffected by the tie problem: keyset seeks stay O(log n + k) on any page, unlike OFFSET."
+   }
+  },
+  {
+   "title": "Retries and idempotency keys",
+   "body": "<p>A client that times out cannot know whether the server did the work. Retrying a non-idempotent POST could charge a card twice. The standard fix is an <b>idempotency key</b>: the client generates a unique key (a UUID) per logical operation and sends it on every retry, e.g. <code>Idempotency-Key: 5f1c…</code>.</p><p>The server stores <code>key → (hash of request, response)</code>. On a repeat it returns the stored response without redoing the work; if the same key arrives with a <b>different</b> request body, that is a client bug and it returns an error. Keys expire after a retention period. Subtleties:</p><ul><li>The record and the side effect must commit atomically (same database transaction), or a crash between them breaks the guarantee.</li><li>Concurrent duplicates: the second request must wait or get 409 while the first is still in progress, not run in parallel.</li><li>Do not store failures caused by transient errors, so the retry can actually retry.</li></ul>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n  participant C as client\n  participant S as payments API\n  participant DB as database\n  C->>S: POST /v1/payments (Idempotency-Key K, amount 50)\n  S->>DB: BEGIN; insert key K (in progress); charge; store response; COMMIT\n  S--xC: response lost (timeout)\n  C->>S: retry: POST /v1/payments (same key K, same body)\n  S->>DB: lookup K: found, same request hash\n  S-->>C: 201 stored response (no second charge)"
+   },
+   "check": {
+    "q": "A payments service stores idempotency keys in Redis and writes charges to Postgres, in two separate steps: charge, then record the key. Which statements are true?",
+    "options": [
+     "A crash after the charge but before recording the key lets a retry charge twice",
+     "Storing the key in the same Postgres transaction as the charge closes that gap",
+     "Two identical requests arriving at the same moment can both pass the 'key not found' check unless the key is claimed atomically first",
+     "Redis makes the design safe because it is single-threaded"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "The key and the effect must be atomic; across two stores they are not, so a crash in between loses the record and a retry repeats the charge. One transaction (or an insert-if-absent claim of the key before the work) fixes it. Concurrent duplicates race on check-then-act unless the key is claimed atomically. Redis serialises its own commands, but that does nothing for a multi-step workflow spanning Redis and Postgres."
+   }
+  },
+  {
+   "title": "How real systems do it: Stripe, Google AIPs, protobuf evolution",
+   "body": "<ul><li><b>Stripe</b>: list endpoints use cursor pagination with <code>limit</code> (1 to 100) and <code>starting_after</code>/<code>ending_before</code> set to an object id, returning <code>has_more</code>. POST requests accept an <code>Idempotency-Key</code> header; Stripe saves the first result for a key and replays it, rejects reuse of a key with different parameters, and says keys can be pruned after at least 24 hours. API versions are <b>dates</b>, pinned per account, so old integrations keep working while new ones get new behaviour.</li><li><b>Google API Improvement Proposals</b>: AIP-158 defines <code>page_size</code>, <code>page_token</code> and <code>next_page_token</code>, with opaque tokens and a server-side maximum page size; AIP-185 puts the major version in the path (<code>v1</code>), with backward-compatible changes made in place. AIP-155 covers request ids for idempotency.</li><li><b>Protobuf evolution</b>: fields are identified by <b>number</b>, not name. Adding fields is backward compatible (old readers skip unknown fields); never reuse or change a field number's type; mark removed numbers <code>reserved</code>. This is why gRPC APIs can evolve without a new version for most changes.</li><li><b>GitHub</b>: REST pagination through the <code>Link</code> header; its GraphQL API uses Relay-style connections (<code>first</code>, <code>after</code>, <code>pageInfo.endCursor</code>, <code>hasNextPage</code>).</li><li><b>DynamoDB</b>: <code>Query</code>/<code>Scan</code> return <code>LastEvaluatedKey</code>, passed back as <code>ExclusiveStartKey</code>: keyset pagination exposed directly.</li></ul>",
+   "check": {
+    "q": "Which changes to a protobuf message used by deployed clients are backward compatible?",
+    "options": [
+     "Adding a new optional field with a new field number",
+     "Renaming a field but keeping its number and type (binary wire format)",
+     "Reusing the number of a deleted field for a new field of a different type",
+     "Changing a field's type from string to int64",
+     "Removing a field and marking its number reserved"
+    ],
+    "answer": [
+     0,
+     1,
+     4
+    ],
+    "why": "The binary wire format carries field numbers, not names, so renames are invisible on the wire (they do break JSON mapping and generated code). New numbers are skipped by old readers. Removing a field is safe for readers if its number is reserved so nobody reuses it. Reusing a number with a new type, or changing a type, makes old and new code misread each other's bytes."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "1. Requirements",
+   "prompt": "<p>Design the API of a <b>posts service</b> for a social app: create a post, read one, list a user's posts newest first, delete. Clients: iOS/Android apps, a web app, and internal services (feed, search). What do you clarify first?</p>",
+   "hints": [
+    "Who calls it, and can old clients be forced to upgrade?",
+    "Ordering, page sizes, consistency of lists, retries on flaky mobile networks."
+   ],
+   "reference": "<p>Clarify: public vs internal callers (public REST for apps, gRPC internally); old mobile versions live for years, so changes must be backward compatible; list ordering (newest first, stable under new posts); page size (default 20, max 100); whether jumping to arbitrary pages is needed (no: infinite scroll); read-after-write expectations (author sees own post immediately); create must be safe to retry on mobile networks; rate limits per user; post size (text up to 5 KB, media by reference).</p>",
+   "rubric": [
+    "separates public and internal callers",
+    "notes long-lived old clients",
+    "asks about ordering and page-jumping needs",
+    "asks about retry safety for create"
+   ]
+  },
+  {
+   "title": "2. Capacity estimate",
+   "prompt": "<p>Assume 50 M DAU, each opens 20 post lists a day and creates 0.1 posts a day; 20 posts per page at about 1 KB each. Estimate list and create QPS and list response bandwidth.</p>",
+   "hints": [
+    "1 M/day ≈ 12/s.",
+    "Peak factor 3."
+   ],
+   "reference": "<p>Lists: 50 M × 20 = 10<sup>9</sup>/day ≈ 12 K/s average, ~35 K/s peak. Creates: 5 M/day ≈ 58/s average, ~175/s peak. Bandwidth: 35 K × 20 KB ≈ 700 MB/s ≈ 5.6 Gbps at peak before compression (JSON compresses several-fold with gzip/brotli). Consequences: list must be one indexed seek per page (no OFFSET scans, no COUNT(*)), cache the first page per user, and creates are low volume so a careful idempotency write per create is cheap.</p>",
+   "rubric": [
+    "≈12 K/s average and ≈35 K/s peak lists",
+    "≈60/s creates",
+    "≈700 MB/s list bandwidth",
+    "draws consequences for query shape and caching"
+   ]
+  },
+  {
+   "title": "3. API and data model",
+   "prompt": "<p>Write the public endpoints (method, path, key parameters, status codes) and the storage schema with its index. Name one alternative you reject.</p>",
+   "hints": [
+    "Collection under the user for listing; idempotency on create.",
+    "The index must match the list query's sort order."
+   ],
+   "reference": "<pre>POST   /v1/posts                 Idempotency-Key header; body {text, media_ids}\n                                 -> 201 {post}; 409 key in use; 422 key reused with different body\nGET    /v1/posts/{post_id}       -> 200 | 404\nGET    /v1/users/{user_id}/posts?page_size=20&amp;page_token=...\n                                 -> 200 {posts: [...], next_page_token}\nDELETE /v1/posts/{post_id}       -> 204 (also 204 or 404 if already gone)</pre><p>Table <code>posts(post_id PK, author_id, created_at, text, media_ids, deleted_at)</code>, index <code>(author_id, created_at DESC, post_id DESC)</code>. Table <code>idempotency_keys(user_id, key, request_hash, response, created_at, PK(user_id, key))</code>. Internal gRPC: <code>PostService.ListPosts(ListPostsRequest{author_id, page_size, page_token})</code> with deadlines. Rejected: <code>?page=N</code> offset paging (deep-page cost, drift under new posts) and a client-generated post id via PUT (workable for idempotency, but leaks id generation to clients; the key header keeps ids server-side).</p>",
+   "rubric": [
+    "list endpoint uses page_size and opaque page_token",
+    "create carries an idempotency key with defined conflict codes",
+    "index matches (author, created_at, id) order",
+    "rejects offset paging with reasons"
+   ]
+  },
+  {
+   "title": "4. High-level design",
+   "prompt": "<p>Sketch the request path from the app to storage and say where authentication, rate limiting, versioning and protocol translation happen.</p>",
+   "hints": [
+    "API gateway at the edge.",
+    "REST outside, gRPC inside."
+   ],
+   "reference": "<p>App → CDN/edge (TLS) → API gateway (authenticates the token, per-user rate limit returning 429 with Retry-After, routes /v1 to the posts frontend) → posts frontend (REST/JSON ↔ gRPC translation, request validation) → PostService over gRPC with a propagated deadline → database (sharded by author_id so a user's list is one shard) plus a cache of first pages. Versioning: major version in the path; additive changes in place; protobuf field numbers never reused. Rejected: exposing gRPC directly to the apps (would work for native apps, but browsers need gRPC-Web, and CDN caching and third-party tooling are simpler with REST).</p>",
+   "rubric": [
+    "gateway does auth and rate limiting",
+    "REST outside, gRPC inside with deadlines",
+    "shards by author so a list hits one shard",
+    "versioning policy stated"
+   ]
+  },
+  {
+   "title": "5. Deep dive: the page token",
+   "prompt": "<p>Specify exactly what goes into <code>next_page_token</code>, how the server validates it, and what semantics a client gets while new posts arrive and old ones are deleted.</p>",
+   "hints": [
+    "Last item's (created_at, post_id), plus what else must stay the same between pages?",
+    "Can a client tamper with it? Can it be replayed against another user's list?"
+   ],
+   "reference": "<p>Token = base64url of a small versioned record: format version, author_id, last (created_at, post_id), page_size, and optionally a filter hash, protected with an HMAC (or encrypted) so clients cannot forge positions or switch it to another list. Server: verify the MAC and that author_id and filters match the request (else 400 INVALID_ARGUMENT), then run the keyset query with LIMIT page_size + 1; return next_page_token only if the extra row exists. Semantics: new posts never cause duplicates; deleted posts simply do not appear; posts created behind the cursor (backdated) are not guaranteed to appear: document it as 'eventually complete, no duplicates'. Token expiry (e.g. 24 h) lets you change the format safely.</p>",
+   "rubric": [
+    "token holds (created_at, id) plus request context",
+    "token is versioned and tamper-proof",
+    "LIMIT n + 1 to compute has-more",
+    "documents semantics under inserts and deletes"
+   ]
+  },
+  {
+   "title": "6. Failure handling",
+   "prompt": "<p>Cover: a create that times out on a flaky network, two identical creates in flight at once, an overloaded server, a deploy where old and new servers coexist, and an old page token after a format change.</p>",
+   "hints": [
+    "Idempotency claim inside the same transaction.",
+    "429 vs 503, Retry-After, backoff with jitter.",
+    "Mixed versions mean both must read each other's tokens and messages."
+   ],
+   "reference": "<p>Timeout: the client retries with the same Idempotency-Key; the server replays the stored 201. Concurrent duplicates: insert the key row first (unique constraint) in the same transaction as the post; the loser gets 409 'in progress' and retries later. Overload: shed with 429 (per-client limit) or 503 (server overload) plus Retry-After; clients back off exponentially with jitter. Mixed deploy: only additive protobuf/JSON changes, readers tolerate unknown fields, and the new token format is introduced as v2 while servers still accept v1 for its TTL. Invalid or expired token: 400 with a clear error so the client restarts from the first page. Deadlines: each gRPC hop gets the remaining budget so abandoned requests stop consuming resources.</p>",
+   "rubric": [
+    "retry replays via idempotency key",
+    "atomic claim handles concurrent duplicates",
+    "429/503 with Retry-After and jittered backoff",
+    "rolling deploy compatibility for messages and tokens",
+    "deadline propagation"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why does OFFSET get slower for deep pages while keyset pagination does not?",
+   "rubric": [
+    "OFFSET must produce and discard all skipped rows",
+    "cost grows with offset",
+    "keyset seeks directly in the index by key",
+    "cost is O(log n + page size)"
+   ],
+   "model": "<p>A database cannot jump to 'row number 1,000,000' of a sorted result; it has to walk the index (or sort) and count past the first million rows before returning 20. Keyset pagination turns the position into a key comparison, so the B-tree seeks straight to the key and reads 20 entries. Every page costs the same, whatever its depth.</p>"
+  },
+  {
+   "q": "What breaks if a server stores the idempotency key after performing the side effect, in a different datastore?",
+   "rubric": [
+    "crash between effect and key write",
+    "retry repeats the effect",
+    "concurrent duplicates race",
+    "fix: same transaction or claim key first"
+   ],
+   "model": "<p>If the process dies after charging but before the key write, the retry finds no key and charges again. Two concurrent identical requests can both see 'no key' and both charge. The key claim and the effect must be atomic: claim the key with an insert-if-absent in the same transaction as the effect, or use a state machine (in progress, done) where the effect is keyed by the idempotency key downstream too.</p>"
+  },
+  {
+   "q": "When would you choose offset pagination anyway?",
+   "rubric": [
+    "small or bounded result sets",
+    "need to jump to arbitrary page numbers",
+    "data rarely changes (admin tools, reports)",
+    "sorting by arbitrary user-chosen columns"
+   ],
+   "model": "<p>For small, bounded lists (a few thousand rows) where deep-page cost does not matter; for UIs that genuinely need 'page 7 of 40' jumps, such as admin consoles and search result pages with a cap on depth; for mostly static data where drift is unlikely; or when users can sort by many arbitrary columns and building a keyset index for each is not worth it. Many search engines also cap depth (e.g. a maximum result window) for this reason.</p>"
+  },
+  {
+   "q": "Why do APIs make page tokens opaque instead of documenting their format?",
+   "rubric": [
+    "clients cannot construct or depend on internals",
+    "server can change format or storage",
+    "prevents tampering/enumeration",
+    "can embed request context and expiry"
+   ],
+   "model": "<p>If clients can read or build the token, they will, and then you can never change it: switching databases, sort keys or encodings would break them. Opaque (and signed) tokens let the server change format behind a version byte, embed context such as filters and the caller's list id to reject misuse, set expiry, and prevent forged positions that might bypass filters.</p>"
+  }
+ ],
+ "test": [
+  {
+   "q": "Which HTTP method is idempotent but not safe?",
+   "options": [
+    "GET",
+    "POST",
+    "PUT",
+    "HEAD"
+   ],
+   "answer": 2,
+   "why": "PUT changes state, but repeating it gives the same state. GET and HEAD are safe (and idempotent); POST is neither."
+  },
+  {
+   "q": "Newest-first list paged with OFFSET. Three new items are inserted at the front between page 1 and page 2. What does page 2 show?",
+   "options": [
+    "Three items from page 1 again",
+    "Three items are skipped",
+    "Exactly the next items",
+    "An error"
+   ],
+   "answer": 0,
+   "why": "Everything shifts back three positions, so the last three items of page 1 reappear at the start of page 2."
+  },
+  {
+   "q": "Why must a keyset cursor include a unique tie-breaker such as id?",
+   "options": [
+    "To make tokens shorter",
+    "To avoid skipping or repeating rows that share the sort value",
+    "To allow jumping to page N",
+    "Because B-trees require it"
+   ],
+   "answer": 1,
+   "why": "Equal sort values have no defined order, so a boundary inside a group of equal values loses or repeats rows."
+  },
+  {
+   "q": "What does a server do when it receives a known idempotency key with a different request body?",
+   "options": [
+    "Runs the new request",
+    "Returns the stored response",
+    "Merges the two requests",
+    "Rejects it as an error, because the key was reused for a different operation"
+   ],
+   "answer": 3,
+   "why": "A key identifies one logical operation; reuse with different parameters is a client bug, and replaying or running could both be wrong."
+  },
+  {
+   "q": "Which is a real advantage of gRPC over REST/JSON for internal calls?",
+   "options": [
+    "Responses are cacheable by any CDN",
+    "Typed contracts, compact binary encoding, streaming and deadline propagation",
+    "Works in every browser without a proxy",
+    "Payloads are human-readable"
+   ],
+   "answer": 1,
+   "why": "The other three are REST/JSON advantages."
+  },
+  {
+   "q": "In Google's AIP-158 style, how does a client fetch the next page?",
+   "options": [
+    "Increments a page number",
+    "Passes the previous response's next_page_token as page_token",
+    "Sends the last item's id in the path",
+    "Sends OFFSET in a header"
+   ],
+   "answer": 1,
+   "why": "Tokens are opaque; an empty next_page_token means there are no more results."
+  },
+  {
+   "q": "Which protobuf change breaks deployed clients?",
+   "options": [
+    "Adding field 7 as an optional string",
+    "Renaming a field but keeping its number (binary wire format)",
+    "Reserving the number of a removed field",
+    "Changing field 3 from string to int64"
+   ],
+   "answer": 3,
+   "why": "Old and new code would decode field 3's bytes with different types. The others are compatible on the wire."
+  },
+  {
+   "q": "A list query uses LIMIT page_size + 1. Why the extra row?",
+   "options": [
+    "To know whether a next page exists without a COUNT query",
+    "To prefetch the next page",
+    "To handle deleted rows",
+    "To compute a total count"
+   ],
+   "answer": 0,
+   "why": "If the extra row exists there is more; drop it from the response and emit next_page_token."
+  },
+  {
+   "q": "Which status and header should a rate-limited client receive?",
+   "options": [
+    "500 with Retry-After",
+    "404",
+    "429 Too Many Requests with Retry-After",
+    "200 with an empty body"
+   ],
+   "answer": 2,
+   "why": "429 signals client-specific throttling; Retry-After tells it when to come back. 5xx would suggest a server fault."
+  },
+  {
+   "q": "DynamoDB Query returns LastEvaluatedKey. What pagination style is that?",
+   "options": [
+    "Offset",
+    "Page-number",
+    "Keyset (cursor) pagination",
+    "Snapshot isolation"
+   ],
+   "answer": 2,
+   "why": "The client passes it back as ExclusiveStartKey and the next read starts after that key."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Safe vs idempotent?",
+   "a": "<p>Safe: no state change (GET, HEAD). Idempotent: repeating has the same effect as once (GET, PUT, DELETE). POST is neither by default.</p>"
+  },
+  {
+   "q": "Two problems with OFFSET pagination?",
+   "a": "<p>Deep pages scan and discard rows (O(offset)); inserts and deletes shift positions, causing duplicates or skips.</p>"
+  },
+  {
+   "q": "Keyset query shape?",
+   "a": "<p>WHERE (created_at, id) &lt; (cursor) ORDER BY created_at DESC, id DESC LIMIT n + 1, on an index in the same order.</p>"
+  },
+  {
+   "q": "What goes in a page token?",
+   "a": "<p>Version, last sort key (with unique tie-breaker), request context (list id, filters), signed or encrypted; opaque to clients.</p>"
+  },
+  {
+   "q": "Idempotency key server rules?",
+   "a": "<p>Same key + same body → replay stored response; different body → error; claim key atomically with the effect; expire after retention (Stripe: at least 24 h).</p>"
+  },
+  {
+   "q": "When gRPC, when REST?",
+   "a": "<p>gRPC: internal, typed, high volume, streaming, deadlines. REST: public, browsers, third parties, CDN caching.</p>"
+  },
+  {
+   "q": "Protobuf compatibility rule?",
+   "a": "<p>Fields are identified by number: add new numbers freely, never reuse or retype a number, reserve removed ones.</p>"
+  },
+  {
+   "q": "Stripe's versioning approach?",
+   "a": "<p>Date-named versions pinned per account; new behaviour only when the account or request opts into a newer date.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Implement <b>keyset pagination</b> over a newest-first feed (ordering by createdAt then id), with <b>opaque, versioned cursors</b>, limit validation and clamping, and <code>nextCursor = null</code> at the end. Tests show offset paging duplicating rows while cursor paging stays stable under inserts and deletes. Then implement a server-side <b>idempotency key store</b> with an injected clock: replay on same key and body, conflict on different body, expiry after a TTL, and no caching of failures. Needs Java 17+.</p>",
+  "filename": "Paging.java",
+  "run": "java Paging.java",
+  "rubric": [
+   "cursorPage returns items strictly after the decoded position",
+   "ties on createdAt are broken by id, so nothing is skipped",
+   "nextCursor is null when no item follows the last returned one",
+   "malformed cursors and limit < 1 throw IllegalArgumentException; limit is clamped to 100",
+   "idempotency store replays, rejects mismatched bodies, expires at age >= TTL and does not store failures"
+  ],
+  "starter": "import java.nio.charset.StandardCharsets;\nimport java.util.*;\nimport java.util.function.LongSupplier;\nimport java.util.function.Supplier;\n\npublic class Paging {\n\n    public static void main(String[] args) {\n        // Feed ordered newest first: createdAt DESC, id DESC (id breaks ties between equal timestamps).\n        Feed feed = new Feed();\n        for (int i = 1; i <= 7; i++) feed.add(new Item(i, 100 + i));      // ids 1..7, times 101..107\n        feed.add(new Item(8, 107));                                           // same timestamp as id 7\n\n        check(\"offset page 1\", () -> ids(feed.offsetPage(0, 3)), \"[8, 7, 6]\");\n        check(\"offset past the end is empty\", () -> ids(feed.offsetPage(50, 3)), \"[]\");\n\n        check(\"cursor first page\", () -> ids(feed.cursorPage(null, 3).items()), \"[8, 7, 6]\");\n        check(\"cursor walks every item exactly once\", () -> {\n            List<Long> all = new ArrayList<>();\n            String c = null;\n            do { Page p = feed.cursorPage(c, 3); p.items().forEach(it -> all.add(it.id())); c = p.nextCursor(); } while (c != null);\n            return all.toString();\n        }, \"[8, 7, 6, 5, 4, 3, 2, 1]\");\n        check(\"last page has no next cursor\", () -> {\n            Page p1 = feed.cursorPage(null, 4), p2 = feed.cursorPage(p1.nextCursor(), 4);\n            return ids(p2.items()) + \" \" + p2.nextCursor();\n        }, \"[4, 3, 2, 1] null\");\n        check(\"ties on createdAt are ordered by id\", () -> {\n            Page p = feed.cursorPage(null, 1);                        // id 8 @107\n            return ids(feed.cursorPage(p.nextCursor(), 1).items());   // id 7 @107 must not be skipped\n        }, \"[7]\");\n        check(\"cursor is opaque (not a raw number)\", () -> {\n            String c = feed.cursorPage(null, 2).nextCursor();\n            return c != null && !c.matches(\"\\\\d+\") && !c.contains(\":\");\n        }, true);\n        check(\"garbage cursor rejected\", () -> { try { feed.cursorPage(\"!!not-a-cursor!!\", 2); return \"accepted\"; }\n                                                  catch (IllegalArgumentException e) { return \"rejected\"; } }, \"rejected\");\n        check(\"limit 0 rejected\", () -> { try { feed.cursorPage(null, 0); return \"accepted\"; }\n                                          catch (IllegalArgumentException e) { return \"rejected\"; } }, \"rejected\");\n        check(\"limit above max is clamped to 100\", () -> {\n            Feed big = new Feed();\n            for (int i = 1; i <= 250; i++) big.add(new Item(i, i));\n            return big.cursorPage(null, 1_000).items().size();\n        }, 100);\n        check(\"empty feed\", () -> { Page p = new Feed().cursorPage(null, 5); return ids(p.items()) + \" \" + p.nextCursor(); }, \"[] null\");\n\n        // New posts arrive between page 1 and page 2.\n        check(\"offset paging duplicates items when new rows arrive\", () -> {\n            Feed f = new Feed();\n            for (int i = 1; i <= 6; i++) f.add(new Item(i, i));\n            List<Long> seen = new ArrayList<>(f.offsetPage(0, 3).stream().map(Item::id).toList());\n            f.add(new Item(7, 7)); f.add(new Item(9, 9));\n            seen.addAll(f.offsetPage(3, 3).stream().map(Item::id).toList());\n            return seen.toString();\n        }, \"[6, 5, 4, 5, 4, 3]\");\n        check(\"cursor paging is stable when new rows arrive\", () -> {\n            Feed f = new Feed();\n            for (int i = 1; i <= 6; i++) f.add(new Item(i, i));\n            Page p1 = f.cursorPage(null, 3);\n            f.add(new Item(7, 7)); f.add(new Item(9, 9));\n            List<Long> seen = new ArrayList<>(p1.items().stream().map(Item::id).toList());\n            seen.addAll(f.cursorPage(p1.nextCursor(), 3).items().stream().map(Item::id).toList());\n            return seen.toString();\n        }, \"[6, 5, 4, 3, 2, 1]\");\n        check(\"cursor survives deletion of the item it points at\", () -> {\n            Feed f = new Feed();\n            for (int i = 1; i <= 6; i++) f.add(new Item(i, i));\n            Page p1 = f.cursorPage(null, 3);                // ends at id 4\n            f.remove(4);\n            return ids(f.cursorPage(p1.nextCursor(), 3).items());\n        }, \"[3, 2, 1]\");\n\n        // ---- idempotency keys ----\n        long[] now = {0};\n        check(\"first call runs the operation\", () -> {\n            Idempotency store = new Idempotency(() -> now[0], 86_400_000L);\n            int[] runs = {0};\n            String r = store.execute(\"key-1\", \"hashA\", () -> \"charged #\" + (++runs[0]));\n            return r + \" runs=\" + runs[0];\n        }, \"charged #1 runs=1\");\n        check(\"retry with same key and body replays the stored response\", () -> {\n            Idempotency store = new Idempotency(() -> now[0], 86_400_000L);\n            int[] runs = {0};\n            store.execute(\"key-1\", \"hashA\", () -> \"charged #\" + (++runs[0]));\n            String r = store.execute(\"key-1\", \"hashA\", () -> \"charged #\" + (++runs[0]));\n            return r + \" runs=\" + runs[0];\n        }, \"charged #1 runs=1\");\n        check(\"same key with a different body is a conflict\", () -> {\n            Idempotency store = new Idempotency(() -> now[0], 86_400_000L);\n            store.execute(\"key-1\", \"hashA\", () -> \"ok\");\n            try { store.execute(\"key-1\", \"hashB\", () -> \"ok\"); return \"accepted\"; }\n            catch (IllegalStateException e) { return \"conflict\"; }\n        }, \"conflict\");\n        check(\"different keys run independently\", () -> {\n            Idempotency store = new Idempotency(() -> now[0], 86_400_000L);\n            int[] runs = {0};\n            store.execute(\"a\", \"h\", () -> \"r\" + (++runs[0]));\n            store.execute(\"b\", \"h\", () -> \"r\" + (++runs[0]));\n            return runs[0];\n        }, 2);\n        check(\"key expires after the TTL and the op runs again\", () -> {\n            long[] t = {1_000};\n            Idempotency store = new Idempotency(() -> t[0], 60_000L);\n            int[] runs = {0};\n            store.execute(\"k\", \"h\", () -> \"r\" + (++runs[0]));\n            t[0] += 59_999; store.execute(\"k\", \"h\", () -> \"r\" + (++runs[0]));\n            t[0] += 1;      String r = store.execute(\"k\", \"h\", () -> \"r\" + (++runs[0]));\n            return r;\n        }, \"r2\");\n        check(\"a failed operation is not cached\", () -> {\n            Idempotency store = new Idempotency(() -> now[0], 86_400_000L);\n            try { store.execute(\"k\", \"h\", () -> { throw new RuntimeException(\"payment gateway down\"); }); } catch (RuntimeException ignored) {}\n            return store.execute(\"k\", \"h\", () -> \"ok on retry\");\n        }, \"ok on retry\");\n        check(\"many keys\", () -> {\n            Idempotency store = new Idempotency(() -> now[0], 86_400_000L);\n            int[] runs = {0};\n            for (int round = 0; round < 3; round++)\n                for (int k = 0; k < 1_000; k++) store.execute(\"k\" + k, \"h\", () -> \"r\" + (++runs[0]));\n            return runs[0];\n        }, 1_000);\n        if (failed > 0) { System.out.println(failed + \" test(s) failed\"); System.exit(1); }\n        System.out.println(\"all tests passed\");\n    }\n\n    static String ids(List<Item> items) { return items.stream().map(Item::id).toList().toString(); }\n\n    static int failed = 0;\n\n    static void check(String name, Supplier<Object> actual, Object expected) {\n        Object got;\n        try { got = actual.get(); }\n        catch (RuntimeException e) { got = \"threw \" + e.getClass().getSimpleName(); }\n        if (Objects.equals(got, expected)) System.out.println(\"PASS \" + name);\n        else { failed++; System.out.println(\"FAIL \" + name + \": expected \" + expected + \", got \" + got); }\n    }\n}\n\nrecord Item(long id, long createdAt) {}\n\nrecord Page(List<Item> items, String nextCursor) {}\n\nclass Feed {\n    static final int MAX_LIMIT = 100;\n    /** Newest first: createdAt DESC, then id DESC. */\n    static final Comparator<Item> ORDER = Comparator.comparingLong(Item::createdAt).reversed()\n                                                    .thenComparing(Comparator.comparingLong(Item::id).reversed());\n    final TreeSet<Item> items = new TreeSet<>(ORDER);\n    final Map<Long, Item> byId = new HashMap<>();\n\n    void add(Item it) { items.add(it); byId.put(it.id(), it); }\n    void remove(long id) { Item it = byId.remove(id); if (it != null) items.remove(it); }\n\n    /** Given: classic LIMIT/OFFSET. */\n    List<Item> offsetPage(int offset, int limit) {\n        return items.stream().skip(offset).limit(limit).toList();\n    }\n\n    /** Keyset (cursor) pagination.\n     *  - cursor null means first page; otherwise decode it and return items strictly AFTER that position in ORDER.\n     *  - limit must be >= 1 (else IllegalArgumentException); clamp it to MAX_LIMIT.\n     *  - nextCursor encodes the last returned item, or is null when nothing comes after it.\n     *  Use encode/decode below so cursors are opaque. */\n    Page cursorPage(String cursor, int limit) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** Opaque cursor: base64url(\"v1|createdAt|id\"). The version lets the server change the format later. */\n    static String encode(Item last) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** Inverse of encode. Anything malformed -> IllegalArgumentException. */\n    static Item decode(String cursor) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n}\n\n/** Server-side idempotency keys, as payment APIs use them. */\nclass Idempotency {\n    record Entry(String requestHash, String response, long storedAt) {}\n\n    final LongSupplier clockMillis;\n    final long ttlMillis;\n    final Map<String, Entry> entries = new HashMap<>();\n\n    Idempotency(LongSupplier clockMillis, long ttlMillis) { this.clockMillis = clockMillis; this.ttlMillis = ttlMillis; }\n\n    /** - unseen (or expired: age >= ttl) key: run op, store its response with the request hash, return it.\n     *  - seen key, same hash: return the stored response WITHOUT running op.\n     *  - seen key, different hash: IllegalStateException (the client reused a key for a different request).\n     *  - if op throws, store nothing and rethrow, so a retry can run it again. */\n    String execute(String key, String requestHash, Supplier<String> op) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n}\n",
+  "solution": "import java.nio.charset.StandardCharsets;\nimport java.util.*;\nimport java.util.function.LongSupplier;\nimport java.util.function.Supplier;\n\npublic class Paging {\n\n    public static void main(String[] args) {\n        // Feed ordered newest first: createdAt DESC, id DESC (id breaks ties between equal timestamps).\n        Feed feed = new Feed();\n        for (int i = 1; i <= 7; i++) feed.add(new Item(i, 100 + i));      // ids 1..7, times 101..107\n        feed.add(new Item(8, 107));                                           // same timestamp as id 7\n\n        check(\"offset page 1\", () -> ids(feed.offsetPage(0, 3)), \"[8, 7, 6]\");\n        check(\"offset past the end is empty\", () -> ids(feed.offsetPage(50, 3)), \"[]\");\n\n        check(\"cursor first page\", () -> ids(feed.cursorPage(null, 3).items()), \"[8, 7, 6]\");\n        check(\"cursor walks every item exactly once\", () -> {\n            List<Long> all = new ArrayList<>();\n            String c = null;\n            do { Page p = feed.cursorPage(c, 3); p.items().forEach(it -> all.add(it.id())); c = p.nextCursor(); } while (c != null);\n            return all.toString();\n        }, \"[8, 7, 6, 5, 4, 3, 2, 1]\");\n        check(\"last page has no next cursor\", () -> {\n            Page p1 = feed.cursorPage(null, 4), p2 = feed.cursorPage(p1.nextCursor(), 4);\n            return ids(p2.items()) + \" \" + p2.nextCursor();\n        }, \"[4, 3, 2, 1] null\");\n        check(\"ties on createdAt are ordered by id\", () -> {\n            Page p = feed.cursorPage(null, 1);                        // id 8 @107\n            return ids(feed.cursorPage(p.nextCursor(), 1).items());   // id 7 @107 must not be skipped\n        }, \"[7]\");\n        check(\"cursor is opaque (not a raw number)\", () -> {\n            String c = feed.cursorPage(null, 2).nextCursor();\n            return c != null && !c.matches(\"\\\\d+\") && !c.contains(\":\");\n        }, true);\n        check(\"garbage cursor rejected\", () -> { try { feed.cursorPage(\"!!not-a-cursor!!\", 2); return \"accepted\"; }\n                                                  catch (IllegalArgumentException e) { return \"rejected\"; } }, \"rejected\");\n        check(\"limit 0 rejected\", () -> { try { feed.cursorPage(null, 0); return \"accepted\"; }\n                                          catch (IllegalArgumentException e) { return \"rejected\"; } }, \"rejected\");\n        check(\"limit above max is clamped to 100\", () -> {\n            Feed big = new Feed();\n            for (int i = 1; i <= 250; i++) big.add(new Item(i, i));\n            return big.cursorPage(null, 1_000).items().size();\n        }, 100);\n        check(\"empty feed\", () -> { Page p = new Feed().cursorPage(null, 5); return ids(p.items()) + \" \" + p.nextCursor(); }, \"[] null\");\n\n        // New posts arrive between page 1 and page 2.\n        check(\"offset paging duplicates items when new rows arrive\", () -> {\n            Feed f = new Feed();\n            for (int i = 1; i <= 6; i++) f.add(new Item(i, i));\n            List<Long> seen = new ArrayList<>(f.offsetPage(0, 3).stream().map(Item::id).toList());\n            f.add(new Item(7, 7)); f.add(new Item(9, 9));\n            seen.addAll(f.offsetPage(3, 3).stream().map(Item::id).toList());\n            return seen.toString();\n        }, \"[6, 5, 4, 5, 4, 3]\");\n        check(\"cursor paging is stable when new rows arrive\", () -> {\n            Feed f = new Feed();\n            for (int i = 1; i <= 6; i++) f.add(new Item(i, i));\n            Page p1 = f.cursorPage(null, 3);\n            f.add(new Item(7, 7)); f.add(new Item(9, 9));\n            List<Long> seen = new ArrayList<>(p1.items().stream().map(Item::id).toList());\n            seen.addAll(f.cursorPage(p1.nextCursor(), 3).items().stream().map(Item::id).toList());\n            return seen.toString();\n        }, \"[6, 5, 4, 3, 2, 1]\");\n        check(\"cursor survives deletion of the item it points at\", () -> {\n            Feed f = new Feed();\n            for (int i = 1; i <= 6; i++) f.add(new Item(i, i));\n            Page p1 = f.cursorPage(null, 3);                // ends at id 4\n            f.remove(4);\n            return ids(f.cursorPage(p1.nextCursor(), 3).items());\n        }, \"[3, 2, 1]\");\n\n        // ---- idempotency keys ----\n        long[] now = {0};\n        check(\"first call runs the operation\", () -> {\n            Idempotency store = new Idempotency(() -> now[0], 86_400_000L);\n            int[] runs = {0};\n            String r = store.execute(\"key-1\", \"hashA\", () -> \"charged #\" + (++runs[0]));\n            return r + \" runs=\" + runs[0];\n        }, \"charged #1 runs=1\");\n        check(\"retry with same key and body replays the stored response\", () -> {\n            Idempotency store = new Idempotency(() -> now[0], 86_400_000L);\n            int[] runs = {0};\n            store.execute(\"key-1\", \"hashA\", () -> \"charged #\" + (++runs[0]));\n            String r = store.execute(\"key-1\", \"hashA\", () -> \"charged #\" + (++runs[0]));\n            return r + \" runs=\" + runs[0];\n        }, \"charged #1 runs=1\");\n        check(\"same key with a different body is a conflict\", () -> {\n            Idempotency store = new Idempotency(() -> now[0], 86_400_000L);\n            store.execute(\"key-1\", \"hashA\", () -> \"ok\");\n            try { store.execute(\"key-1\", \"hashB\", () -> \"ok\"); return \"accepted\"; }\n            catch (IllegalStateException e) { return \"conflict\"; }\n        }, \"conflict\");\n        check(\"different keys run independently\", () -> {\n            Idempotency store = new Idempotency(() -> now[0], 86_400_000L);\n            int[] runs = {0};\n            store.execute(\"a\", \"h\", () -> \"r\" + (++runs[0]));\n            store.execute(\"b\", \"h\", () -> \"r\" + (++runs[0]));\n            return runs[0];\n        }, 2);\n        check(\"key expires after the TTL and the op runs again\", () -> {\n            long[] t = {1_000};\n            Idempotency store = new Idempotency(() -> t[0], 60_000L);\n            int[] runs = {0};\n            store.execute(\"k\", \"h\", () -> \"r\" + (++runs[0]));\n            t[0] += 59_999; store.execute(\"k\", \"h\", () -> \"r\" + (++runs[0]));\n            t[0] += 1;      String r = store.execute(\"k\", \"h\", () -> \"r\" + (++runs[0]));\n            return r;\n        }, \"r2\");\n        check(\"a failed operation is not cached\", () -> {\n            Idempotency store = new Idempotency(() -> now[0], 86_400_000L);\n            try { store.execute(\"k\", \"h\", () -> { throw new RuntimeException(\"payment gateway down\"); }); } catch (RuntimeException ignored) {}\n            return store.execute(\"k\", \"h\", () -> \"ok on retry\");\n        }, \"ok on retry\");\n        check(\"many keys\", () -> {\n            Idempotency store = new Idempotency(() -> now[0], 86_400_000L);\n            int[] runs = {0};\n            for (int round = 0; round < 3; round++)\n                for (int k = 0; k < 1_000; k++) store.execute(\"k\" + k, \"h\", () -> \"r\" + (++runs[0]));\n            return runs[0];\n        }, 1_000);\n        if (failed > 0) { System.out.println(failed + \" test(s) failed\"); System.exit(1); }\n        System.out.println(\"all tests passed\");\n    }\n\n    static String ids(List<Item> items) { return items.stream().map(Item::id).toList().toString(); }\n\n    static int failed = 0;\n\n    static void check(String name, Supplier<Object> actual, Object expected) {\n        Object got;\n        try { got = actual.get(); }\n        catch (RuntimeException e) { got = \"threw \" + e.getClass().getSimpleName(); }\n        if (Objects.equals(got, expected)) System.out.println(\"PASS \" + name);\n        else { failed++; System.out.println(\"FAIL \" + name + \": expected \" + expected + \", got \" + got); }\n    }\n}\n\nrecord Item(long id, long createdAt) {}\n\nrecord Page(List<Item> items, String nextCursor) {}\n\nclass Feed {\n    static final int MAX_LIMIT = 100;\n    /** Newest first: createdAt DESC, then id DESC. */\n    static final Comparator<Item> ORDER = Comparator.comparingLong(Item::createdAt).reversed()\n                                                    .thenComparing(Comparator.comparingLong(Item::id).reversed());\n    final TreeSet<Item> items = new TreeSet<>(ORDER);\n    final Map<Long, Item> byId = new HashMap<>();\n\n    void add(Item it) { items.add(it); byId.put(it.id(), it); }\n    void remove(long id) { Item it = byId.remove(id); if (it != null) items.remove(it); }\n\n    /** Given: classic LIMIT/OFFSET. */\n    List<Item> offsetPage(int offset, int limit) {\n        return items.stream().skip(offset).limit(limit).toList();\n    }\n\n    /** Keyset (cursor) pagination.\n     *  - cursor null means first page; otherwise decode it and return items strictly AFTER that position in ORDER.\n     *  - limit must be >= 1 (else IllegalArgumentException); clamp it to MAX_LIMIT.\n     *  - nextCursor encodes the last returned item, or is null when nothing comes after it.\n     *  Use encode/decode below so cursors are opaque. */\n    Page cursorPage(String cursor, int limit) {\n        if (limit < 1) throw new IllegalArgumentException(\"limit must be >= 1\");\n        limit = Math.min(limit, MAX_LIMIT);\n        NavigableSet<Item> rest = cursor == null ? items : items.tailSet(decode(cursor), false);\n        List<Item> out = new ArrayList<>(limit);\n        for (Item it : rest) {\n            if (out.size() == limit) break;\n            out.add(it);\n        }\n        if (out.isEmpty()) return new Page(out, null);\n        Item last = out.get(out.size() - 1);\n        boolean more = items.higher(last) != null;\n        return new Page(out, more ? encode(last) : null);\n    }\n\n    /** Opaque cursor: base64url(\"v1|createdAt|id\"). The version lets the server change the format later. */\n    static String encode(Item last) {\n        String raw = \"v1|\" + last.createdAt() + \"|\" + last.id();\n        return Base64.getUrlEncoder().withoutPadding().encodeToString(raw.getBytes(StandardCharsets.UTF_8));\n    }\n\n    /** Inverse of encode. Anything malformed -> IllegalArgumentException. */\n    static Item decode(String cursor) {\n        try {\n            String raw = new String(Base64.getUrlDecoder().decode(cursor), StandardCharsets.UTF_8);\n            String[] p = raw.split(\"\\\\|\");\n            if (p.length != 3 || !p[0].equals(\"v1\")) throw new IllegalArgumentException(\"bad cursor\");\n            return new Item(Long.parseLong(p[2]), Long.parseLong(p[1]));\n        } catch (IllegalArgumentException e) { // NumberFormatException is a subclass\n            throw new IllegalArgumentException(\"bad cursor\", e);\n        }\n    }\n}\n\n/** Server-side idempotency keys, as payment APIs use them. */\nclass Idempotency {\n    record Entry(String requestHash, String response, long storedAt) {}\n\n    final LongSupplier clockMillis;\n    final long ttlMillis;\n    final Map<String, Entry> entries = new HashMap<>();\n\n    Idempotency(LongSupplier clockMillis, long ttlMillis) { this.clockMillis = clockMillis; this.ttlMillis = ttlMillis; }\n\n    /** - unseen (or expired: age >= ttl) key: run op, store its response with the request hash, return it.\n     *  - seen key, same hash: return the stored response WITHOUT running op.\n     *  - seen key, different hash: IllegalStateException (the client reused a key for a different request).\n     *  - if op throws, store nothing and rethrow, so a retry can run it again. */\n    String execute(String key, String requestHash, Supplier<String> op) {\n        long now = clockMillis.getAsLong();\n        Entry e = entries.get(key);\n        if (e != null && now - e.storedAt() >= ttlMillis) { entries.remove(key); e = null; }\n        if (e != null) {\n            if (!e.requestHash().equals(requestHash)) throw new IllegalStateException(\"key reused with a different request\");\n            return e.response();\n        }\n        String response = op.get();\n        entries.put(key, new Entry(requestHash, response, now));\n        return response;\n    }\n}\n"
+ }
+}

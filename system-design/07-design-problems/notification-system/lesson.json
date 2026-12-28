@@ -1,0 +1,504 @@
+{
+ "id": "sd-notification-system-v1",
+ "title": "Design a Notification System (push, SMS, email)",
+ "kind": "system-design",
+ "level": "medium",
+ "category": "07-design-problems",
+ "minutes": 60,
+ "learner": "cloud engineer on a MapR team, strong in distributed systems, storage, OS and file systems; codes Java/Go/C++; preparing for L5/SD3 at MANGO and building deep internal knowledge; angle: at-least-once delivery through flaky third-party providers, idempotency, retries and not spamming humans",
+ "why": "<p>Every product eventually needs to tell users something: an OTP, a payment receipt, a new follower, a marketing campaign. The naive version is one line of code that calls Apple or Google from inside a request handler. It works until the first provider outage blocks your checkout path, a retry sends the same OTP three times, or a campaign to 50M users trips every rate limit you have.</p><p>A notification system is mostly about <b>things you do not control</b>: APNs, FCM, SMS gateways and mail relays that are slow, rate-limited, sometimes down, and never give you exactly-once. The design question is how to turn that into reliable, deduplicated, polite delivery.</p>",
+ "analogy": "<p>Think of the kernel's block layer writing to a slow, occasionally failing disk. Callers do not block on the device: requests go into a queue, an I/O scheduler orders and merges them, failed I/Os are retried with a limit, and a request that keeps failing is surfaced as an error instead of retried forever.</p><p>Where it breaks: a disk does not have opinions. A human on the other end of a notification gets annoyed by duplicates and floods, can opt out, sleeps at night, and the provider may silently drop or collapse what you sent. So you need policy (preferences, rate limits, quiet hours) on top of the plumbing.</p>",
+ "steps": [
+  {
+   "title": "The naive design: call the provider in the request path",
+   "body": "<p>The order service finishes a purchase and calls <code>apns.send(token, \"Order shipped\")</code> before returning to the client. Predict what goes wrong before reading on.</p><ul><li><b>Coupling:</b> if APNs takes 2 s or is down, checkout latency and availability now depend on Apple.</li><li><b>Retries are ad hoc:</b> each team writes its own retry loop, so a timeout followed by a retry can deliver twice (the first call may have succeeded; you just did not hear back).</li><li><b>No policy:</b> nothing knows the user turned off marketing pushes, already got 20 pushes today, or is asleep.</li><li><b>No fan-out:</b> \"notify all 50M users in segment X\" cannot be done inside one HTTP request.</li></ul><p>The fix is the same move as any slow device: put a durable queue between the producer and the device, and give the queue one owner who handles retries and policy.</p>",
+   "check": {
+    "q": "The order service calls APNs synchronously and retries once on a 5 s timeout. Which statements are true?",
+    "options": [
+     "A timeout does not tell you whether APNs accepted the first request",
+     "The retry can make the user see the same notification twice",
+     "An APNs outage can now fail or slow down checkout",
+     "Synchronous calls guarantee exactly-once delivery because the caller waits for the answer",
+     "Moving the call to a background thread in the same process removes the duplicate risk"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "A timeout is ambiguous: the request may have been accepted and only the reply lost, so retrying can duplicate. Coupling means a provider outage leaks into checkout. Waiting for an answer does not give exactly-once, because the answer itself can be lost. A background thread fixes latency coupling, but it keeps the same ambiguous timeout, and an in-memory queue also loses work on crash, so duplicates and loss both remain."
+   }
+  },
+  {
+   "title": "Decouple with durable queues, one per channel and priority",
+   "body": "<p>Producers write an intent (\"send template T to user U\") to a durable log such as Kafka and return. A pipeline expands, filters and routes it. Each channel has its own queue and worker pool, because the channels fail and throttle independently: SMS vendors are slow and expensive, email is batchable, push is fast.</p><p>Two choices matter more than they look:</p><ul><li><b>Separate queues per priority</b> (transactional OTP vs marketing). Otherwise a 50M-user campaign sits in front of a password reset. This is a bulkhead.</li><li><b>Partition by user id</b> inside a queue. All notifications for one user land on one partition, so per-user rate limits and ordering can be enforced by one consumer without a distributed lock. The cost: a hot user (a celebrity account getting mention alerts) is a hot partition.</li></ul>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  P[\"Producers: order, social, marketing\"] --> API[\"Notification API: auth, validate, idempotency key\"]\n  API --> K1[(\"Kafka: transactional\")]\n  API --> K2[(\"Kafka: bulk / marketing\")]\n  SCH[\"Scheduler: send_at\"] --> K2\n  K1 --> EX[\"Expander + policy: prefs, rate limit, quiet hours, template\"]\n  K2 --> EX\n  EX --> QP[(\"push queue\")]\n  EX --> QS[(\"sms queue\")]\n  EX --> QE[(\"email queue\")]\n  QP --> WP[\"push workers\"] --> APNS[\"APNs / FCM\"]\n  QS --> WS[\"sms workers\"] --> SMS[\"SMS vendors A, B\"]\n  QE --> WE[\"email workers\"] --> SMTP[\"mail relay\"]\n  WP --> LOG[(\"notification log + status\")]\n  WS --> LOG\n  WE --> LOG\n  KV[(\"tokens, prefs KV\")] --- EX"
+   },
+   "check": {
+    "q": "Why give OTP/transactional traffic its own topic instead of one shared queue with a priority field?",
+    "options": [
+     "A FIFO log cannot skip ahead to a high-priority record, so OTPs would wait behind a campaign backlog",
+     "Kafka cannot store messages larger than 1 KB, so OTPs must be separate",
+     "Separate topics let you scale and throttle consumers for each class independently",
+     "A poisoned or slow marketing batch then cannot stall password resets",
+     "It removes the need for idempotency keys on transactional messages"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "A partitioned log is consumed in order per partition, so a priority field inside it cannot jump the queue; separate topics are the usual way to get priority. Separate consumer groups scale and fail independently, which is the bulkhead. The 1 KB claim is false (the default max message size is about 1 MB and configurable). Idempotency is still needed on every class, because retries exist everywhere."
+   }
+  },
+  {
+   "title": "At-least-once plus idempotency is the real contract",
+   "body": "<p>Exactly-once delivery to a phone is not available: the provider's acknowledgement can be lost, a worker can crash after calling APNs but before committing its Kafka offset, and the provider itself retries. So every hop is <b>at-least-once</b>, and duplicates are removed with keys.</p><ul><li><b>At the API:</b> the producer sends an <code>idempotency_key</code> (for example <code>order-123-shipped</code>). The API stores it with a TTL; a repeated key returns the original result.</li><li><b>At the worker:</b> before calling the provider, check a dedup store for <code>(notification_id, user, channel)</code>; after success, record it. A crash between \"provider accepted\" and \"recorded\" still duplicates, so the window is small, not zero.</li><li><b>At the device:</b> APNs <code>apns-collapse-id</code> and FCM <code>collapse_key</code> let a newer notification replace an older one with the same key, so a duplicate replaces itself instead of stacking.</li></ul><p>Order of checks matters. Only record the key when you actually accept the work; a request rejected by a rate limit should be retriable later with the same key.</p>",
+   "check": {
+    "q": "A worker sends a push, APNs returns 200, and the worker process is killed before it commits its Kafka offset. What happens next?",
+    "options": [
+     "The record is redelivered to another consumer, which will send again unless a dedup record stops it",
+     "Kafka knows APNs returned 200 and skips the record",
+     "Kafka transactions make the APNs call and the offset commit atomic",
+     "The user sees nothing, because APNs drops the second copy automatically in every case"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "Offsets are committed by the consumer, so an uncommitted record is redelivered after rebalance; only a dedup store (or a collapse id on the device side) hides the second send. Kafka has no idea what an external HTTP call returned. Kafka transactions cover writes to Kafka topics and offset commits together, not side effects on external systems. APNs only replaces a notification when you set the same collapse id; it does not detect duplicates for you."
+   }
+  },
+  {
+   "title": "Retries, backoff and the dead-letter queue",
+   "body": "<p>Classify every provider response before retrying:</p><table><tr><th>Response</th><th>Meaning</th><th>Action</th></tr><tr><td>200</td><td>accepted (not delivered!)</td><td>mark SENT</td></tr><tr><td>429, 503, timeout</td><td>throttled or transient</td><td>retry with backoff, honour Retry-After</td></tr><tr><td>400 bad payload</td><td>your bug</td><td>dead-letter now; retrying cannot help</td></tr><tr><td>APNs 410 / FCM UNREGISTERED</td><td>token is dead (app removed)</td><td>delete the token, do not retry</td></tr></table><p>Retry delay = <code>base * 2^(attempt-1)</code>, usually with random jitter so a thousand workers that failed together do not retry together. After <code>maxAttempts</code> the job goes to a dead-letter queue for inspection instead of looping forever. Step through one job with base 100 ms and 3 attempts:</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "t=0",
+       "t=100",
+       "t=300"
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "now": 0
+      },
+      "state": "job r1: attempts=0, nextAt=0",
+      "note": "Submitted at t=0, so it is due immediately. Attempt 1 gets a 503."
+     },
+     {
+      "cells": [
+       "t=0",
+       "t=100",
+       "t=300"
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "now": 1
+      },
+      "state": "job r1: attempts=1, nextAt=0+100*2^0=100",
+      "note": "Rescheduled 100 ms later. A deliverDue(99) call finds nothing due. At t=100 attempt 2 gets a 429."
+     },
+     {
+      "cells": [
+       "t=0",
+       "t=100",
+       "t=300"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "now": 2
+      },
+      "state": "job r1: attempts=2, nextAt=100+100*2^1=300",
+      "note": "Delay doubled to 200 ms. At t=300 attempt 3 succeeds."
+     },
+     {
+      "cells": [
+       "t=0",
+       "t=100",
+       "t=300"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "now": 2
+      },
+      "state": "delivered = [r1], dead = []",
+      "note": "Had attempt 3 failed too, attempts == maxAttempts and r1 would move to the dead-letter list instead of a 4th try."
+     }
+    ]
+   },
+   "check": {
+    "q": "SMS vendor A starts returning 503 for every request. 20,000 jobs fail within the same second. Which measures help?",
+    "options": [
+     "Add random jitter to the backoff so the retries spread out",
+     "A circuit breaker that stops calling vendor A for a while and fails over to vendor B",
+     "Retry immediately in a tight loop, because the outage may be very short",
+     "Move each job to the dead-letter queue after its first 503",
+     "Cap attempts and dead-letter what is left, so the queue does not grow forever"
+    ],
+    "answer": [
+     0,
+     1,
+     4
+    ],
+    "why": "Without jitter all 20,000 retries land on the same tick and hit the recovering vendor at once. A circuit breaker plus a second vendor keeps OTPs flowing during the outage. A max-attempts cap with a DLQ bounds work. Tight-loop retries amplify the outage (a retry storm). Dead-lettering on the first 503 treats a transient error as permanent and loses messages that would have succeeded a minute later."
+   }
+  },
+  {
+   "title": "Do not spam the human: preferences, rate limits, quiet hours",
+   "body": "<p>The pipeline can now deliver reliably, which makes it dangerous. Policy sits in the expander, before the channel queues:</p><ul><li><b>Preferences:</b> per user, per category (marketing, social, security), per channel. Security alerts usually ignore opt-out of other categories, but must still respect the channel being possible (a verified phone number).</li><li><b>Per-user rate limits:</b> for example at most 3 social pushes per hour. Fixed windows are simple but allow a burst of 2x at a window boundary; a sliding window or token bucket smooths that.</li><li><b>Quiet hours and time zones:</b> a campaign scheduled at 09:00 is 09:00 in each user's zone, which turns one blast into 24+ waves.</li><li><b>Batching and digests:</b> \"5 people liked your photo\" instead of five pushes. That needs a short hold window per user, which trades latency for fewer interruptions.</li></ul>",
+   "check": {
+    "q": "Policy order in the lab is: dedup, then opt-out, then rate limit, and the idempotency key is recorded only when the job is queued. Which consequences follow?",
+    "options": [
+     "A request rejected for RATE_LIMITED can be resubmitted later with the same key and be accepted",
+     "An opted-out request does not use up any of the user's rate-limit budget",
+     "A duplicate submitted while the user is opted out returns OPTED_OUT instead of DUPLICATE",
+     "A rate-limited request blocks the same key for the whole dedup TTL"
+    ],
+    "answer": [
+     0,
+     1
+    ],
+    "why": "Since keys are recorded only on QUEUED, a rejected request leaves no trace, so a later retry with the same key is judged afresh. Opt-out is checked before the limiter, so it never increments a counter. A key that was already accepted earlier is caught by the dedup check first, which returns DUPLICATE whatever the opt-out state is. A rate-limited request never records its key, so it blocks nothing."
+   }
+  },
+  {
+   "title": "How real systems do it: APNs, FCM and LinkedIn's ATC",
+   "body": "<p><b>APNs (Apple).</b> Providers talk HTTP/2 to Apple and authenticate with a signed JWT (token-based) or a TLS client certificate. One HTTP/2 connection carries many concurrent streams, so you keep a few long-lived connections instead of opening one per message. If the device is offline, APNs stores the notification but keeps only the most recent one per app; older ones are discarded. A 410 response means the device token is no longer valid, which is your signal to delete it. <code>apns-collapse-id</code> lets a newer notification replace an older one on the device.</p><p><b>FCM (Google).</b> The HTTP v1 API uses OAuth2 service-account tokens. For an offline Android device FCM stores up to 100 non-collapsible messages; past that it drops all of them and tells the app that messages were deleted, so the app should do a full sync from your server. Collapsible messages are kept up to four distinct collapse keys per device. Messages carry a TTL (up to four weeks).</p><p><b>What this teaches:</b> the provider is a lossy, coalescing transport. The source of truth for \"what should this user see\" must be your own server (an inbox or notification log the app syncs), and a push is just a hint to go sync. This is the same pattern as a cache invalidation message: losing one is fine if the reader can always re-read the source.</p><p><b>LinkedIn Air Traffic Controller (ATC).</b> LinkedIn has written publicly about a central service that decides, for each candidate notification, whether to send it, on which channel and when, using per-member limits and relevance models, so that many product teams cannot independently flood one member. The public posts describe the role; they do not give every internal detail, so treat the specifics as illustrative.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n  participant W as Push worker\n  participant A as APNs\n  participant D as Device\n  participant S as Your inbox service\n  W->>A: HTTP/2 POST /3/device/token (apns-collapse-id)\n  A-->>W: 200 (accepted, not delivered)\n  Note over A,D: device offline: APNs keeps only the newest per app\n  A->>D: push (when device reconnects)\n  D->>S: GET /inbox?since=cursor\n  S-->>D: full list of missed items\n  W->>A: POST to stale token\n  A-->>W: 410 Unregistered\n  W->>W: delete token, no retry"
+   },
+   "check": {
+    "q": "A user's phone is offline for 3 days and your service sends 300 pushes. Which design choices are correct?",
+    "options": [
+     "Treat each push as a hint; keep the full list in your own inbox store that the app syncs",
+     "Rely on APNs/FCM to store all 300 and deliver them in order",
+     "On the FCM \"messages deleted\" signal, have the app fetch the full state from your server",
+     "Use collapse keys for things like an unread counter, so only the newest value matters",
+     "Retry each push until the device acknowledges it, however long that takes"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "Providers coalesce and drop (APNs keeps one per app for an offline device; FCM drops everything past 100 pending), so the source of truth must be your server, with the push as a sync hint. The deleted-messages signal exists precisely to trigger that full sync. Collapse keys fit last-value-wins data like a badge count. Relying on providers to keep 300 in order is wrong, and a 200 means accepted, not delivered, so there is no device ack to retry against."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "1. Requirements",
+   "prompt": "<p>The interviewer says: \"Design a notification system for a large consumer app.\" List the functional and non-functional requirements you would pin down, and the questions you would ask.</p>",
+   "hints": [
+    "Which channels, and who triggers notifications: services, schedules, campaigns?",
+    "What delivery guarantee can you honestly promise, and what latency does an OTP need compared with a marketing push?",
+    "Think about the user side: preferences, limits, quiet hours, and tracking."
+   ],
+   "reference": "<p><b>Functional:</b> channels push (iOS, Android), SMS, email, in-app inbox; triggers from internal services (transactional), schedules (send_at) and segment campaigns; templates with localisation; user preferences per category and channel; delivery status and open tracking; device token registration.</p><p><b>Non-functional:</b> at-least-once with best-effort dedup (no visible duplicates in the common case); transactional p99 within a few seconds, marketing within minutes to hours; high throughput bursts for campaigns; isolation so campaigns never delay OTPs; highly available API (producers must not fail when a provider is down); auditable (what did we send to whom).</p><p><b>Out of scope (say so):</b> building our own push transport; the ML that picks content.</p><p><b>Questions:</b> how many users and notifications per day; peak campaign size; is SMS budget constrained; global or single region; any regulatory needs (opt-out handling, consent for marketing).</p>",
+   "rubric": [
+    "separates transactional from marketing traffic",
+    "states at-least-once with dedup rather than exactly-once",
+    "includes user preferences and opt-out",
+    "asks about scale and peak campaign size",
+    "mentions delivery status or tracking"
+   ]
+  },
+  {
+   "title": "2. Capacity estimate",
+   "prompt": "<p>Assume 100M daily active users, 10 notifications per user per day on average, a peak factor of 5, and one marketing campaign that must reach 100M users within 30 minutes. Estimate QPS, log storage for 30 days, device-token storage and SMS cost. Show the arithmetic.</p>",
+   "hints": [
+    "1 day is about 86,400 s, round to 10^5 for quick maths.",
+    "A log row of about 500 bytes is a reasonable assumption.",
+    "Assume 1% of notifications are SMS at about $0.01 each."
+   ],
+   "reference": "<p><b>Volume:</b> 100M x 10 = 1B notifications/day. 1B / 86,400 s is about 11.6K/s average; with peak factor 5, about 58K/s.</p><p><b>Campaign:</b> 100M / 1,800 s is about 55K/s on top of normal traffic, which is why it needs its own topic and its own worker pool.</p><p><b>Log storage:</b> 1B x 500 B = 500 GB/day. 30 days = 15 TB, x3 replication = 45 TB. Fine for a wide-column store partitioned by user_id.</p><p><b>Device tokens:</b> 100M users x 2 devices x 200 B = 40 GB. Fits in memory of a small sharded KV or cache cluster.</p><p><b>SMS:</b> 1% of 1B = 10M SMS/day x $0.01 = $100K/day. SMS cost is a design constraint: prefer push, use SMS for OTP and fallback only.</p><p><b>Workers:</b> if one APNs HTTP/2 connection sustains, say, a few thousand sends per second (an assumption; measure it), 58K/s needs tens of connections spread across a few dozen worker instances.</p>",
+   "rubric": [
+    "computes about 1B/day and about 10K-12K/s average",
+    "applies a peak factor",
+    "computes campaign rate separately (about 55K/s)",
+    "estimates log storage with replication",
+    "notices SMS cost is significant"
+   ]
+  },
+  {
+   "title": "3. API and data model",
+   "prompt": "<p>Define the producer API, the user preference API and the main tables. For each table give the partition key and why.</p>",
+   "hints": [
+    "What should the API return if the work is queued but not yet sent?",
+    "Which key do almost all reads use?",
+    "Where does the idempotency key live and for how long?"
+   ],
+   "reference": "<p><b>API</b></p><pre>POST /v1/notifications\n  {idempotency_key, recipients: user_ids | segment_id,\n   template_id, params, category, channels?, priority, send_at?}\n  -> 202 {notification_id}\nGET  /v1/notifications/{id}         -> status counts\nPUT  /v1/users/{id}/preferences     {category, channel, enabled, quiet_hours, tz}\nPOST /v1/users/{id}/devices         {platform, token, app_version}</pre><p>202 Accepted, not 200: the work is durable in the log but not yet delivered.</p><p><b>Tables</b></p><ul><li><code>devices(user_id PK, device_id CK, platform, token, last_success_at)</code>: partitioned by user_id because every send reads all of a user's devices.</li><li><code>preferences(user_id PK, category CK, channel CK, enabled, quiet_hours, tz)</code>: same access pattern.</li><li><code>notification_log(user_id PK, created_at CK desc, notification_id, channel, status, attempts)</code>: also the in-app inbox; time-ordered within a user.</li><li><code>idempotency(key PK, result, expires_at)</code>: TTL of 24 h to a few days, in Redis or a KV with TTL.</li></ul><p><b>Rejected:</b> a relational schema with joins across users, devices and notifications. Every hot path reads by one user_id, so a wide-column or KV store (Cassandra, DynamoDB) partitioned by user scales linearly and gives cheap TTLs.</p>",
+   "rubric": [
+    "API returns 202 with a notification id",
+    "includes an idempotency key",
+    "partitions device and preference data by user_id",
+    "log is time-ordered per user and doubles as inbox",
+    "names the rejected alternative and why"
+   ]
+  },
+  {
+   "title": "4. High-level design",
+   "prompt": "<p>Draw the path from a producer call to a delivered push, SMS and email. Name each component's job and the queues between them.</p>",
+   "hints": [
+    "Where does a segment of 50M users become 50M individual jobs?",
+    "Where do preferences, rate limits and templates get applied?",
+    "How do campaigns stay out of the OTP path?"
+   ],
+   "reference": "<p>API (auth, validation, idempotency) writes intents to Kafka: a <b>transactional</b> topic and a <b>bulk</b> topic. A scheduler holds send_at jobs and releases them into the bulk topic. The <b>expander</b> turns a segment into per-user jobs in chunks (reading the segment from a precomputed store), partitioned by user_id. The <b>policy stage</b> loads preferences and devices, applies opt-out, per-user rate limits, quiet hours and digesting, renders templates, and writes per-channel jobs to push, SMS and email queues. <b>Channel workers</b> hold long-lived provider connections, call APNs/FCM/SMS/mail, classify responses, retry with backoff or dead-letter, and write status to the notification log. A <b>feedback consumer</b> ingests provider callbacks (bounces, 410s, delivery receipts) and cleans tokens.</p><p><b>Rejected:</b> a single monolithic worker per notification that does all steps. Splitting by stage lets the expensive expansion scale separately from slow provider calls, and per-channel pools isolate a slow SMS vendor from push.</p>",
+   "rubric": [
+    "durable log between API and workers",
+    "separate transactional and bulk paths",
+    "segment expansion as its own stage",
+    "policy (prefs, rate limit, quiet hours) before channel queues",
+    "per-channel workers with provider feedback handling"
+   ]
+  },
+  {
+   "title": "5. Deep dive: dedup and retries in the channel worker",
+   "prompt": "<p>The interviewer asks: \"How do you make sure a user does not get the same OTP three times, but also does not get zero?\" Design the worker's dedup and retry logic. Then implement it in the lab.</p>",
+   "hints": [
+    "List every place a duplicate can come from: producer retry, consumer redelivery, provider retry.",
+    "Which responses are retryable, which are terminal, and which mean delete the token?",
+    "Where is the remaining duplicate window, and what on the device side hides it?"
+   ],
+   "reference": "<p>Duplicates come from three places, and each has a guard. Producer retries: the API stores the idempotency key and returns the first result. Consumer redelivery: the worker checks <code>sent(notification_id, user, channel)</code> before calling the provider and writes it after a 200. Provider or network retry: set <code>apns-collapse-id</code> / <code>collapse_key</code> (or the OTP's own id) so the device replaces rather than stacks.</p><p>Retries: classify responses (retry 429/5xx/timeouts with exponential backoff, jitter and Retry-After; dead-letter 4xx payload errors; delete token on 410/UNREGISTERED). Cap attempts; after the cap, dead-letter and alert. For OTPs add a deadline: an OTP retried after it expired is worse than useless, so stop retrying after the code's TTL and fall back to another channel (push to SMS, or SMS vendor A to B).</p><p>The window that remains is \"provider accepted, worker crashed before writing <code>sent</code>\". It is small and the collapse id hides most of it. Closing it fully would need the provider to accept your idempotency key, which most push providers do not offer.</p>",
+   "rubric": [
+    "names at least three sources of duplicates",
+    "checks and records a dedup key around the provider call",
+    "classifies responses into retry, dead-letter and delete-token",
+    "uses exponential backoff with jitter and a max attempts cap",
+    "admits the remaining duplicate window and how collapse ids reduce it"
+   ]
+  },
+  {
+   "title": "6. Failure handling",
+   "prompt": "<p>Walk through: an SMS vendor is down for 20 minutes; Kafka consumer lag reaches 30 minutes during a campaign; a bad template crashes the renderer for every message; a region fails.</p>",
+   "hints": [
+    "Circuit breaker and a second vendor.",
+    "Which traffic should be shed or delayed first?",
+    "Poison messages and dead-letter queues.",
+    "Where is state, and is it replicated across regions?"
+   ],
+   "reference": "<p><b>Vendor down:</b> circuit breaker per vendor opens after an error-rate threshold; traffic fails over to vendor B; the queue absorbs the rest; transactional SMS gets the failover capacity first.</p><p><b>Lag in a campaign:</b> autoscale workers on lag; since bulk and transactional are separate, OTPs are unaffected; if marketing messages become stale (a sale that ended), drop them by a per-message expiry rather than sending late.</p><p><b>Poison template:</b> catch render errors per message, dead-letter immediately (retrying cannot help), alert, and let the producer fix and replay from the DLQ. Without this one bad message blocks its partition forever.</p><p><b>Region failure:</b> API is multi-region behind global load balancing; Kafka is per region with replication of in-flight intents (or producers re-send with the same idempotency key, which the dedup store absorbs); device and preference stores are replicated multi-region. Accept a small chance of duplicates during failover rather than loss for transactional messages.</p><p><b>Stale tokens:</b> remove on 410/UNREGISTERED and periodically prune tokens with no success in N days.</p>",
+   "rubric": [
+    "circuit breaker with vendor failover",
+    "isolation means campaign lag does not hit OTPs",
+    "expiry for stale marketing messages",
+    "poison messages go to DLQ without blocking the partition",
+    "region failover prefers duplicate over loss and relies on idempotency"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why can you not offer exactly-once delivery of a push notification, and what do you offer instead?",
+   "rubric": [
+    "acknowledgement from provider can be lost (ambiguous timeout)",
+    "worker can crash between side effect and offset commit",
+    "provider gives accepted, not delivered",
+    "offer at-least-once plus idempotency keys and collapse ids",
+    "server-side inbox is the source of truth"
+   ],
+   "model": "<p>Delivery crosses systems you do not control. A timeout after sending is ambiguous; a crash between the provider call and the offset commit causes redelivery; and the provider's 200 only means accepted, while it may later coalesce or drop the message. So you choose at-least-once and remove duplicates with keys at the API and worker, plus collapse ids on the device. Because the push itself can be dropped, the app syncs an inbox from your server, which is the real source of truth.</p>"
+  },
+  {
+   "q": "What breaks if marketing campaigns and OTPs share one Kafka topic and one worker pool?",
+   "rubric": [
+    "FIFO per partition means OTPs wait behind the backlog",
+    "shared provider rate limits get used up by marketing",
+    "a poison campaign message stalls partitions OTPs need",
+    "OTP has a short useful life"
+   ],
+   "model": "<p>A 100M-message campaign creates a backlog in every partition, and the log is consumed in order, so a password reset queued behind it waits minutes. The campaign also uses the provider rate limits and connections OTPs need, and one bad campaign payload can stall partitions. OTPs are only useful for a few minutes, so delay is the same as failure. Separate topics, consumer groups and quotas (a bulkhead) fix all three.</p>"
+  },
+  {
+   "q": "You partition the per-channel queue by user_id. What does that buy you, and what does it cost?",
+   "rubric": [
+    "per-user ordering and rate limiting on one consumer without locks",
+    "hot users create hot partitions",
+    "rebalancing moves user state",
+    "alternative: partition by notification id gives balance but needs a shared rate-limit store"
+   ],
+   "model": "<p>All of a user's jobs land on one partition, so one consumer can apply per-user limits, digesting and ordering from local state with no distributed lock or Redis round trip. The cost is skew: an account receiving huge numbers of mention alerts makes one partition hot, and a rebalance moves that local state. Partitioning by notification id spreads load evenly but forces rate limits into a shared store (Redis counters) with its own latency and failure modes.</p>"
+  },
+  {
+   "q": "When would you not use a fixed-window counter for per-user notification limits?",
+   "rubric": [
+    "boundary burst of up to 2x the limit",
+    "sliding window log or token bucket smooths",
+    "fixed window is fine when cheap and approximate is acceptable"
+   ],
+   "model": "<p>A fixed window lets 3 pushes at 10:59:59 and 3 more at 11:00:00, so a user gets 6 in two seconds. If the limit protects the user experience tightly, use a sliding window (log or weighted counters) or a token bucket. For a coarse daily cap where a boundary burst is harmless, the fixed window is cheaper: one counter per key and a reset.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build the core of a channel worker: <code>Dispatcher</code>. Deterministic: time is passed in as <code>now</code> (ms) and the provider is a <code>Predicate&lt;String&gt;</code> that returns true on success.</p><ul><li><code>submit(key, user, channel, now)</code> checks in this order and returns the first that applies: <code>DUPLICATE</code> if the key was accepted less than <code>dedupTtlMs</code> ago; <code>OPTED_OUT</code> if the user opted out of that channel; <code>RATE_LIMITED</code> if the user already has <code>maxPerWindow</code> accepted jobs on that channel in the fixed window <code>now / windowMs</code>; otherwise records the key, counts it and queues a job due at <code>now</code>, returning <code>QUEUED</code>. Rejected requests record nothing.</li><li><code>deliverDue(now, provider)</code> attempts every job whose due time is &lt;= now, in order of (due time, arrival). Successes are returned in that order. A failure on attempt <i>a</i> is rescheduled to <code>now + base * 2^(a-1)</code>, unless <i>a</i> == maxAttempts, in which case the key goes to the dead-letter list.</li><li><code>deadLetters()</code> returns dead keys in the order they died.</li></ul><p>Needs Java 17 or later. Run with <code>java NotificationLab.java</code>.</p>",
+  "filename": "NotificationLab.java",
+  "run": "java NotificationLab.java",
+  "starter": "import java.util.*;\nimport java.util.function.Predicate;\n\npublic class NotificationLab {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        Dispatcher d = new Dispatcher(3, 1000, 5000, 3, 100);\n        failed += check(\"empty deliverDue\", d.deliverDue(0, k -> true), List.of());\n\n        d = new Dispatcher(3, 1000, 5000, 3, 100);\n        failed += check(\"submit queued\", d.submit(\"k1\", \"alice\", \"push\", 0), \"QUEUED\");\n        failed += check(\"deliver once\", d.deliverDue(0, k -> true), List.of(\"k1\"));\n        failed += check(\"nothing left\", d.deliverDue(10, k -> true), List.of());\n\n        failed += check(\"duplicate inside TTL\", d.submit(\"k1\", \"alice\", \"push\", 4999), \"DUPLICATE\");\n        failed += check(\"same key after TTL\", d.submit(\"k1\", \"alice\", \"push\", 5000), \"QUEUED\");\n\n        d = new Dispatcher(3, 1000, 5000, 3, 100);\n        d.setOptOut(\"bob\", \"sms\");\n        failed += check(\"opted out channel\", d.submit(\"b1\", \"bob\", \"sms\", 0), \"OPTED_OUT\");\n        failed += check(\"other channel still allowed\", d.submit(\"b2\", \"bob\", \"push\", 0), \"QUEUED\");\n\n        d = new Dispatcher(3, 1000, 5000, 3, 100);\n        d.submit(\"a1\", \"alice\", \"push\", 0);\n        d.submit(\"a2\", \"alice\", \"push\", 1);\n        d.submit(\"a3\", \"alice\", \"push\", 2);\n        failed += check(\"4th in window is limited\", d.submit(\"a4\", \"alice\", \"push\", 3), \"RATE_LIMITED\");\n        failed += check(\"limit is per channel\", d.submit(\"a5\", \"alice\", \"email\", 4), \"QUEUED\");\n        failed += check(\"limit is per user\", d.submit(\"c1\", \"carol\", \"push\", 5), \"QUEUED\");\n        failed += check(\"new window resets, limited key not remembered\", d.submit(\"a4\", \"alice\", \"push\", 1000), \"QUEUED\");\n\n        d = new Dispatcher(3, 1000, 5000, 3, 100);\n        d.submit(\"r1\", \"alice\", \"push\", 0);\n        int[] calls = {0};\n        Predicate<String> failTwice = k -> ++calls[0] > 2;\n        failed += check(\"attempt 1 fails\", d.deliverDue(0, failTwice), List.of());\n        failed += check(\"not due before backoff\", d.deliverDue(99, failTwice), List.of());\n        failed += check(\"attempt 2 at t=100 fails\", d.deliverDue(100, failTwice), List.of());\n        failed += check(\"backoff doubles (due at 300)\", d.deliverDue(299, failTwice), List.of());\n        failed += check(\"attempt 3 succeeds\", d.deliverDue(300, failTwice), List.of(\"r1\"));\n        failed += check(\"no dead letters\", d.deadLetters(), List.of());\n        failed += check(\"provider called 3 times\", String.valueOf(calls[0]), \"3\");\n\n        d = new Dispatcher(3, 1000, 5000, 3, 100);\n        d.submit(\"x1\", \"alice\", \"push\", 0);\n        d.deliverDue(0, k -> false);\n        d.deliverDue(100, k -> false);\n        d.deliverDue(300, k -> false);\n        failed += check(\"dead letter after max attempts\", d.deadLetters(), List.of(\"x1\"));\n        failed += check(\"dead letter is not retried\", d.deliverDue(100000, k -> true), List.of());\n\n        d = new Dispatcher(10, 1000, 5000, 3, 100);\n        d.submit(\"a\", \"u1\", \"push\", 0);\n        d.submit(\"b\", \"u2\", \"push\", 0);\n        failed += check(\"only b succeeds first\", d.deliverDue(0, k -> !k.equals(\"a\")), List.of(\"b\"));\n        d.submit(\"c\", \"u3\", \"push\", 50);\n        d.submit(\"e\", \"u4\", \"push\", 500);\n        failed += check(\"due order is by time then arrival\", d.deliverDue(100, k -> true), List.of(\"c\", \"a\"));\n        failed += check(\"future item waits\", d.deliverDue(499, k -> true), List.of());\n\n        d = new Dispatcher(1, 1000, 1_000_000, 3, 100);\n        int n = 10_000;\n        for (int i = 0; i < n; i++) d.submit(\"big\" + i, \"user\" + i, \"push\", i % 1000);\n        failed += check(\"large: all delivered\", String.valueOf(d.deliverDue(1000, k -> true).size()), String.valueOf(n));\n        int dups = 0;\n        for (int i = 0; i < n; i++) if (d.submit(\"big\" + i, \"user\" + i, \"push\", 2000).equals(\"DUPLICATE\")) dups++;\n        failed += check(\"large: all resubmits are duplicates\", String.valueOf(dups), String.valueOf(n));\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, Object got, Object want) {\n        boolean ok = Objects.equals(String.valueOf(got), String.valueOf(want));\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name + (ok ? \"\" : \" got \" + got + \" want \" + want));\n        return ok ? 0 : 1;\n    }\n}\n\nclass Dispatcher {\n    // Suggested state: idempotency map (key -> first accepted time), opt-out set,\n    // per \"user|channel\" fixed-window counters, a priority queue of jobs ordered by\n    // (nextAttemptAt, arrival order), and a dead-letter list.\n\n    Dispatcher(int maxPerWindow, long windowMs, long dedupTtlMs, int maxAttempts, long baseBackoffMs) {\n        // TODO store the configuration\n    }\n\n    void setOptOut(String user, String channel) {\n        // TODO remember that this user does not want this channel\n    }\n\n    // Checks in this order: DUPLICATE, OPTED_OUT, RATE_LIMITED, else QUEUED (due at `now`).\n    String submit(String key, String user, String channel, long now) {\n        // TODO\n        return \"TODO\";\n    }\n\n    // Attempt every job with nextAttemptAt <= now, in (nextAttemptAt, arrival) order.\n    // Success -> returned. Failure -> retry at now + base * 2^(attempts-1), or dead-letter after maxAttempts.\n    List<String> deliverDue(long now, Predicate<String> provider) {\n        // TODO\n        return new ArrayList<>();\n    }\n\n    List<String> deadLetters() {\n        // TODO\n        return new ArrayList<>();\n    }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.Predicate;\n\npublic class NotificationLab {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        Dispatcher d = new Dispatcher(3, 1000, 5000, 3, 100);\n        failed += check(\"empty deliverDue\", d.deliverDue(0, k -> true), List.of());\n\n        d = new Dispatcher(3, 1000, 5000, 3, 100);\n        failed += check(\"submit queued\", d.submit(\"k1\", \"alice\", \"push\", 0), \"QUEUED\");\n        failed += check(\"deliver once\", d.deliverDue(0, k -> true), List.of(\"k1\"));\n        failed += check(\"nothing left\", d.deliverDue(10, k -> true), List.of());\n\n        failed += check(\"duplicate inside TTL\", d.submit(\"k1\", \"alice\", \"push\", 4999), \"DUPLICATE\");\n        failed += check(\"same key after TTL\", d.submit(\"k1\", \"alice\", \"push\", 5000), \"QUEUED\");\n\n        d = new Dispatcher(3, 1000, 5000, 3, 100);\n        d.setOptOut(\"bob\", \"sms\");\n        failed += check(\"opted out channel\", d.submit(\"b1\", \"bob\", \"sms\", 0), \"OPTED_OUT\");\n        failed += check(\"other channel still allowed\", d.submit(\"b2\", \"bob\", \"push\", 0), \"QUEUED\");\n\n        d = new Dispatcher(3, 1000, 5000, 3, 100);\n        d.submit(\"a1\", \"alice\", \"push\", 0);\n        d.submit(\"a2\", \"alice\", \"push\", 1);\n        d.submit(\"a3\", \"alice\", \"push\", 2);\n        failed += check(\"4th in window is limited\", d.submit(\"a4\", \"alice\", \"push\", 3), \"RATE_LIMITED\");\n        failed += check(\"limit is per channel\", d.submit(\"a5\", \"alice\", \"email\", 4), \"QUEUED\");\n        failed += check(\"limit is per user\", d.submit(\"c1\", \"carol\", \"push\", 5), \"QUEUED\");\n        failed += check(\"new window resets, limited key not remembered\", d.submit(\"a4\", \"alice\", \"push\", 1000), \"QUEUED\");\n\n        d = new Dispatcher(3, 1000, 5000, 3, 100);\n        d.submit(\"r1\", \"alice\", \"push\", 0);\n        int[] calls = {0};\n        Predicate<String> failTwice = k -> ++calls[0] > 2;\n        failed += check(\"attempt 1 fails\", d.deliverDue(0, failTwice), List.of());\n        failed += check(\"not due before backoff\", d.deliverDue(99, failTwice), List.of());\n        failed += check(\"attempt 2 at t=100 fails\", d.deliverDue(100, failTwice), List.of());\n        failed += check(\"backoff doubles (due at 300)\", d.deliverDue(299, failTwice), List.of());\n        failed += check(\"attempt 3 succeeds\", d.deliverDue(300, failTwice), List.of(\"r1\"));\n        failed += check(\"no dead letters\", d.deadLetters(), List.of());\n        failed += check(\"provider called 3 times\", String.valueOf(calls[0]), \"3\");\n\n        d = new Dispatcher(3, 1000, 5000, 3, 100);\n        d.submit(\"x1\", \"alice\", \"push\", 0);\n        d.deliverDue(0, k -> false);\n        d.deliverDue(100, k -> false);\n        d.deliverDue(300, k -> false);\n        failed += check(\"dead letter after max attempts\", d.deadLetters(), List.of(\"x1\"));\n        failed += check(\"dead letter is not retried\", d.deliverDue(100000, k -> true), List.of());\n\n        d = new Dispatcher(10, 1000, 5000, 3, 100);\n        d.submit(\"a\", \"u1\", \"push\", 0);\n        d.submit(\"b\", \"u2\", \"push\", 0);\n        failed += check(\"only b succeeds first\", d.deliverDue(0, k -> !k.equals(\"a\")), List.of(\"b\"));\n        d.submit(\"c\", \"u3\", \"push\", 50);\n        d.submit(\"e\", \"u4\", \"push\", 500);\n        failed += check(\"due order is by time then arrival\", d.deliverDue(100, k -> true), List.of(\"c\", \"a\"));\n        failed += check(\"future item waits\", d.deliverDue(499, k -> true), List.of());\n\n        d = new Dispatcher(1, 1000, 1_000_000, 3, 100);\n        int n = 10_000;\n        for (int i = 0; i < n; i++) d.submit(\"big\" + i, \"user\" + i, \"push\", i % 1000);\n        failed += check(\"large: all delivered\", String.valueOf(d.deliverDue(1000, k -> true).size()), String.valueOf(n));\n        int dups = 0;\n        for (int i = 0; i < n; i++) if (d.submit(\"big\" + i, \"user\" + i, \"push\", 2000).equals(\"DUPLICATE\")) dups++;\n        failed += check(\"large: all resubmits are duplicates\", String.valueOf(dups), String.valueOf(n));\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, Object got, Object want) {\n        boolean ok = Objects.equals(String.valueOf(got), String.valueOf(want));\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name + (ok ? \"\" : \" got \" + got + \" want \" + want));\n        return ok ? 0 : 1;\n    }\n}\n\nclass Dispatcher {\n    private static final class Job {\n        final String key; final long seq; int attempts; long nextAt;\n        Job(String key, long seq, long nextAt) { this.key = key; this.seq = seq; this.nextAt = nextAt; }\n    }\n\n    private final int maxPerWindow; private final long windowMs, dedupTtlMs, baseBackoffMs; private final int maxAttempts;\n    private final Map<String, Long> seenAt = new HashMap<>();           // idempotency key -> first accepted time\n    private final Set<String> optOut = new HashSet<>();                 // \"user|channel\"\n    private final Map<String, long[]> windows = new HashMap<>();        // \"user|channel\" -> {windowIndex, count}\n    private final PriorityQueue<Job> queue = new PriorityQueue<>(\n        Comparator.comparingLong((Job j) -> j.nextAt).thenComparingLong(j -> j.seq));\n    private final List<String> dead = new ArrayList<>();\n    private long seq = 0;\n\n    Dispatcher(int maxPerWindow, long windowMs, long dedupTtlMs, int maxAttempts, long baseBackoffMs) {\n        this.maxPerWindow = maxPerWindow; this.windowMs = windowMs; this.dedupTtlMs = dedupTtlMs;\n        this.maxAttempts = maxAttempts; this.baseBackoffMs = baseBackoffMs;\n    }\n\n    void setOptOut(String user, String channel) { optOut.add(user + \"|\" + channel); }\n\n    String submit(String key, String user, String channel, long now) {\n        Long first = seenAt.get(key);\n        if (first != null && now - first < dedupTtlMs) return \"DUPLICATE\";\n        String uc = user + \"|\" + channel;\n        if (optOut.contains(uc)) return \"OPTED_OUT\";\n        long w = now / windowMs;\n        long[] win = windows.computeIfAbsent(uc, x -> new long[]{w, 0});\n        if (win[0] != w) { win[0] = w; win[1] = 0; }\n        if (win[1] >= maxPerWindow) return \"RATE_LIMITED\";\n        win[1]++;\n        seenAt.put(key, now);\n        queue.add(new Job(key, seq++, now));\n        return \"QUEUED\";\n    }\n\n    List<String> deliverDue(long now, Predicate<String> provider) {\n        List<Job> due = new ArrayList<>();\n        while (!queue.isEmpty() && queue.peek().nextAt <= now) due.add(queue.poll());\n        List<String> delivered = new ArrayList<>();\n        for (Job j : due) {\n            j.attempts++;\n            if (provider.test(j.key)) { delivered.add(j.key); continue; }\n            if (j.attempts >= maxAttempts) { dead.add(j.key); continue; }\n            j.nextAt = now + baseBackoffMs * (1L << (j.attempts - 1));\n            queue.add(j);\n        }\n        return delivered;\n    }\n\n    List<String> deadLetters() { return new ArrayList<>(dead); }\n}\n",
+  "rubric": [
+   "dedup by key with TTL, recorded only on accept",
+   "opt-out checked before rate limit",
+   "fixed-window limit per user and channel",
+   "priority queue ordered by due time then arrival",
+   "exponential backoff and dead-letter after max attempts",
+   "large case runs quickly"
+  ]
+ },
+ "test": [
+  {
+   "q": "APNs returns HTTP 200 for a push. What does that tell you?",
+   "options": [
+    "The device displayed the notification",
+    "APNs accepted the request for delivery; it may still be coalesced or never reach the device",
+    "The user opened the notification",
+    "The device token is valid forever"
+   ],
+   "answer": 1,
+   "why": "200 means accepted by APNs. Delivery and display are not reported back to the provider, an offline device keeps only the newest notification per app, and tokens can become invalid later (410)."
+  },
+  {
+   "q": "Average load is 1B notifications/day. Roughly what is the average rate per second?",
+   "options": [
+    "About 1.2K/s",
+    "About 115K/s",
+    "About 11.6K/s",
+    "About 1.16M/s"
+   ],
+   "answer": 2,
+   "why": "1,000,000,000 / 86,400 is about 11,574 per second."
+  },
+  {
+   "q": "With base backoff 100 ms, what are the delays before attempts 2, 3 and 4 (no jitter)?",
+   "options": [
+    "100, 100, 100 ms",
+    "100, 200, 300 ms",
+    "200, 400, 800 ms",
+    "100, 200, 400 ms"
+   ],
+   "answer": 3,
+   "why": "Delay after attempt a is base * 2^(a-1): 100*1, 100*2, 100*4."
+  },
+  {
+   "q": "Which responses should lead to deleting the device token rather than retrying? Select all that apply.",
+   "options": [
+    "APNs 410 (token no longer active)",
+    "FCM UNREGISTERED",
+    "HTTP 503 from the provider",
+    "HTTP 429 Too Many Requests"
+   ],
+   "answer": [
+    0,
+    1
+   ],
+   "why": "410 and UNREGISTERED mean the app was removed or the token rotated. 503 and 429 are transient or throttling and should be retried with backoff."
+  },
+  {
+   "q": "An Android device is offline while your server sends 150 non-collapsible FCM messages. What happens per FCM's docs?",
+   "options": [
+    "FCM delivers the 100 newest and drops 50",
+    "FCM stores all 150 for up to the TTL",
+    "FCM delivers only the latest one",
+    "FCM discards the stored messages and the app is told messages were deleted, so it should sync"
+   ],
+   "answer": 3,
+   "why": "FCM keeps up to 100 pending non-collapsible messages per device; past that it discards them and signals the app that messages were deleted, so the app should do a full sync from your server."
+  },
+  {
+   "q": "In the lab, alice already has 3 accepted push jobs in window 0 (limit 3). She submits key a4 at t=3 and again at t=1000. Results?",
+   "options": [
+    "RATE_LIMITED, then QUEUED",
+    "RATE_LIMITED, then DUPLICATE",
+    "QUEUED, then DUPLICATE",
+    "RATE_LIMITED, then RATE_LIMITED"
+   ],
+   "answer": 0,
+   "why": "At t=3 the window is full. Rejected requests record no key, and t=1000 is window 1, so the second submit is judged afresh and queued."
+  },
+  {
+   "q": "A worker crashes after APNs accepted a push and before committing the offset. Which mechanisms reduce the user-visible effect? Select all that apply.",
+   "options": [
+    "A dedup record written before acknowledging the Kafka message",
+    "apns-collapse-id set to the notification id",
+    "Kafka exactly-once transactions",
+    "Increasing the consumer session timeout"
+   ],
+   "answer": [
+    0,
+    1
+   ],
+   "why": "A dedup record makes the redelivered copy a no-op once written, and the collapse id makes a duplicate replace the original on the device. Kafka transactions do not cover an external HTTP call. A longer session timeout only changes when the rebalance happens, not whether the record is redelivered."
+  },
+  {
+   "q": "A campaign is scheduled for 09:00 local time for users worldwide. What is the main design consequence?",
+   "options": [
+    "It must be sent from one region",
+    "It turns one blast into many time-zone waves, spreading load",
+    "Preferences no longer apply",
+    "Rate limits must be disabled"
+   ],
+   "answer": 1,
+   "why": "Each time zone reaches 09:00 at a different UTC time, so the scheduler releases the campaign in waves, which flattens peak load. Preferences and limits still apply."
+  },
+  {
+   "q": "Why is the in-app inbox (your notification log) the source of truth rather than the push itself?",
+   "options": [
+    "Pushes are encrypted and cannot be read",
+    "Providers coalesce and drop messages, so the app must be able to re-read what it missed",
+    "The inbox is faster than APNs",
+    "Push notifications are limited to 10 per day"
+   ],
+   "answer": 1,
+   "why": "APNs keeps one per app for offline devices, and FCM drops pending messages past its limit. The push is a hint; the app syncs the full state from your server."
+  }
+ ],
+ "recall": [
+  {
+   "q": "What delivery guarantee does a notification system really offer?",
+   "a": "<p>At-least-once at every hop, with duplicates removed by idempotency keys (API), dedup records (worker) and collapse ids (device).</p>"
+  },
+  {
+   "q": "Why separate transactional and bulk topics?",
+   "a": "<p>A partitioned log is FIFO, so OTPs would wait behind a campaign backlog. Separate topics give priority and a bulkhead.</p>"
+  },
+  {
+   "q": "What does APNs do with notifications for an offline device?",
+   "a": "<p>Stores them but keeps only the most recent one per app; older ones are discarded.</p>"
+  },
+  {
+   "q": "FCM pending limit for an offline Android device?",
+   "a": "<p>100 non-collapsible messages; past that FCM discards them and tells the app messages were deleted, so it should resync.</p>"
+  },
+  {
+   "q": "What do you do on APNs 410 or FCM UNREGISTERED?",
+   "a": "<p>Delete the token. Never retry.</p>"
+  },
+  {
+   "q": "Why add jitter to exponential backoff?",
+   "a": "<p>So many workers that failed at the same moment do not retry at the same moment and hammer the recovering provider.</p>"
+  },
+  {
+   "q": "Why record the idempotency key only when a job is accepted?",
+   "a": "<p>So a request rejected for rate limit or opt-out can be retried later with the same key and be judged afresh.</p>"
+  },
+  {
+   "q": "Why partition per-channel queues by user_id?",
+   "a": "<p>One consumer owns each user, so per-user limits, digests and ordering need no distributed lock. Cost: hot users make hot partitions.</p>"
+  }
+ ]
+}

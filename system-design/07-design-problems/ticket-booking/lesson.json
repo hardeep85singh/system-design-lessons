@@ -1,0 +1,572 @@
+{
+ "id": "sd-ticket-booking-v1",
+ "title": "Design a ticket booking system (Ticketmaster): seat holds, contention, waiting room",
+ "kind": "system-design",
+ "level": "hard",
+ "category": "07-design-problems",
+ "minutes": 75,
+ "learner": "cloud engineer strong in distributed storage and OS internals, codes Java, preparing for L5/SD3 and building deep knowledge; angle: seat holds as leases, hot-row contention and admission control for a flash sale",
+ "why": "<p>A stadium has about 50,000 seats. At 10:00 two million people press <b>Buy</b> in the same minute. Each seat may be sold exactly once, yet a buyer needs several minutes to enter card details, and you cannot keep a database row lock open for minutes. A plain <i>read status, then write status</i> sells the same seat twice under concurrency, and locking the whole event serialises everyone. On top of that the browse traffic alone (everyone refreshing the seat map) is enough to knock over the booking database.</p><p>Without three ideas, <b>atomic conditional holds</b>, <b>holds that expire on their own</b> and <b>admission control in front of the system</b>, the onsale either oversells or falls over.</p>",
+ "analogy": "<p>A seat hold is a <b>lease</b>, like an NFSv4 delegation or a Chubby lock with a lease: you own the seat until the lease runs out, and if your client disappears the seat frees itself with no one cleaning up. The waiting room is the <b>run queue</b> in front of a CPU: more runnable work than cores, so the scheduler admits a few at a time.</p><p>Where it breaks: a file-system lease holder that is merely slow still believes it owns the lock after expiry, and the file system fences it. A ticket buyer whose card was charged one second after the hold expired has real money in flight, so you cannot just fence them. You must detect the case and either honour the seat (if it is still free) or refund. Leases in an OS never have to give money back.</p>",
+ "steps": [
+  {
+   "title": "The naive booking and why it double-sells",
+   "body": "<p>The first design most people write is two statements:</p><pre>SELECT status FROM seats WHERE event=? AND seat=?;   -- sees AVAILABLE\nUPDATE seats SET status='SOLD', user=? WHERE event=? AND seat=?;</pre><p>Under READ COMMITTED (the default in PostgreSQL and many others), two transactions can both read <code>AVAILABLE</code> and both write. The second write silently overwrites the first: a classic check-then-act race, the same bug as <code>if (!exists(f)) create(f)</code> without <code>O_EXCL</code>.</p><p>The fix is to make the check and the write one atomic step, a <b>conditional update</b>:</p><pre>UPDATE seats SET status='HELD', hold_id=?, expires_at=now()+interval '10 min'\n WHERE event=? AND seat=?\n   AND (status='AVAILABLE' OR (status='HELD' AND expires_at &lt;= now()));\n-- 1 row affected: you hold it.  0 rows: someone else does.</pre><p>The row lock is held for microseconds, only for the duration of this statement, not for the minutes the user spends paying. That separation, <b>short lock, long hold</b>, is the core of the design.</p>",
+   "check": {
+    "q": "Two users run the conditional UPDATE above on the same available seat at the same instant. Which statements are true?",
+    "options": [
+     "Exactly one gets 1 row affected; the other gets 0, because the second re-checks the WHERE clause after the first commits",
+     "Both get 1 row affected, because neither saw the other's uncommitted write",
+     "The database must run at SERIALIZABLE isolation for this to be safe",
+     "The row lock lasts only as long as the statement and its transaction, not the 10-minute hold",
+     "The statement prevents double selling even if the app server's clock is 5 minutes fast, because now() is the database's clock"
+    ],
+    "answer": [
+     0,
+     3,
+     4
+    ],
+    "why": "A single-row UPDATE takes the row lock; the second waits, then re-evaluates its WHERE clause against the committed row (PostgreSQL's EvalPlanQual re-check, InnoDB's locking read), sees HELD and affects 0 rows. So exactly one wins, and the idea that both succeed is false. No SERIALIZABLE is needed because the check and write are one statement on one row; SERIALIZABLE is for read-then-write across separate statements. The lock is released at commit, microseconds later. Using the database's now() means app-server clock skew cannot make an unexpired hold look expired."
+   }
+  },
+  {
+   "title": "Holds are leases: the seat lifecycle",
+   "body": "<p>A hold is a lease on a seat with an expiry time. The seat has three states and one subtle transition: <b>HELD becomes AVAILABLE by the passage of time</b>, with nobody writing anything.</p><p>Two ways to implement expiry:</p><ul><li><b>Lazy expiry</b>: store <code>expires_at</code> and treat an expired hold as available whenever you read it. No background job is needed for correctness. Redis does this for keys with a TTL (checked on access), plus an active sampler that reclaims memory.</li><li><b>Sweeper</b>: a job flips expired holds back to AVAILABLE. Simpler queries, but between expiry and the sweep the seat looks taken, and if the sweeper dies seats leak.</li></ul><p>Use lazy expiry for correctness and a sweeper only for tidiness and for publishing \"seat freed\" events to the seat map. The trace below follows four seats in one row.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "A",
+       "A",
+       "A",
+       "A"
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "t=0  holds = {}",
+      "note": "Four seats, all AVAILABLE (A). TTL = 10 minutes."
+     },
+     {
+      "cells": [
+       "H1",
+       "H1",
+       "A",
+       "A"
+      ],
+      "hot": [
+       0,
+       1
+      ],
+      "pointers": {
+       "alice": 0
+      },
+      "state": "t=0  h1(alice) seats 1,2 expires t=10",
+      "note": "Alice holds seats 0 and 1 with one conditional update over both rows inside one transaction."
+     },
+     {
+      "cells": [
+       "H1",
+       "H1",
+       "A",
+       "A"
+      ],
+      "hot": [
+       1,
+       2
+      ],
+      "pointers": {
+       "bob": 1
+      },
+      "state": "t=1  bob asks for seats 1,2",
+      "note": "Seat 1 is held, so Bob's whole request fails. Seat 2 must NOT be left held: all or nothing."
+     },
+     {
+      "cells": [
+       "S",
+       "S",
+       "A",
+       "A"
+      ],
+      "hot": [
+       0,
+       1
+      ],
+      "pointers": {
+       "alice": 0
+      },
+      "state": "t=4  h1 confirmed -> SOLD",
+      "note": "Alice pays inside the window; the hold becomes an order. Sold seats never expire."
+     },
+     {
+      "cells": [
+       "S",
+       "S",
+       "H2",
+       "H2"
+      ],
+      "hot": [
+       2,
+       3
+      ],
+      "pointers": {
+       "carol": 2
+      },
+      "state": "t=5  h2(carol) seats 2,3 expires t=15",
+      "note": "Carol holds the other two."
+     },
+     {
+      "cells": [
+       "S",
+       "S",
+       "A*",
+       "A*"
+      ],
+      "hot": [
+       2,
+       3
+      ],
+      "pointers": {},
+      "state": "t=15 h2 expired (row still says HELD)",
+      "note": "No write happened, but because expires_at <= now, readers treat seats 2,3 as AVAILABLE (A*). That is lazy expiry."
+     },
+     {
+      "cells": [
+       "S",
+       "S",
+       "H3",
+       "A*"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "dave": 2
+      },
+      "state": "t=15 h3(dave) seat 2",
+      "note": "Dave's conditional update matches the expired-hold branch of the WHERE clause and takes seat 2."
+     },
+     {
+      "cells": [
+       "S",
+       "S",
+       "H3",
+       "A"
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "carol": 3
+      },
+      "state": "t=16 carol's payment arrives late",
+      "note": "Carol's confirm must fail (hold expired), release only seat 3 that still points at h2, and leave Dave's seat 2 alone. Her card must not be charged, or must be refunded."
+     }
+    ]
+   },
+   "check": {
+    "q": "Carol's hold expired at t=15 and Dave took seat 2. At t=16 Carol's confirm arrives. What should the system do?",
+    "options": [
+     "Sell seat 2 to Carol because she started first",
+     "Reject the confirm, and clear only seats whose hold_id is still h2",
+     "Reject the confirm and set both seats 2 and 3 to AVAILABLE",
+     "Extend h2 automatically because her payment was in flight"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "Only the second is right. The hold expired, so it no longer owns anything; selling seat 2 would double-sell Dave's hold. Clearing seats by position instead of by owner would wipe Dave's live hold on seat 2, the classic stale-lease-holder bug, which is why releases compare hold_id (a fencing token). Silently extending holds breaks the guarantee every other buyer relies on; the right answer for in-flight payments is to authorise the card before confirming and to void or refund if the confirm fails."
+   }
+  },
+  {
+   "title": "Contention: hot rows and hot partitions",
+   "body": "<p>The write volume is small (tens of thousands of seats), but it is concentrated: everyone wants the front rows in the first ten seconds. Options for the seat-claim path:</p><ul><li><b>Pessimistic</b> <code>SELECT ... FOR UPDATE</code> then UPDATE: correct, but if a transaction holds the lock while calling something slow, the queue of waiters grows. Lock multi-seat requests in a fixed order (sorted seat id) or you get deadlocks.</li><li><b>Optimistic</b> with a version column: read, then <code>UPDATE ... WHERE version=?</code>. Cheap when conflicts are rare; under a flash sale most attempts fail and retry, so throughput collapses into retries.</li><li><b>Conditional update</b> (step 1): one round trip, no retry loop for the loser, who simply gets \"taken\".</li><li><b>Best-available assignment</b>: the user asks for \"2 seats, section 101\" and the server picks. Contention moves from \"everyone fights for seat A1\" to \"one allocator per section hands out seats in order\", and <code>FOR UPDATE SKIP LOCKED</code> lets concurrent buyers grab different free rows instead of queueing on the same one.</li><li><b>Single writer per event</b>: route every claim for one event to one in-memory allocator (an actor or partition leader) that logs decisions to a write-ahead log, like the LMAX disruptor pattern. No locks at all; throughput is limited by one core, which is plenty for 50k seats.</li></ul><p>Partition seat data by <code>event_id</code> so one event's seats live on one shard: a multi-seat hold is then a local transaction, not a distributed one.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n U1[\"buyer: 2 seats sec 101\"] --> R[\"router: hash(event_id)\"]\n U2[\"buyer: 4 seats sec 101\"] --> R\n U3[\"buyer: seat A1\"] --> R\n R --> A[\"event 42 allocator (single writer)\"]\n A --> W[(\"WAL / event shard DB\")]\n A --> P[\"seat-freed / seat-taken events\"]\n P --> C[\"seat map cache + CDN\"]"
+   },
+   "check": {
+    "q": "Onsale opens and 200,000 requests in the first 10 seconds target 5,000 front-section seats. Which statements are true?",
+    "options": [
+     "Optimistic concurrency with retries performs worse here than on a quiet day, because most attempts conflict and the retries add load",
+     "SKIP LOCKED lets concurrent best-available buyers claim different free rows instead of waiting on the same locked row",
+     "Sharding seats by seat_id across many nodes is better than by event_id, because it spreads the hot rows",
+     "Sorting seat ids before locking them avoids deadlock between two multi-seat requests",
+     "Pessimistic locks are always slower than optimistic ones"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Optimistic control assumes rare conflict; a flash sale is the opposite, so retries multiply load. SKIP LOCKED is exactly the tool for 'give me any free row'. A consistent lock order (sorted ids) removes the cycle that deadlock needs. Sharding by seat_id makes every multi-seat hold a cross-shard transaction needing two-phase commit, and spreading rows does not reduce the conflicts on the same popular seats. 'Always slower' is false: under high contention pessimistic locking (or a single writer) often wins because it avoids wasted work."
+   }
+  },
+  {
+   "title": "The virtual waiting room: admission control",
+   "body": "<p>Even a perfect booking path dies if two million browsers hit it at once. A <b>waiting room</b> sits at the edge (CDN or a dedicated service) and admits users at the rate the checkout path can sustain.</p><ul><li>Users who arrive before the start time wait in a pre-queue; at opening they are given <b>random</b> positions, so being 50 ms faster (or running a bot farm) buys nothing. Users arriving after opening queue first-in-first-out.</li><li>The room releases N users per second, where N comes from downstream capacity, not from a guess. It is a token bucket in front of the system.</li><li>An admitted user receives a <b>signed, short-lived token</b> (HMAC or JWT with event id, user id, expiry). Every booking call checks it at the gateway with no database lookup. Without a token you never reach the seat service.</li><li>The queue page is static and cached; position updates are cheap polls or a server-sent stream.</li></ul><p>This is <b>load shedding with fairness</b>. The alternative, autoscaling the booking path, does not work: the seat shard for one event is a single hot partition you cannot split, and the demand spike lasts minutes, faster than capacity can be added.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n participant B as Browser\n participant E as Edge waiting room\n participant G as API gateway\n participant S as Seat service\n B->>E: GET /event/42 (10:00:00)\n E-->>B: queue page, position 812,331\n loop poll every few seconds\n  B->>E: my position?\n  E-->>B: 640,002 ... 12\n end\n E-->>B: admitted, signed token (exp 15 min)\n B->>G: POST /holds + token\n G->>G: verify signature, event, expiry\n G->>S: hold(seats)\n S-->>B: holdId, expiresAt"
+   },
+   "check": {
+    "q": "The checkout path sustains 20,000 concurrent shoppers and an average shopper finishes or times out in 5 minutes. Which statements are true?",
+    "options": [
+     "A steady release rate of about 67 users per second keeps the checkout path at capacity (20,000 / 300 s)",
+     "Randomising pre-queue positions guarantees every human fan in the queue gets a ticket",
+     "The gateway should look up each token in the database to check it is valid",
+     "Releasing users faster than checkout completes only moves the queue from the waiting room into the database"
+    ],
+    "answer": [
+     0,
+     3
+    ],
+    "why": "Little's law: concurrency = arrival rate x time in system, so 20,000 = rate x 300 s gives about 67/s. Randomising the pre-queue makes sub-second arrival time irrelevant, but it guarantees nothing about supply: 2 million people for 50,000 seats means most leave empty-handed. Signed tokens exist so the gateway verifies with a key, no database hit; a lookup per request would rebuild the bottleneck. Admitting faster than the system drains just shifts the backlog to lock queues and connection pools, where it hurts more."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<p><b>Ticketmaster, Eras Tour presale (Nov 2022)</b>. Ticketmaster's own public statement: over 3.5 million people registered for Verified Fan, about 1.5 million were invited with codes, the rest went to a waitlist, and the site saw 3.5 billion total system requests, about 4 times its previous peak, much of it from bots and from people without codes. The lesson: <b>demand shaping happens before the onsale</b>. Verified Fan is pre-registration plus invite codes, which caps how many people even reach the queue. Ticketmaster's public material does not describe its seat datastore or lock mechanism, so treat any specific internal claim you hear as unconfirmed.</p><p><b>Waiting rooms as products</b>. Queue-it and Cloudflare Waiting Room implement the pattern from step 4: a pre-queue that can be shuffled at opening (Cloudflare exposes this as an option on scheduled events), a configured outflow rate, and a cookie or token proving admission, enforced at the edge.</p><p><b>Redis as a hold store</b>. A common design keeps holds in Redis: <code>SET seat:42:A1 h1 NX PX 600000</code> is an atomic \"take if free, expire in 10 minutes\". A multi-seat hold runs as one Lua script so all seats are claimed or none, and all keys share a hash tag (<code>{42}</code>) so they live in one cluster slot. The catch: Redis replication is asynchronous, so a failover can lose recent holds and let a seat be held twice. The durable SOLD state therefore belongs in the relational store with a unique constraint on <code>(event_id, seat_id)</code> in the orders table, which is the final guard.</p><p><b>Unique constraints as the last line</b>. Whatever the hold layer does, an <code>INSERT</code> into <code>tickets(event_id, seat_id)</code> with a primary key on that pair makes a double sale impossible at commit, the same way <code>O_EXCL</code> makes file creation exclusive.</p>",
+   "check": {
+    "q": "A team keeps seat holds only in a Redis primary with one async replica, and writes the order to PostgreSQL after payment. The primary crashes and the replica is promoted. Which statements are true?",
+    "options": [
+     "Holds written in the last moments before the crash may be missing on the new primary",
+     "Because SET NX is atomic, a second buyer's SET on that seat still fails after the failover",
+     "A primary key on tickets(event_id, seat_id) in PostgreSQL stops both orders from committing",
+     "Redis WAIT makes the replication synchronous and removes the problem entirely"
+    ],
+    "answer": [
+     0,
+     2
+    ],
+    "why": "Asynchronous replication means acknowledged writes can be lost on failover. NX is atomic only against the data the node has; the promoted replica never saw the first hold, so the second buyer's SET NX succeeds, and only a durable uniqueness check stops two orders committing (the loser is refunded). WAIT only blocks until N replicas acknowledge; Redis docs are explicit that it does not make Redis strongly consistent, because a failover can still pick a replica that missed the write."
+   }
+  },
+  {
+   "title": "Failure modes: payment, timeouts and crashes",
+   "body": "<p>The dangerous window is between \"card charged\" and \"seat confirmed\". Order the steps so every failure has a safe answer:</p><ol><li>Hold seats (conditional update, TTL 10 min).</li><li><b>Authorise</b> the card with the payment provider (reserves money, does not capture), sending an idempotency key derived from the hold id.</li><li>Confirm: in one local transaction, flip the seats to SOLD <i>only if the hold is still live</i>, insert the order and tickets, and write an outbox row.</li><li><b>Capture</b> the payment from the outbox, asynchronously and retried.</li></ol><p>Failures: if the hold expired before step 3, void the authorisation, so no money moves. If the service crashes after step 2, a reconciler finds authorisations with no order and voids them. If step 3 commits but the response is lost, the client retries with the same key and gets the same order. A seat-map cache that is stale only costs a failed hold attempt, never a double sale, because the database decides. Clock skew is avoided by having one clock decide expiry (the database or Redis), never the app servers.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "stateDiagram-v2\n [*] --> AVAILABLE\n AVAILABLE --> HELD: conditional update\n HELD --> AVAILABLE: expires_at passes (lazy)\n HELD --> AVAILABLE: user releases\n HELD --> SOLD: confirm while live + payment authorised\n SOLD --> AVAILABLE: refund / resale flow\n SOLD --> [*]"
+   },
+   "check": {
+    "q": "The card was authorised, then the booking service crashed before confirming. The hold expires 10 minutes later. Which statements are true?",
+    "options": [
+     "The buyer has been charged and owns no seat, permanently, unless something acts",
+     "A reconciler that voids authorisations with no matching order fixes this case",
+     "Authorise-then-capture is better than an immediate charge here because a void is cheaper and cleaner than a refund",
+     "The seat stays HELD forever because the service that created the hold is gone",
+     "Retrying confirm with the same idempotency key after restart is safe if the hold is still live"
+    ],
+    "answer": [
+     1,
+     2,
+     4
+    ],
+    "why": "An authorisation is not a charge; it lapses or is voided, so the buyer is not permanently charged, and the reconciler makes that prompt. Voiding an authorisation releases the reserved funds without a refund transaction. The hold expires on its own because expiry is lazy and time-based, independent of the creator. A retry with the same key either finds the confirm already done or performs it once."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements",
+   "prompt": "<p>You are asked to design Ticketmaster for a single huge onsale. List functional and non-functional requirements, and say what you would leave out.</p>",
+   "hints": [
+    "Which operation must be strongly consistent, and which can be stale?",
+    "Think about the user's minutes at checkout, fairness, bots and per-user limits."
+   ],
+   "reference": "<p><b>Functional</b>: browse events; view seat map with availability; hold specific seats or best-available N seats; hold expires after about 10 minutes; pay and receive tickets; release a hold; per-user ticket limit; waiting room for high-demand events.</p><p><b>Non-functional</b>: never sell a seat twice (strong consistency on the claim); browsing highly available and allowed to be seconds stale; fairness (arrival order, randomised pre-queue); survive 1-2 million concurrent users at onsale; checkout p99 under a second for hold calls; bot resistance.</p><p><b>Out of scope</b>: resale marketplace, dynamic pricing engine, venue management. Rejected: \"strongly consistent seat map for everyone\", which costs a database read per refresh for a property no one needs, since the hold call is the real check.</p>",
+   "rubric": [
+    "names no-double-sell as the strongly consistent invariant",
+    "says the seat map may be stale",
+    "includes hold expiry with a stated TTL",
+    "mentions fairness or a waiting room",
+    "mentions per-user limits or bots",
+    "states something out of scope"
+   ]
+  },
+  {
+   "title": "Capacity estimate",
+   "prompt": "<p>Estimate read load, write load and storage for one stadium onsale. State your assumptions and show the arithmetic. What does the estimate tell you about where the difficulty lies?</p>",
+   "hints": [
+    "Separate the people waiting from the people shopping.",
+    "Writes: seats / seats-per-order gives orders; multiply by a failure factor for attempts."
+   ],
+   "reference": "<p>Assume 50,000 seats, 2,000,000 users arrive in the first minutes, average 4 seats per order.</p><ul><li><b>Orders</b>: 50,000 / 4 = 12,500 orders. If each order needs about 10 hold attempts (conflicts, changed minds), 125,000 hold writes. Spread over a 10-minute sellout: 125,000 / 600 s = about 210 writes/s average; assume 10x in the first minute, about 2,000/s. A single database shard does that.</li><li><b>Seat-map reads</b>: 20,000 admitted shoppers polling every 2 s = 10,000 reads/s; if no waiting room, 2,000,000 / 2 s = 1,000,000 reads/s. The waiting room cuts read load 100x.</li><li><b>Queue polls</b>: 2,000,000 users / 5 s = 400,000 req/s of tiny, cacheable requests, served by the edge.</li><li><b>Storage</b>: 50,000 seats x about 100 bytes = 5 MB per event. Seat map fits in memory everywhere.</li></ul><p>Conclusion: the write volume is tiny and data is small; the problems are <b>contention on a few hot rows</b> and <b>a read and connection storm</b>, not throughput or storage. That justifies one shard per event and heavy edge caching, and rules out sharding a single event's seats.</p>",
+   "rubric": [
+    "states seats, users and seats-per-order assumptions",
+    "shows the arithmetic for writes per second",
+    "estimates seat-map read load with and without a waiting room",
+    "estimates storage per event",
+    "concludes the hard part is contention and read storm, not storage"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the core API calls and the tables. Where do idempotency keys go, and what is the partition key?</p>",
+   "hints": [
+    "Holds and orders are separate resources.",
+    "What unique constraint makes a double sale impossible even if the hold layer is wrong?"
+   ],
+   "reference": "<pre>GET  /events/{id}/seatmap?since=v123        -&gt; versioned, cacheable availability\nPOST /events/{id}/holds  {seats:[..]} or {section, qty}\n     headers: Admission-Token, Idempotency-Key -&gt; {holdId, seats, expiresAt}\nDELETE /holds/{holdId}\nPOST /orders {holdId, paymentMethodToken}  Idempotency-Key -&gt; {orderId, tickets}</pre><pre>seats(event_id, seat_id, section, row, price_tier, status, hold_id, expires_at, version)\n   PK (event_id, seat_id)\nholds(hold_id PK, event_id, user_id, seat_ids, expires_at, status)\norders(order_id PK, hold_id UNIQUE, user_id, amount, payment_ref, status)\ntickets(event_id, seat_id, order_id)  PK (event_id, seat_id)   -- final guard\noutbox(id, aggregate_id, type, payload, sent_at)</pre><p>Partition everything by <code>event_id</code>. <code>orders.hold_id UNIQUE</code> makes confirm idempotent; <code>tickets</code> PK makes a double sale fail at commit. Rejected: a seat document holding the whole venue as one JSON blob, which turns every hold into a write of the whole map and serialises the event on one row.</p>",
+   "rubric": [
+    "separates hold and order resources",
+    "puts an idempotency key on create-hold and create-order",
+    "partitions by event_id",
+    "has a uniqueness constraint on (event_id, seat_id) for sold tickets",
+    "stores expires_at on the hold",
+    "supports best-available as well as specific seats"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Draw the request path from browser to database for browse, hold and pay. Name each component and what it protects.</p>",
+   "hints": [
+    "Three planes: edge (queue, CDN), read path (seat map), write path (holds, orders).",
+    "How does the seat map learn that seats were taken or freed?"
+   ],
+   "reference": "<p>Browser -&gt; CDN and <b>waiting room</b> at the edge (static queue page, randomised pre-queue, outflow rate, signed admission token) -&gt; API gateway (verifies token, rate-limits per user and IP, bot score) -&gt; services:</p><ul><li><b>Event/catalog service</b>: read-heavy, cached, replicated.</li><li><b>Seat-map service</b>: serves a versioned in-memory availability bitmap per event, updated from a change stream of seat events (taken, freed, sold), pushed to clients by SSE or polled with <code>since=version</code>. 50,000 seats is a 6 KB bitmap.</li><li><b>Booking service</b>: hold, release, confirm; routes by event_id to the event's shard (or single-writer allocator).</li><li><b>Payment service</b>: authorise and capture via the PSP with idempotency keys; outbox-driven.</li><li><b>Seat store</b>: relational shard per event group, synchronous replica for durability.</li><li><b>Notification</b>: email tickets after capture.</li></ul><p>Rejected: serving the seat map from the booking database (the read storm would starve writes), and a global lock service for seats (adds a network hop and a new single point of failure for a problem the shard's row locks already solve).</p>",
+   "rubric": [
+    "places the waiting room before the gateway",
+    "separates the read path for the seat map from the write path",
+    "explains how seat-map changes propagate",
+    "routes booking by event_id",
+    "includes a payment service with authorise and capture",
+    "names at least one rejected alternative with a reason"
+   ]
+  },
+  {
+   "title": "Deep dive: a multi-seat hold under contention",
+   "prompt": "<p>Walk through exactly what happens when a buyer asks for 4 adjacent seats in section 101 while thousands of others ask for the same section. Make it atomic, deadlock-free and fast.</p>",
+   "hints": [
+    "One shard per event makes this a local transaction.",
+    "Who picks the seats: the user or the server? What does SKIP LOCKED change?"
+   ],
+   "reference": "<p>Option A, <b>database best-available</b>: in one transaction</p><pre>SELECT seat_id FROM seats\n WHERE event_id=? AND section='101'\n   AND (status='AVAILABLE' OR (status='HELD' AND expires_at &lt;= now()))\n ORDER BY row, seat_no\n LIMIT 40 FOR UPDATE SKIP LOCKED;     -- candidates nobody else is touching\n-- in the app: find 4 adjacent among the candidates\nUPDATE seats SET status='HELD', hold_id=?, expires_at=now()+'10 min'\n WHERE event_id=? AND seat_id = ANY(?);   -- already locked by us\nINSERT INTO holds ...; COMMIT;</pre><p>Concurrent buyers skip each other's locked rows instead of queueing. For specific seats, lock in sorted seat_id order and use the conditional update, checking the row count equals the request size, else roll back.</p><p>Option B, <b>single-writer allocator</b> per event: all claims for the event go to one partition leader (Kafka partition or actor) holding the seat bitmap in memory, deciding sequentially, appending each decision to a WAL and replicating it before acknowledging. A few hundred thousand decisions per second on one core, no locks, deterministic fairness by arrival order. Cost: you build failover (leader election, WAL replay).</p><p>Choose A for most teams; B when the database becomes the bottleneck. Rejected: optimistic retries (collapse under conflict) and two-phase commit across shards (unneeded if the event is on one shard).</p>",
+   "rubric": [
+    "makes the multi-seat hold one atomic transaction",
+    "uses a fixed lock order or SKIP LOCKED to avoid deadlock and queueing",
+    "checks affected-row count equals requested seats and rolls back otherwise",
+    "keeps the lock short, not for the hold duration",
+    "discusses a single-writer alternative with its failover cost"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>List what can fail during an onsale and what the system does in each case.</p>",
+   "hints": [
+    "Payment vs confirm ordering.",
+    "Redis or shard failover, the waiting room failing, a stale seat map, bots."
+   ],
+   "reference": "<ul><li><b>Hold expires during payment</b>: authorise first, confirm only if the hold is live in the same transaction, else void the authorisation.</li><li><b>Crash between authorise and confirm</b>: a reconciler voids authorisations older than the TTL that have no order.</li><li><b>Lost response</b>: client retries with the same Idempotency-Key; <code>orders.hold_id UNIQUE</code> returns the existing order.</li><li><b>Shard primary fails</b>: synchronous replica promoted, so no acknowledged hold is lost (accept slightly higher write latency for this). With async replication a failover could lose holds; the tickets PK still prevents double sale.</li><li><b>Waiting room fails</b>: fail closed (show \"try again\"), not open. Failing open sends 2 million users straight to the booking shard.</li><li><b>Seat map stale</b>: harmless; the hold call is authoritative and returns \"taken\".</li><li><b>Hot shard overloaded</b>: the gateway sheds load with 429 plus retry-after, and the waiting room lowers its outflow automatically from error-rate feedback.</li><li><b>Bots</b>: Verified-Fan style pre-registration, per-account and per-card limits, token bound to user, bot scoring at the edge.</li></ul>",
+   "rubric": [
+    "handles hold expiry during payment without charging",
+    "has a reconciler for authorisations without orders",
+    "uses idempotency for retries",
+    "discusses replica promotion and data loss",
+    "says the waiting room should fail closed",
+    "treats the seat map as advisory"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why not just hold a database row lock (SELECT FOR UPDATE) for the 10 minutes the user takes to pay?",
+   "rubric": [
+    "locks are tied to a connection and transaction",
+    "connections are a scarce pool",
+    "a crashed client holds the lock until timeout",
+    "long transactions block vacuum or purge and replication",
+    "a lease with expires_at separates short lock from long hold"
+   ],
+   "model": "<p>A row lock lives inside an open transaction on a database connection. Ten thousand shoppers would pin ten thousand connections for minutes; the pool is a few hundred. A client that crashes leaves its transaction open until a timeout fires, long-running transactions stop PostgreSQL vacuum and MVCC cleanup, and they delay replication. Storing the hold as data (<code>hold_id, expires_at</code>) turns it into a lease: the lock is held for microseconds while writing the lease, and the lease itself costs nothing to keep and expires without anyone acting.</p>"
+  },
+  {
+   "q": "What breaks if each app server decides hold expiry with its own clock?",
+   "rubric": [
+    "clock skew between servers",
+    "a fast clock frees a live hold early leading to double sale",
+    "a slow clock keeps seats unsellable",
+    "use a single authority such as database now() or Redis TTL",
+    "connects to lease safety requiring bounded clock drift"
+   ],
+   "model": "<p>Server A's clock runs 2 minutes fast. It considers Carol's hold expired at minute 8 and gives the seat to Dave while Carol is still paying: a double sale. A slow clock does the opposite and keeps seats off sale. Leases are only safe when everyone who judges expiry uses the same clock or drift is bounded (Chubby and similar systems build in a margin). The simplest fix is that one component decides: the database's <code>now()</code> inside the conditional update, or Redis's own TTL.</p>"
+  },
+  {
+   "q": "When would you NOT build a waiting room?",
+   "rubric": [
+    "demand below capacity most of the time",
+    "cost and added latency for every user",
+    "inventory not scarce so no fairness problem",
+    "rate limiting or autoscaling suffices",
+    "mentions it can be enabled per event"
+   ],
+   "model": "<p>For a small theatre or a regular match, demand stays below what the booking path handles and seats are not scarce, so a queue just adds a page and latency for nothing. Rate limiting per user plus normal autoscaling is enough. A good design makes the waiting room a per-event switch, enabled automatically when pre-registration or traffic forecasts exceed capacity.</p>"
+  },
+  {
+   "q": "Your seat-hold store is Redis. A colleague says a Redlock-style lock across 5 Redis nodes makes it safe. What do you say?",
+   "rubric": [
+    "Redlock depends on bounded clock drift and process pauses",
+    "a paused client can act after its lock expired",
+    "needs a fencing token checked by the storage",
+    "keep a durable uniqueness constraint as the final guard"
+   ],
+   "model": "<p>Redlock acquires a majority of independent nodes with a TTL. It assumes bounded clock drift and that a client does not pause (GC, VM stall) past its TTL; if it does, it acts after losing the lock, which is Martin Kleppmann's well-known critique. The robust pattern is a fencing token: every write to the durable store carries the hold id and the store rejects writes from stale holders. In a booking system that is the conditional update on <code>hold_id</code> plus the primary key on <code>tickets(event_id, seat_id)</code>. With that guard in place, a simple single Redis lease is enough as an optimisation.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Implement <code>SeatMap</code>, the core of the booking service for one event (a single writer per event, so no threads). A hold is a <b>lease</b> over several seats:</p><ul><li><code>hold(holdId, user, seats, now)</code>: all or nothing; returns <code>holdId</code> or <code>null</code>. Reject empty lists, duplicate seats, unknown seats, any seat not AVAILABLE, and requests that would push the user's seats in live holds over the per-user limit. Repeating the same request (same holdId, user and seats, hold still live) returns holdId again: an idempotent retry.</li><li>Expiry is <b>lazy</b>: a hold is live while <code>now &lt; expiresAt</code>; nothing sweeps.</li><li><code>confirm(holdId, now)</code>: sells the seats if the hold is live; confirming twice is fine; an expired hold must fail and must release only the seats it still owns.</li><li><code>release</code>, <code>state</code> (AVAILABLE, HELD, SOLD) and <code>available</code>.</li></ul><p>Time is passed in, so tests are deterministic. Run with JDK 21: <code>java SeatHolds.java</code>.</p>",
+  "filename": "SeatHolds.java",
+  "run": "java SeatHolds.java",
+  "starter": "import java.util.*;\n\npublic class SeatHolds {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // 1. basic hold, then the seat shows HELD\n        SeatMap m = new SeatMap(seats(\"A\", 4), 600_000, 4);\n        failed += check(\"hold returns its id\", \"h1\".equals(m.hold(\"h1\", \"alice\", List.of(\"A1\", \"A2\"), 0)));\n        failed += check(\"held seat state\", m.state(\"A1\", 1).equals(\"HELD\") && m.state(\"A3\", 1).equals(\"AVAILABLE\"));\n\n        // 2. no double booking: an overlapping hold fails as a whole\n        failed += check(\"overlap rejected\", m.hold(\"h2\", \"bob\", List.of(\"A2\", \"A3\"), 10) == null);\n        failed += check(\"all-or-nothing: A3 still free\", m.state(\"A3\", 10).equals(\"AVAILABLE\"));\n\n        // 3. idempotent retry of the same hold request\n        failed += check(\"retry same holdId returns it\", \"h1\".equals(m.hold(\"h1\", \"alice\", List.of(\"A1\", \"A2\"), 20)));\n        failed += check(\"holdId reused for other seats rejected\", m.hold(\"h1\", \"alice\", List.of(\"A3\"), 20) == null);\n\n        // 4. confirm inside the window sells; confirm is idempotent\n        failed += check(\"confirm in time\", m.confirm(\"h1\", 599_999));\n        failed += check(\"confirm twice is fine\", m.confirm(\"h1\", 700_000));\n        failed += check(\"sold seats never expire\", m.state(\"A1\", 10_000_000).equals(\"SOLD\"));\n\n        // 5. expiry: a hold at exactly expiresAt is gone, seats return, late confirm fails\n        SeatMap e = new SeatMap(seats(\"B\", 3), 1_000, 6);\n        e.hold(\"x\", \"carol\", List.of(\"B1\", \"B2\"), 5_000);\n        failed += check(\"still held just before expiry\", e.state(\"B1\", 5_999).equals(\"HELD\"));\n        failed += check(\"free at expiresAt\", e.state(\"B1\", 6_000).equals(\"AVAILABLE\") && e.available(6_000) == 3);\n        failed += check(\"someone else takes expired seat\", \"y\".equals(e.hold(\"y\", \"dave\", List.of(\"B1\"), 6_000)));\n        failed += check(\"late confirm of expired hold fails\", !e.confirm(\"x\", 6_001));\n        failed += check(\"late confirm did not steal B1\", e.state(\"B1\", 6_001).equals(\"HELD\"));\n        failed += check(\"B2 free after failed confirm\", e.state(\"B2\", 6_001).equals(\"AVAILABLE\"));\n\n        // 6. input edge cases\n        SeatMap v = new SeatMap(seats(\"C\", 3), 1_000, 6);\n        failed += check(\"empty seat list rejected\", v.hold(\"a\", \"u\", List.of(), 0) == null);\n        failed += check(\"duplicate seat in request rejected\", v.hold(\"b\", \"u\", List.of(\"C1\", \"C1\"), 0) == null);\n        failed += check(\"unknown seat rejected\", v.hold(\"c\", \"u\", List.of(\"Z9\"), 0) == null);\n        failed += check(\"unknown hold cannot confirm\", !v.confirm(\"nope\", 0));\n        failed += check(\"nothing was held by bad requests\", v.available(0) == 3);\n\n        // 7. per-user limit counts only live holds\n        SeatMap p = new SeatMap(seats(\"D\", 10), 1_000, 4);\n        failed += check(\"first 3 within limit\", p.hold(\"p1\", \"eve\", List.of(\"D1\", \"D2\", \"D3\"), 0) != null);\n        failed += check(\"2 more would exceed 4\", p.hold(\"p2\", \"eve\", List.of(\"D4\", \"D5\"), 10) == null);\n        failed += check(\"1 more is fine\", p.hold(\"p3\", \"eve\", List.of(\"D4\"), 10) != null);\n        failed += check(\"after expiry the limit resets\", p.hold(\"p4\", \"eve\", List.of(\"D5\", \"D6\", \"D7\", \"D8\"), 2_000) != null);\n\n        // 8. release frees seats; release of a sold hold is refused\n        failed += check(\"release live hold\", p.release(\"p4\", 2_001) && p.state(\"D5\", 2_001).equals(\"AVAILABLE\"));\n        p.hold(\"p5\", \"frank\", List.of(\"D9\"), 2_002);\n        p.confirm(\"p5\", 2_003);\n        failed += check(\"cannot release sold\", !p.release(\"p5\", 2_004) && p.state(\"D9\", 2_004).equals(\"SOLD\"));\n\n        // 9. large: 10,000 seats, 2,500 users x 4 seats, then a wave after expiry\n        SeatMap big = new SeatMap(seats(\"E\", 10_000), 60_000, 4);\n        int ok = 0;\n        for (int u = 0; u < 2_500; u++) {\n            List<String> want = new ArrayList<>();\n            for (int k = 1; k <= 4; k++) want.add(\"E\" + (u * 4 + k));\n            if (big.hold(\"H\" + u, \"user\" + u, want, u) != null) ok++;\n        }\n        failed += check(\"large: all 2,500 holds succeed\", ok == 2_500 && big.available(3_000) == 0);\n        int losers = 0;\n        for (int u = 0; u < 1_000; u++) if (big.hold(\"L\" + u, \"late\" + u, List.of(\"E\" + (u + 1)), 3_000) == null) losers++;\n        failed += check(\"large: contenders all lose while held\", losers == 1_000);\n        for (int u = 0; u < 2_500; u += 2) big.confirm(\"H\" + u, 30_000);\n        failed += check(\"large: unconfirmed half returns after TTL\", big.available(70_000) == 5_000);\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static List<String> seats(String row, int n) {\n        List<String> s = new ArrayList<>();\n        for (int i = 1; i <= n; i++) s.add(row + i);\n        return s;\n    }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    /**\n     * Seat holds as leases. One instance owns one event's seats (single writer per event).\n     * A hold covers several seats, all or nothing, and lives until now >= expiresAt unless confirmed.\n     * Expiry should be lazy: compare the hold's expiry with the injected time on every read.\n     */\n    static final class SeatMap {\n        SeatMap(Collection<String> seats, long ttlMs, int maxSeatsPerUser) {\n            // TODO: remember the seats, the hold TTL and the per-user seat limit\n        }\n\n        /** Returns holdId on success, null if any seat is unavailable or the request is invalid.\n         *  Same holdId + same user + same seats while live = idempotent retry (return holdId). */\n        String hold(String holdId, String user, List<String> seats, long now) {\n            // TODO: validate, check EVERY seat before taking any, enforce the per-user limit on live holds\n            return null;\n        }\n\n        /** Sell the held seats. True if sold now or already sold; false if unknown or expired. */\n        boolean confirm(String holdId, long now) {\n            // TODO: an expired hold must not sell, and must not free seats someone else now holds\n            return false;\n        }\n\n        /** Give the seats back early. Sold seats cannot be released here. */\n        boolean release(String holdId, long now) {\n            // TODO\n            return false;\n        }\n\n        /** \"AVAILABLE\", \"HELD\" or \"SOLD\" at time now. */\n        String state(String seat, long now) {\n            // TODO\n            return \"?\";\n        }\n\n        int available(long now) {\n            // TODO\n            return -1;\n        }\n    }\n}\n",
+  "solution": "import java.util.*;\n\npublic class SeatHolds {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // 1. basic hold, then the seat shows HELD\n        SeatMap m = new SeatMap(seats(\"A\", 4), 600_000, 4);\n        failed += check(\"hold returns its id\", \"h1\".equals(m.hold(\"h1\", \"alice\", List.of(\"A1\", \"A2\"), 0)));\n        failed += check(\"held seat state\", m.state(\"A1\", 1).equals(\"HELD\") && m.state(\"A3\", 1).equals(\"AVAILABLE\"));\n\n        // 2. no double booking: an overlapping hold fails as a whole\n        failed += check(\"overlap rejected\", m.hold(\"h2\", \"bob\", List.of(\"A2\", \"A3\"), 10) == null);\n        failed += check(\"all-or-nothing: A3 still free\", m.state(\"A3\", 10).equals(\"AVAILABLE\"));\n\n        // 3. idempotent retry of the same hold request\n        failed += check(\"retry same holdId returns it\", \"h1\".equals(m.hold(\"h1\", \"alice\", List.of(\"A1\", \"A2\"), 20)));\n        failed += check(\"holdId reused for other seats rejected\", m.hold(\"h1\", \"alice\", List.of(\"A3\"), 20) == null);\n\n        // 4. confirm inside the window sells; confirm is idempotent\n        failed += check(\"confirm in time\", m.confirm(\"h1\", 599_999));\n        failed += check(\"confirm twice is fine\", m.confirm(\"h1\", 700_000));\n        failed += check(\"sold seats never expire\", m.state(\"A1\", 10_000_000).equals(\"SOLD\"));\n\n        // 5. expiry: a hold at exactly expiresAt is gone, seats return, late confirm fails\n        SeatMap e = new SeatMap(seats(\"B\", 3), 1_000, 6);\n        e.hold(\"x\", \"carol\", List.of(\"B1\", \"B2\"), 5_000);\n        failed += check(\"still held just before expiry\", e.state(\"B1\", 5_999).equals(\"HELD\"));\n        failed += check(\"free at expiresAt\", e.state(\"B1\", 6_000).equals(\"AVAILABLE\") && e.available(6_000) == 3);\n        failed += check(\"someone else takes expired seat\", \"y\".equals(e.hold(\"y\", \"dave\", List.of(\"B1\"), 6_000)));\n        failed += check(\"late confirm of expired hold fails\", !e.confirm(\"x\", 6_001));\n        failed += check(\"late confirm did not steal B1\", e.state(\"B1\", 6_001).equals(\"HELD\"));\n        failed += check(\"B2 free after failed confirm\", e.state(\"B2\", 6_001).equals(\"AVAILABLE\"));\n\n        // 6. input edge cases\n        SeatMap v = new SeatMap(seats(\"C\", 3), 1_000, 6);\n        failed += check(\"empty seat list rejected\", v.hold(\"a\", \"u\", List.of(), 0) == null);\n        failed += check(\"duplicate seat in request rejected\", v.hold(\"b\", \"u\", List.of(\"C1\", \"C1\"), 0) == null);\n        failed += check(\"unknown seat rejected\", v.hold(\"c\", \"u\", List.of(\"Z9\"), 0) == null);\n        failed += check(\"unknown hold cannot confirm\", !v.confirm(\"nope\", 0));\n        failed += check(\"nothing was held by bad requests\", v.available(0) == 3);\n\n        // 7. per-user limit counts only live holds\n        SeatMap p = new SeatMap(seats(\"D\", 10), 1_000, 4);\n        failed += check(\"first 3 within limit\", p.hold(\"p1\", \"eve\", List.of(\"D1\", \"D2\", \"D3\"), 0) != null);\n        failed += check(\"2 more would exceed 4\", p.hold(\"p2\", \"eve\", List.of(\"D4\", \"D5\"), 10) == null);\n        failed += check(\"1 more is fine\", p.hold(\"p3\", \"eve\", List.of(\"D4\"), 10) != null);\n        failed += check(\"after expiry the limit resets\", p.hold(\"p4\", \"eve\", List.of(\"D5\", \"D6\", \"D7\", \"D8\"), 2_000) != null);\n\n        // 8. release frees seats; release of a sold hold is refused\n        failed += check(\"release live hold\", p.release(\"p4\", 2_001) && p.state(\"D5\", 2_001).equals(\"AVAILABLE\"));\n        p.hold(\"p5\", \"frank\", List.of(\"D9\"), 2_002);\n        p.confirm(\"p5\", 2_003);\n        failed += check(\"cannot release sold\", !p.release(\"p5\", 2_004) && p.state(\"D9\", 2_004).equals(\"SOLD\"));\n\n        // 9. large: 10,000 seats, 2,500 users x 4 seats, then a wave after expiry\n        SeatMap big = new SeatMap(seats(\"E\", 10_000), 60_000, 4);\n        int ok = 0;\n        for (int u = 0; u < 2_500; u++) {\n            List<String> want = new ArrayList<>();\n            for (int k = 1; k <= 4; k++) want.add(\"E\" + (u * 4 + k));\n            if (big.hold(\"H\" + u, \"user\" + u, want, u) != null) ok++;\n        }\n        failed += check(\"large: all 2,500 holds succeed\", ok == 2_500 && big.available(3_000) == 0);\n        int losers = 0;\n        for (int u = 0; u < 1_000; u++) if (big.hold(\"L\" + u, \"late\" + u, List.of(\"E\" + (u + 1)), 3_000) == null) losers++;\n        failed += check(\"large: contenders all lose while held\", losers == 1_000);\n        for (int u = 0; u < 2_500; u += 2) big.confirm(\"H\" + u, 30_000);\n        failed += check(\"large: unconfirmed half returns after TTL\", big.available(70_000) == 5_000);\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static List<String> seats(String row, int n) {\n        List<String> s = new ArrayList<>();\n        for (int i = 1; i <= n; i++) s.add(row + i);\n        return s;\n    }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    /**\n     * Seat holds as leases. One instance owns one event's seats (single writer per event).\n     * A hold covers several seats, all or nothing, and lives until now >= expiresAt unless confirmed.\n     * Expiry is lazy: nothing sweeps; every read compares the hold's expiry with the injected time.\n     */\n    static final class SeatMap {\n        private static final class Hold {\n            final String id, user;\n            final List<String> seats;\n            final long expiresAt;\n            boolean confirmed;\n            Hold(String id, String user, List<String> seats, long expiresAt) {\n                this.id = id; this.user = user; this.seats = seats; this.expiresAt = expiresAt;\n            }\n            boolean live(long now) { return confirmed || now < expiresAt; }\n        }\n\n        private final long ttlMs;\n        private final int maxSeatsPerUser;\n        private final Map<String, String> owner = new HashMap<>(); // seat -> holdId (null = never held)\n        private final Map<String, Hold> holds = new HashMap<>();\n\n        SeatMap(Collection<String> seats, long ttlMs, int maxSeatsPerUser) {\n            for (String s : seats) owner.put(s, null);\n            this.ttlMs = ttlMs;\n            this.maxSeatsPerUser = maxSeatsPerUser;\n        }\n\n        /** Returns holdId on success, null if any seat is unavailable or the request is invalid. */\n        String hold(String holdId, String user, List<String> seats, long now) {\n            Hold prev = holds.get(holdId);\n            if (prev != null) { // retry of the same request is idempotent; reuse for anything else is not\n                boolean same = prev.user.equals(user) && prev.seats.equals(seats) && prev.live(now);\n                return same ? holdId : null;\n            }\n            if (seats.isEmpty() || new HashSet<>(seats).size() != seats.size()) return null;\n            for (String s : seats) {\n                if (!owner.containsKey(s)) return null;\n                if (!state(s, now).equals(\"AVAILABLE\")) return null; // check every seat before taking any\n            }\n            if (liveSeatsOf(user, now) + seats.size() > maxSeatsPerUser) return null;\n            Hold h = new Hold(holdId, user, List.copyOf(seats), now + ttlMs);\n            holds.put(holdId, h);\n            for (String s : seats) owner.put(s, holdId); // overwrites any expired owner\n            return holdId;\n        }\n\n        /** Sell the held seats. True if sold now or already sold; false if unknown or expired. */\n        boolean confirm(String holdId, long now) {\n            Hold h = holds.get(holdId);\n            if (h == null) return false;\n            if (h.confirmed) return true;\n            if (now >= h.expiresAt) { releaseSeats(h); return false; }\n            h.confirmed = true;\n            return true;\n        }\n\n        /** Give the seats back early. Sold seats cannot be released here (that is a refund flow). */\n        boolean release(String holdId, long now) {\n            Hold h = holds.get(holdId);\n            if (h == null || h.confirmed || !h.live(now)) return false;\n            releaseSeats(h);\n            holds.remove(holdId);\n            return true;\n        }\n\n        String state(String seat, long now) {\n            String id = owner.get(seat);\n            if (id == null) return \"AVAILABLE\";\n            Hold h = holds.get(id);\n            if (h == null) return \"AVAILABLE\";\n            if (h.confirmed) return \"SOLD\";\n            return now < h.expiresAt ? \"HELD\" : \"AVAILABLE\";\n        }\n\n        int available(long now) {\n            int n = 0;\n            for (String s : owner.keySet()) if (state(s, now).equals(\"AVAILABLE\")) n++;\n            return n;\n        }\n\n        private int liveSeatsOf(String user, long now) {\n            int n = 0;\n            for (Hold h : holds.values()) if (h.user.equals(user) && !h.confirmed && h.live(now)) n += h.seats.size();\n            return n;\n        }\n\n        // Only clear seats that still point at this hold: a newer hold may own them now.\n        private void releaseSeats(Hold h) {\n            for (String s : h.seats) if (h.id.equals(owner.get(s))) owner.put(s, null);\n        }\n    }\n}\n",
+  "rubric": [
+   "checks every seat before claiming any (all or nothing)",
+   "treats now >= expiresAt as expired without a sweeper",
+   "idempotent hold retry and idempotent confirm",
+   "late confirm releases only seats still owned by that hold",
+   "per-user limit counts only live unconfirmed holds",
+   "rejects empty, duplicate and unknown seats",
+   "passes the large case"
+  ]
+ },
+ "test": [
+  {
+   "q": "Which statement makes claiming one seat safe without SERIALIZABLE isolation?",
+   "options": [
+    "SELECT status, then UPDATE if AVAILABLE",
+    "UPDATE ... SET status='HELD' WHERE seat=? AND status='AVAILABLE', then check rows affected",
+    "INSERT the hold row, then SELECT to see whether anyone else inserted",
+    "Read through a cache and write if the cache says available"
+   ],
+   "answer": 1,
+   "why": "The conditional UPDATE checks and writes atomically under the row lock; rows affected tells you whether you won. The other three all have a gap between check and write in which another buyer can act."
+  },
+  {
+   "q": "With lazy expiry, when does an expired hold's seat become sellable?",
+   "options": [
+    "When a sweeper job runs",
+    "Only when the original holder releases it",
+    "After the database restarts",
+    "When the next reader or writer compares expires_at with now and finds it in the past"
+   ],
+   "answer": 3,
+   "why": "Lazy expiry needs no writer: the state is derived from expires_at at read time, so the seat is sellable at the instant it expires. A sweeper is optional housekeeping."
+  },
+  {
+   "q": "The checkout path handles 30,000 concurrent shoppers; average time in checkout is 6 minutes. Roughly what outflow rate should the waiting room use?",
+   "options": [
+    "about 83 per second",
+    "5,000 per second",
+    "500 per second",
+    "30,000 per second"
+   ],
+   "answer": 0,
+   "why": "Little's law: L = lambda x W, so lambda = 30,000 / 360 s = about 83 per second."
+  },
+  {
+   "q": "Why partition seat data by event_id rather than by seat_id?",
+   "options": [
+    "Seat ids are not unique",
+    "It spreads one hot event over many machines",
+    "A multi-seat hold stays a single-shard transaction, avoiding two-phase commit",
+    "It makes the seat map consistent for readers"
+   ],
+   "answer": 2,
+   "why": "All seats of one order belong to one event, so one shard can commit the hold atomically. Spreading one event over shards is what you would want for throughput, but it forces distributed transactions and does not remove the conflicts on popular seats."
+  },
+  {
+   "q": "Which are valid ways to avoid deadlock when two buyers each lock several seats?",
+   "options": [
+    "Lock seats in sorted seat_id order",
+    "Use FOR UPDATE SKIP LOCKED for best-available selection",
+    "Lock seats in the order the user clicked them",
+    "Route all claims for the event through a single-writer allocator"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Deadlock needs a cycle of waits. A global lock order removes cycles, SKIP LOCKED never waits, and a single writer never takes concurrent locks. The click order differs between users, which is exactly what creates the cycle."
+  },
+  {
+   "q": "Payments: what is the safest order of operations?",
+   "options": [
+    "Capture payment, then hold seats",
+    "Hold seats, confirm seats, then authorise and capture",
+    "Authorise and capture, then confirm; refund on failure",
+    "Hold seats, authorise card, confirm seats if the hold is live, then capture"
+   ],
+   "answer": 3,
+   "why": "Authorising reserves money without moving it; confirming only while the hold is live guarantees a seat; capture happens after the seat is ours. Confirming before payment gives away seats to failed cards, and capturing first forces refunds whenever the confirm fails."
+  },
+  {
+   "q": "Redis holds a seat lease with SET key val NX PX. What can go wrong on failover with asynchronous replication?",
+   "options": [
+    "A recently acknowledged hold can be lost, so a second buyer can hold the same seat",
+    "Nothing, because NX is atomic",
+    "The TTL doubles",
+    "All keys are evicted"
+   ],
+   "answer": 0,
+   "why": "NX is atomic on one node, but async replication can lose an acknowledged write when the replica is promoted. That is why the durable tickets primary key is the final guard."
+  },
+  {
+   "q": "Why does the waiting room randomise users who arrived before opening time?",
+   "options": [
+    "To spread load across data centres",
+    "Because FIFO queues cannot hold millions of entries",
+    "So arriving milliseconds earlier, or using many bots to refresh, gives no advantage",
+    "To make the queue page cacheable"
+   ],
+   "answer": 2,
+   "why": "Before opening everyone is equally early; ordering by sub-second arrival would reward fast networks and bots, not fans. After opening, FIFO is fair and used."
+  },
+  {
+   "q": "The waiting-room service is down at 10:00. What should the gateway do?",
+   "options": [
+    "Admit everyone, because users are waiting",
+    "Fail closed: reject requests without a valid admission token",
+    "Switch to the database for queue positions",
+    "Disable per-user limits"
+   ],
+   "answer": 1,
+   "why": "Failing open sends the full storm to the booking shard, which then fails for everyone. Failing closed keeps the core healthy until the room recovers."
+  }
+ ],
+ "recall": [
+  {
+   "q": "What is the core trick that lets a user hold a seat for 10 minutes without a 10-minute lock?",
+   "a": "<p>Store the hold as data (hold_id, expires_at) written by a microsecond conditional update: short lock, long lease.</p>"
+  },
+  {
+   "q": "Lazy expiry in one sentence?",
+   "a": "<p>Do not write on expiry; every reader treats a hold with expires_at &lt;= now as gone, so no sweeper is needed for correctness.</p>"
+  },
+  {
+   "q": "Why must a late confirm release seats by hold_id and not by seat position?",
+   "a": "<p>The seat may already belong to a newer hold; hold_id acts as a fencing token so a stale holder cannot touch it.</p>"
+  },
+  {
+   "q": "What is the final guard against a double sale?",
+   "a": "<p>A primary key on tickets(event_id, seat_id) in the durable store: the second commit fails.</p>"
+  },
+  {
+   "q": "Waiting room outflow rate formula?",
+   "a": "<p>Little's law: rate = concurrent capacity / average time in checkout (e.g. 20,000 / 300 s = 67/s).</p>"
+  },
+  {
+   "q": "Ticketmaster Eras Tour presale figures (public statement)?",
+   "a": "<p>3.5M Verified Fan registrations, about 1.5M invited, 3.5 billion system requests, about 4x the previous peak.</p>"
+  },
+  {
+   "q": "Why does optimistic concurrency perform badly in a flash sale?",
+   "a": "<p>It assumes conflicts are rare; when most attempts conflict, retries multiply load and little useful work completes.</p>"
+  },
+  {
+   "q": "Why authorise then capture instead of charging immediately?",
+   "a": "<p>If the confirm fails, voiding an authorisation moves no money; a charge would need a refund.</p>"
+  }
+ ]
+}

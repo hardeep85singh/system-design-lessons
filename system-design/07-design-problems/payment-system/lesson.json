@@ -1,0 +1,525 @@
+{
+ "id": "sd-payment-system-v1",
+ "title": "Design a payment system: double-entry ledger, idempotency, PSP integration, reconciliation",
+ "kind": "system-design",
+ "level": "hard",
+ "category": "07-design-problems",
+ "minutes": 80,
+ "learner": "cloud engineer strong in distributed storage and OS internals, codes Java, preparing for L5/SD3 and building deep knowledge; angle: exactly-once effects over unreliable networks, an append-only ledger as the source of truth, and reconciliation as the safety net",
+ "why": "<p>A marketplace takes a buyer's card, keeps a fee and pays the seller later. Three facts make this hard. First, every call to the card processor can time out, and a timeout tells you nothing: the charge may or may not have happened, and retrying blindly charges twice. Second, money must never be created or destroyed by a bug, and auditors must be able to explain every cent years later. Third, the outside world (processors, banks) reports what actually happened hours or days later, in its own files, and it is sometimes different from what you recorded.</p><p>The answers are <b>idempotency keys at every hop</b>, a <b>double-entry, append-only ledger</b>, an explicit <b>payment state machine</b> driven by the processor's asynchronous events, and daily <b>reconciliation</b>.</p>",
+ "analogy": "<p>The ledger is a <b>journaling file system's log that is never truncated</b>. Every change is an appended record; account balances are a materialised view you can rebuild by replaying the log, as ext4 or a database rebuilds state from its WAL. A double-entry transaction is like a metadata journal transaction: the blocks it touches change together or not at all.</p><p>Where it breaks: a file system checkpoints and discards old journal records, and a crash-consistent state is all it promises. A ledger never discards history and never edits a record; a mistake is fixed by appending a reversing entry, because the history itself is evidence for auditors and regulators. And a file system's log is the only truth; a payment ledger must also be reconciled against other parties' logs (the processor's and the bank's) that you do not control.</p>",
+ "steps": [
+  {
+   "title": "The timeout problem and idempotency keys",
+   "body": "<p>The checkout service calls the payment service, which calls the payment service provider (PSP: Stripe, Adyen, Braintree...). The PSP call times out after 10 seconds. Did the card get charged? You cannot know from the timeout. If you retry, you may charge twice; if you give up, you may have taken money and shipped nothing.</p><p>An <b>idempotency key</b> makes a retry safe: the caller generates a unique key per logical operation (a UUID, or a deterministic key such as <code>order-123-capture</code>), stores it <i>before</i> calling, and sends the same key on every retry. The server remembers the key and the result of the first execution and returns that result to retries instead of executing again.</p><p>Stripe's public API documentation (v1) describes exactly this: it saves the status code and body of the first request once the endpoint starts executing, including 500 errors; it compares the parameters of a retry with the original and returns an error if they differ; and it removes keys once they are at least 24 hours old. Requests that fail validation, or that collide with a concurrent request using the same key, are not saved, so they can be retried.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n participant C as Checkout\n participant P as Payment service\n participant DB as Payments DB\n participant X as PSP\n C->>P: POST /payments (Idempotency-Key: order-77)\n P->>DB: insert attempt(key=order-77, state=STARTED)\n P->>X: charge(key=pay-order-77)\n X--xP: timeout (charge did happen)\n C->>P: retry, same key order-77\n P->>DB: key exists, state=STARTED\n P->>X: charge(key=pay-order-77) again\n X-->>P: same charge id (PSP deduplicated)\n P->>DB: state=SUCCEEDED, store response\n P-->>C: 200 payment succeeded"
+   },
+   "check": {
+    "q": "A client retries a charge with the same idempotency key but changes the amount from 50.00 to 55.00. Which statements are true?",
+    "options": [
+     "The server should reject the retry, because the same key now describes a different operation",
+     "The server should charge the 5.00 difference",
+     "This usually means the client generated the key per user session instead of per logical operation",
+     "Idempotency keys only need to be unique per merchant, so reuse across operations is fine"
+    ],
+    "answer": [
+     0,
+     2
+    ],
+    "why": "A key names one operation; a different payload under the same key is a client bug, and silently executing either version risks the wrong charge, which is why Stripe compares parameters and errors. A typical cause is a key scoped too broadly, such as a session. Charging the difference invents an operation nobody asked for. Uniqueness per merchant is fine for scope, but reusing a key across different operations is exactly the misuse the check guards against."
+   }
+  },
+  {
+   "title": "The double-entry ledger",
+   "body": "<p>A single-entry design stores <code>balance</code> per account and updates it. A bug that adds 10.00 to one balance and forgets to subtract it elsewhere creates money, and nothing notices.</p><p>Double entry: every transaction is a set of <b>entries</b> (legs), each a debit or credit to an account, and <b>debits equal credits</b> in every transaction. Encode debit as positive and credit as negative; then every transaction sums to zero, and the sum of all balances (the trial balance) is always zero. Money moves; it is never created.</p><ul><li>Entries are <b>immutable</b> and appended. A refund or a correction is a new transaction that reverses part of an old one.</li><li>Balances are a <b>projection</b> of the entries, cached for speed and rebuildable.</li><li>Amounts are integers in minor units (cents), with an explicit currency. Never floating point: 0.1 + 0.2 is not 0.3 in IEEE doubles.</li><li>One transaction's entries commit atomically with its idempotency key row.</li></ul><p>The trace follows a 100.00 card payment with a 3.00 fee, then a 20.00 partial refund.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "0",
+       "0",
+       "0",
+       "0"
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "accounts: psp_clearing | merchant_payable | fee_revenue | bank_cash\nsum = 0",
+      "note": "Debit = +, credit = -. Assets carry positive balances; what we owe (liabilities) and revenue carry negative ones."
+     },
+     {
+      "cells": [
+       "+10000",
+       "-9700",
+       "-300",
+       "0"
+      ],
+      "hot": [
+       0,
+       1,
+       2
+      ],
+      "pointers": {
+       "txn1": 0
+      },
+      "state": "txn1 (capture p1): +10000, -9700, -300 sums to 0\ntrial balance = 0",
+      "note": "The PSP owes us 100.00 (asset), we owe the seller 97.00 (liability), we earned 3.00 (revenue)."
+     },
+     {
+      "cells": [
+       "+8000",
+       "-7700",
+       "-300",
+       "0"
+      ],
+      "hot": [
+       0,
+       1
+      ],
+      "pointers": {
+       "txn2": 1
+      },
+      "state": "txn2 (refund 20.00): merchant_payable +2000, psp_clearing -2000\ntrial balance = 0",
+      "note": "A refund is a new transaction. txn1 is never edited. Here the seller bears the refund and the fee is kept, which is a business rule, not an accounting one."
+     },
+     {
+      "cells": [
+       "0",
+       "-7700",
+       "-300",
+       "+8000"
+      ],
+      "hot": [
+       0,
+       3
+      ],
+      "pointers": {
+       "txn3": 3
+      },
+      "state": "txn3 (PSP settles to bank): bank_cash +8000, psp_clearing -8000\ntrial balance = 0",
+      "note": "Settlement moves the asset from 'PSP owes us' to 'cash in our bank'. psp_clearing returning to 0 is exactly what reconciliation checks."
+     },
+     {
+      "cells": [
+       "0",
+       "0",
+       "-300",
+       "+300"
+      ],
+      "hot": [
+       1,
+       3
+      ],
+      "pointers": {
+       "txn4": 1
+      },
+      "state": "txn4 (payout to seller): merchant_payable +7700, bank_cash -7700\ntrial balance = 0",
+      "note": "We paid the seller. What remains is our 3.00 of revenue backed by 3.00 of cash."
+     }
+    ]
+   },
+   "check": {
+    "q": "A buggy code path posts only the leg +10000 to psp_clearing for a capture and crashes before the other legs. Which statements are true in a correctly built double-entry ledger?",
+    "options": [
+     "This cannot be committed, because the transaction's entries do not sum to zero and all legs commit atomically",
+     "If it were committed, the trial balance would become +10000, exposing the bug immediately",
+     "Single-entry bookkeeping would also catch it, since the balance changed",
+     "The fix for a wrong committed transaction is to UPDATE its amount",
+     "Balances can be rebuilt from the entries, so a corrupted balance cache is recoverable"
+    ],
+    "answer": [
+     0,
+     1,
+     4
+    ],
+    "why": "The ledger validates that entries sum to zero and writes all legs in one transaction, so a lone leg is rejected; if one slipped through, the trial balance would be non-zero, which is the point of double entry. Single-entry has no counterpart leg, so a lone increase looks like any other change. Committed entries are never updated; a correction is a reversing transaction. Since balances are a projection of the entries, a bad cache is rebuilt by replaying."
+   }
+  },
+  {
+   "title": "Integrating with the PSP: states and asynchronous events",
+   "body": "<p>You do not want card numbers on your servers: storing or even handling them puts your systems in PCI DSS scope. Instead the browser sends the card to the PSP (hosted fields, a hosted page or a mobile SDK) and you receive a <b>token</b>. Your backend works only with tokens and the PSP's payment ids.</p><p>A card payment has two money steps: <b>authorise</b> (the issuing bank reserves the funds) and <b>capture</b> (you claim them, for example on shipping). Many flows are asynchronous: 3-D Secure challenges, bank transfers and wallets finish minutes later, and the PSP tells you through a <b>webhook</b>. Webhooks are delivered at least once and out of order, so handlers must be idempotent (dedupe on the PSP event id) and must apply only valid state transitions.</p><p>Model the payment as a state machine stored in your database. Every transition is recorded, and the ledger entries are posted on the transitions that move money (capture, refund, chargeback), not on API calls.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "stateDiagram-v2\n [*] --> CREATED\n CREATED --> REQUIRES_ACTION: 3-D Secure challenge\n REQUIRES_ACTION --> AUTHORIZED: authorised (webhook)\n CREATED --> AUTHORIZED: card authorised\n CREATED --> FAILED: declined\n AUTHORIZED --> CAPTURED: capture (post ledger entries)\n AUTHORIZED --> VOIDED: cancel before capture\n CAPTURED --> PARTIALLY_REFUNDED: refund (reversing entries)\n PARTIALLY_REFUNDED --> REFUNDED\n CAPTURED --> REFUNDED\n CAPTURED --> DISPUTED: chargeback (webhook)\n DISPUTED --> CAPTURED: won\n DISPUTED --> CHARGED_BACK: lost (post entries)"
+   },
+   "check": {
+    "q": "Your webhook endpoint receives 'payment.captured' for payment p7 twice, and once receives 'payment.authorized' for p7 after the capture event. What should the handler do?",
+    "options": [
+     "Process the first captured event; ignore the duplicate by recording the PSP event id",
+     "Move p7 back to AUTHORIZED when the late authorised event arrives",
+     "Ignore the late authorised event, because AUTHORIZED is not a valid transition from CAPTURED",
+     "Post capture ledger entries for both captured events, then reconcile later",
+     "Return HTTP 200 for the duplicate so the PSP stops redelivering"
+    ],
+    "answer": [
+     0,
+     2,
+     4
+    ],
+    "why": "At-least-once delivery means duplicates: dedupe on the event id and still acknowledge with 2xx, or the PSP keeps retrying. Out-of-order delivery means stale events: the state machine rejects transitions that go backwards. Moving back to AUTHORIZED would invite a second capture. Posting entries twice double-counts money; reconciliation would catch it later, but the handler must not create the error in the first place."
+   }
+  },
+  {
+   "title": "Exactly-once effects without distributed transactions",
+   "body": "<p>You cannot run a two-phase commit with Visa. So the payment service splits each operation into phases, as Airbnb described for its idempotency library Orpheus:</p><ol><li><b>Pre-RPC</b>: in one local DB transaction, record the attempt and its idempotency key (with a lease so only one worker acts on it).</li><li><b>RPC</b>: call the PSP with an idempotency key derived from yours. No database transaction is held open during the network call.</li><li><b>Post-RPC</b>: in one local transaction, record the outcome, the state transition, the ledger entries and an outbox row for downstream events.</li></ol><p>If the process dies between 2 and 3, the attempt is stuck in STARTED. A recovery job retries the RPC with the same key (the PSP deduplicates) or queries the PSP for the outcome, then runs post-RPC. Errors are classified: network errors and 5xx are retryable; 4xx validation or invalid-state errors are not. Misclassifying one is how you get either a permanently stuck payment or a double charge.</p><p>Downstream (orders, emails, payouts) the outbox gives at-least-once delivery, and each consumer is idempotent. At-least-once delivery plus idempotent processing is how real systems get \"exactly-once\" effects.</p>",
+   "check": {
+    "q": "Which statements about this design are true?",
+    "options": [
+     "Holding a database transaction open across the PSP call would make the call and the write atomic",
+     "Reading the idempotency key from an asynchronous read replica can cause a double charge",
+     "A request that failed with a 400 validation error should be retried automatically with backoff",
+     "The outbox row is written in the same local transaction as the state change, so the event is never lost and never emitted for a rolled-back change"
+    ],
+    "answer": [
+     1,
+     3
+    ],
+    "why": "A replica that lags may not yet have the key, so a retry looks new and charges again; Airbnb's write-up stresses reading and writing idempotency data on the primary. The outbox shares the transaction with the state change, so they commit or roll back together. An open DB transaction does not make the remote call atomic: if the commit fails after the PSP charged, money moved anyway, and you have held locks for seconds. A 400 will fail the same way every time, so retrying it only adds load."
+   }
+  },
+  {
+   "title": "Reconciliation: the safety net",
+   "body": "<p>Even with perfect code, your records and the outside world diverge: a webhook never arrived, the PSP applied a different fee, a chargeback was posted directly to the settlement, a bank returned a payout, currency conversion rounded differently. Reconciliation compares independent records and turns differences into work items.</p><ul><li><b>Inputs</b>: your ledger; the PSP's settlement report (a daily file listing each transaction, fee and payout); the bank statement for the account the PSP pays into.</li><li><b>Matching</b>: join on the PSP reference. Classify each difference: present in ledger only, present in PSP only, amount mismatch, status mismatch.</li><li><b>Three-way</b>: ledger vs PSP per transaction, then the PSP's payout total vs the bank deposit. The <code>psp_clearing</code> account should return to zero for each settled batch.</li><li><b>Resolution</b>: auto-fix known patterns (post a missing fee as an adjusting entry, fetch a missed webhook's payment from the PSP API), and queue the rest for finance operations. Fixes are new ledger entries, never edits.</li></ul><p>Reconciliation is batch, delayed (T+1 or more) and is what auditors actually rely on.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n L[(\"Ledger: entries with psp_ref\")] --> M[\"Matcher: join on psp_ref\"]\n S[\"PSP settlement file (daily)\"] --> M\n M --> OK[\"matched\"]\n M --> D1[\"only in ledger\"]\n M --> D2[\"only in PSP\"]\n M --> D3[\"amount / fee mismatch\"]\n D1 --> Q[\"auto-fix rules or ops queue\"]\n D2 --> Q\n D3 --> Q\n Q --> ADJ[\"adjusting ledger entries\"]\n S --> B[\"payout total\"]\n BK[\"Bank statement\"] --> B2[\"payout matcher\"]\n B --> B2"
+   },
+   "check": {
+    "q": "The PSP settlement file lists p42 at 49.00; your ledger has p42 captured at 50.00. What is the right response?",
+    "options": [
+     "Update the ledger entry for p42 to 49.00 so the two agree",
+     "Classify it as an amount mismatch and investigate the cause (often a fee or currency difference)",
+     "Ignore differences under 5% because rounding is expected",
+     "Delete p42 from the settlement file before the next run"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "Only the second is right. The mismatch is information: frequently the PSP netted a fee you did not record. Once understood, it is fixed by an adjusting entry, never by editing the original. Percentage tolerances hide systematic errors that add up to real money, and altering the external evidence defeats the purpose of reconciliation."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<p><b>Stripe</b> exposes idempotency on every POST of its v1 API (key up to 255 characters, first response saved including 500s, parameters compared, keys removed after at least 24 hours). Its v2 API goes further and drives a failed or partial operation to completion on retry where it can.</p><p><b>Airbnb, Orpheus</b>: a general idempotency library for payments. Requests split into pre-RPC, RPC and post-RPC phases with no network calls inside database transactions and no database access in the RPC phase; idempotency rows live on a sharded primary (never a replica, because replica lag would let a retry miss the key); each request holds an expiring lease longer than the RPC timeout so two workers cannot run it at once; errors are explicitly classified retryable or not; keys are random per request or deterministic per entity (for example <code>payment-1234-refund</code>).</p><p><b>Ledgers as databases</b>: Square has written about Books, an internal immutable double-entry accounting service, and TigerBeetle is an open-source database whose core primitive is a double-entry transfer between accounts, with debits and credits enforced by the database itself rather than by application code. Both show the same choice: make the invariant (balanced, immutable entries) a property of the storage layer.</p><p><b>Money as integers</b>: amounts as 64-bit integers in the currency's minor unit, with the exponent known per currency (JPY has 0 decimals, most have 2, a few have 3).</p>",
+   "check": {
+    "q": "Why does Orpheus require an expiring lease on each idempotency key, longer than the RPC timeout?",
+    "options": [
+     "So two concurrent retries of the same request cannot both call the processor",
+     "So that a worker that crashed mid-request does not block the key forever",
+     "So the key can be deleted as soon as the response is stored",
+     "Because the lease replaces the need to store the response",
+     "So a retry does not start while the original call might still be in flight"
+    ],
+    "answer": [
+     0,
+     1,
+     4
+    ],
+    "why": "The lease is a mutual-exclusion lease on the key: one worker at a time; it expires so a crashed worker's key becomes usable again; and making it longer than the RPC timeout means the original call has definitely finished or timed out before a retry may proceed. Responses are still stored so retries can return them, and keys are kept (then pruned later), not deleted immediately."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements",
+   "prompt": "<p>Design the pay-in and payout system for a marketplace (buyers pay, the platform keeps a fee, sellers get paid weekly). List requirements and scope.</p>",
+   "hints": [
+    "Who are the external parties?",
+    "Which properties matter more than latency here?"
+   ],
+   "reference": "<p><b>Functional</b>: accept card and wallet payments via a PSP; authorise, capture, void, refund (full and partial); handle disputes; compute fees; pay sellers on a schedule; payment history; reconcile daily with PSP and bank.</p><p><b>Non-functional</b>: never double-charge or lose a payment (exactly-once effects); every cent auditable for years; correctness over latency (p99 a few seconds is acceptable, as the PSP dominates); no card data on our servers (PCI scope); high availability for checkout; idempotent APIs.</p><p><b>Out of scope</b>: building a PSP or card network connection, fraud ML model internals, tax computation. Rejected: optimising for low latency with async \"charge later\" without user confirmation, which trades a small UX gain for failed payments after the order is confirmed.</p>",
+   "rubric": [
+    "includes authorise, capture, refund and payouts",
+    "states exactly-once or no double charge",
+    "requires auditability or immutability",
+    "keeps card data out of scope via PSP tokenisation",
+    "prioritises correctness over latency",
+    "names out-of-scope items"
+   ]
+  },
+  {
+   "title": "Capacity estimate",
+   "prompt": "<p>Estimate payment TPS, ledger entry volume and storage. Show the arithmetic and say what it implies for the design.</p>",
+   "hints": [
+    "Payments per day to per second, then peak.",
+    "Each payment produces several ledger entries over its life."
+   ],
+   "reference": "<p>Assume 10 million payments per day.</p><ul><li>Average TPS = 10,000,000 / 86,400 = about 116/s; peak 10x = about 1,200/s.</li><li>Ledger entries: about 3 legs at capture + 2 at settlement + 2 at payout (batched) = about 7 per payment = 70 million entries/day = about 810/s average, about 8,000/s peak.</li><li>Storage: 70M x 200 bytes = 14 GB/day = about 5 TB/year, kept 7+ years for audit: about 35 TB. Plus payment and attempt records, a few TB/year.</li><li>Idempotency keys: 10M/day x 500 bytes (with stored response) = 5 GB/day, pruned after a retention window.</li></ul><p>Implication: write rates fit a sharded relational database comfortably; the hard parts are correctness and long retention, not throughput. Shard the ledger by account id (or use a ledger database); move old entries to cheaper storage with the balance snapshot preserved. Rejected: an eventually consistent store for the ledger, which cannot enforce balanced atomic multi-leg writes.</p>",
+   "rubric": [
+    "derives average and peak TPS with arithmetic",
+    "estimates ledger entries per payment",
+    "estimates yearly storage and retention",
+    "sizes idempotency storage and pruning",
+    "concludes correctness, not throughput, is the challenge"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the payment API and the tables for payments, attempts, idempotency and the ledger.</p>",
+   "hints": [
+    "Separate the business object (payment) from each attempt to call the PSP.",
+    "What makes a ledger transaction balanced at the schema level?"
+   ],
+   "reference": "<pre>POST /payments {orderId, amount, currency, paymentMethodToken}  Idempotency-Key\n     -&gt; {paymentId, status}\nPOST /payments/{id}/capture  Idempotency-Key\nPOST /payments/{id}/refunds {amount}  Idempotency-Key\nPOST /webhooks/psp           (signed; dedupe on event id)\nGET  /payments/{id}</pre><pre>payment(payment_id PK, order_id UNIQUE, amount_minor, currency, status, psp_payment_id, version)\npayment_attempt(attempt_id PK, payment_id, op, idem_key UNIQUE, psp_idem_key,\n     state STARTED|SUCCEEDED|FAILED_RETRYABLE|FAILED_FINAL, lease_until, response)\nledger_txn(txn_id PK, idem_key UNIQUE, psp_ref, kind, created_at)\nledger_entry(txn_id, account_id, amount_minor (+debit/-credit), currency)\n     -- invariant: SUM(amount_minor) per txn_id = 0, enforced in the posting API or DB\naccount_balance(account_id PK, currency, balance_minor, last_txn_id)\nwebhook_event(psp_event_id PK, received_at, processed_at)\noutbox(id, topic, payload, created_at, sent_at)</pre><p>Rejected: a single <code>payments.status</code> column with no attempts table, which loses the history needed to recover stuck calls and to explain what happened.</p>",
+   "rubric": [
+    "idempotency key on every mutating call",
+    "separates payments from attempts",
+    "ledger has transactions and entries with signed integer minor units",
+    "states the sum-to-zero invariant",
+    "dedupes webhooks on event id",
+    "includes an outbox"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Draw the components for pay-in, webhooks, ledger, payouts and reconciliation.</p>",
+   "hints": [
+    "Which component is the only writer of the ledger?",
+    "Which flows are synchronous and which are batch?"
+   ],
+   "reference": "<ul><li><b>Client SDK / hosted fields</b> send card data to the PSP and return a token.</li><li><b>Payment service</b>: API, state machine, attempts, idempotency, PSP adapter (one per PSP, behind an interface so you can route between PSPs).</li><li><b>Webhook receiver</b>: verifies the signature, stores the event (dedupe), enqueues for the payment service.</li><li><b>Ledger service</b>: the only writer of ledger entries; posting API validates balance and idempotency; maintains balances.</li><li><b>Outbox relay to a log (Kafka)</b>: payment events to orders, notifications, analytics.</li><li><b>Payout service</b>: weekly, computes seller balances from the ledger, creates payout instructions to the bank or PSP, posts entries.</li><li><b>Reconciliation jobs</b>: daily, ingest PSP settlement files and bank statements, match, post adjustments, open ops tickets.</li><li><b>Risk check</b> before authorisation.</li></ul><p>Synchronous: checkout to payment service to PSP. Asynchronous: webhooks, ledger posting from events, payouts, reconciliation. Rejected: each service writing its own ledger rows, which spreads the invariant over many codebases.</p>",
+   "rubric": [
+    "tokenisation keeps card data off our servers",
+    "single ledger service owns posting",
+    "webhook receiver verifies and dedupes",
+    "outbox or log for downstream events",
+    "payout and reconciliation as batch jobs",
+    "names a rejected alternative"
+   ]
+  },
+  {
+   "title": "Deep dive: an exactly-once capture",
+   "prompt": "<p>Walk through a capture call end to end, including a crash at the worst moment. Show what is written in each local transaction.</p>",
+   "hints": [
+    "Pre-RPC, RPC, post-RPC.",
+    "What does recovery do with an attempt stuck in STARTED?"
+   ],
+   "reference": "<ol><li><b>Pre-RPC txn</b>: insert <code>payment_attempt(idem_key='cap-p7', state=STARTED, lease_until=now+30s)</code>. Duplicate key? If SUCCEEDED, return the stored response; if STARTED with a live lease, return 409 \"in progress\"; if the lease expired, take it over.</li><li><b>RPC</b>: call the PSP capture with <code>psp_idem_key='cap-p7'</code>, timeout 10 s (less than the lease).</li><li><b>Post-RPC txn</b>: set attempt SUCCEEDED with the response; payment AUTHORIZED to CAPTURED (version check); post the ledger transaction (idem_key 'cap-p7': psp_clearing +amount, merchant_payable -(amount-fee), fee_revenue -fee); outbox row 'payment.captured'.</li></ol><p><b>Crash after the RPC, before post-RPC</b>: the attempt stays STARTED. A recovery worker scans expired leases, retries the capture with the same PSP key (the PSP returns the same result) or queries the PSP, then runs post-RPC. The PSP's webhook may arrive first; it goes through the same state transition, guarded by the payment version and the ledger idem key, so whichever arrives second is a no-op. Result: the customer is charged once and the ledger records it once.</p>",
+   "rubric": [
+    "no DB transaction held during the PSP call",
+    "lease prevents concurrent execution",
+    "post-RPC writes state, ledger entries and outbox atomically",
+    "recovery of stuck STARTED attempts using the same PSP key",
+    "webhook and API path converge idempotently"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>List failure scenarios across PSP, our services, webhooks, payouts and data, and the response to each.</p>",
+   "hints": [
+    "PSP outage, partial PSP success, duplicate or missing webhooks.",
+    "What does reconciliation catch that nothing else does?"
+   ],
+   "reference": "<ul><li><b>PSP timeout</b>: retry with the same key, or query status; never a new key.</li><li><b>PSP outage</b>: circuit breaker; fail over to a second PSP for new payments only (an existing authorisation lives at the first PSP).</li><li><b>Missing webhook</b>: polling of pending payments older than N minutes; reconciliation as the backstop.</li><li><b>Duplicate or out-of-order webhook</b>: dedupe on event id; state machine rejects backwards transitions.</li><li><b>Ledger service down</b>: payment state commits with an outbox row; ledger posting is retried from the outbox with the ledger idem key, so no double posting.</li><li><b>Payout rejected by bank</b> (closed account): reversing entry moves money back to merchant_payable; notify seller.</li><li><b>Fee or FX difference</b> in settlement: reconciliation posts an adjusting entry.</li><li><b>Bug that posted wrong entries</b>: reversing transactions, never edits; trial balance and per-batch clearing-account checks alert.</li><li><b>Region failure</b>: payments DB with synchronous replication across zones; idempotency data never read from async replicas.</li></ul>",
+   "rubric": [
+    "retries with the same idempotency key",
+    "PSP outage handled with breaker or failover",
+    "missing webhook handled by polling or reconciliation",
+    "ledger posting retried idempotently from outbox",
+    "corrections by reversing entries",
+    "replication choice protects idempotency data"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why is the ledger append-only, with corrections as new reversing transactions instead of UPDATEs?",
+   "rubric": [
+    "history is audit evidence",
+    "balances at any past time are reproducible",
+    "concurrent readers and caches stay consistent",
+    "an UPDATE hides the error and when it was fixed",
+    "reversal is itself balanced"
+   ],
+   "model": "<p>An UPDATE destroys the evidence of what was believed and when; auditors, regulators and support need to see that a 50.00 capture was recorded, found wrong on Tuesday and reversed. Append-only also means the balance at any past moment is a replay up to that point, caches and downstream consumers never see a row change under them, and a reversal is itself a balanced transaction, so the trial balance stays zero throughout. It is the same reason databases and file systems log rather than overwrite when they need recoverability, taken further: the log is never truncated.</p>"
+  },
+  {
+   "q": "What breaks if the payment service generates a new idempotency key for each retry of a PSP call?",
+   "rubric": [
+    "each retry looks like a new charge to the PSP",
+    "a timeout after success causes a double charge",
+    "key must be generated once and persisted before the first call",
+    "same key across process restarts"
+   ],
+   "model": "<p>The PSP deduplicates by key. A new key on each retry means the PSP sees a new charge request, so a call that succeeded but timed out is charged again. The key must be created once per logical operation, written to the database before the first call (pre-RPC), and reused by every retry, including retries after a crash by another worker.</p>"
+  },
+  {
+   "q": "If every component is idempotent and correct, why do you still need reconciliation?",
+   "rubric": [
+    "external parties change or add records (fees, chargebacks, returns)",
+    "lost webhooks",
+    "bugs not yet known",
+    "bank and PSP are independent sources of truth",
+    "regulatory and audit requirement"
+   ],
+   "model": "<p>Idempotency prevents you from creating duplicates; it does not tell you about things that happened elsewhere. PSPs apply fees and chargebacks in their own books, banks return payouts, webhooks can be lost forever, and FX settles at rates you did not record. And there are always bugs you have not found. Reconciliation compares independent records, so it catches errors no single system can see, and auditors require it. It is the end-to-end check in the end-to-end argument: per-hop correctness is necessary but not sufficient.</p>"
+  },
+  {
+   "q": "When would you route payments to a second PSP, and what makes that harder than it sounds?",
+   "rubric": [
+    "PSP outage or regional acceptance rates or cost",
+    "authorisations and refunds must go to the original PSP",
+    "tokens are PSP-specific unless using network tokens or a vault",
+    "reconciliation per PSP",
+    "idempotency keys scoped per PSP"
+   ],
+   "model": "<p>Multiple PSPs give resilience to outages, better acceptance in some regions and pricing leverage. But a payment is bound to the PSP that authorised it: captures, refunds and disputes must go there. Card tokens are usually PSP-specific, so failover needs a vault you control or network tokens; idempotency and reconciliation must be per PSP; and fee structures differ. Route new payments only, keep a payment-to-PSP mapping, and reconcile each PSP separately.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Implement the core of the ledger service: a double-entry, append-only <code>Ledger</code> with idempotency keys and reconciliation.</p><ul><li><code>post(idemKey, pspRef, entries)</code>: amounts in minor units, debit positive, credit negative. If the key was used before: same pspRef and entries returns <code>REPLAYED</code> with the original txnId, anything else is <code>CONFLICT</code>. Fewer than 2 entries or a zero amount is <code>INVALID</code>; a non-zero sum is <code>UNBALANCED</code>. Rejected requests are <b>not</b> stored under their key (as Stripe does for validation failures), so a corrected retry may reuse it.</li><li><code>balance(account)</code> and <code>trialBalance()</code> (always 0 if you got it right).</li><li><code>reconcile(pspReport)</code>: for transactions that carry a pspRef, compare total debits with the PSP's settled amount and return sorted <code>AMOUNT_MISMATCH:ref</code>, <code>MISSING_IN_LEDGER:ref</code>, <code>MISSING_IN_PSP:ref</code>.</li></ul><p>Run with JDK 21: <code>java PaymentLedger.java</code>.</p>",
+  "filename": "PaymentLedger.java",
+  "run": "java PaymentLedger.java",
+  "starter": "import java.util.*;\n\npublic class PaymentLedger {\n    public static void main(String[] args) {\n        int failed = 0;\n        Ledger l = new Ledger();\n\n        // invalid shapes are rejected and NOT remembered under the key\n        failed += check(\"empty entries\", l.post(\"k0\", null, List.of()).status().equals(\"INVALID\"));\n        failed += check(\"single entry\", l.post(\"k0\", null, List.of(e(\"cash\", 100))).status().equals(\"INVALID\"));\n        failed += check(\"zero-amount entry\", l.post(\"k0\", null, List.of(e(\"a\", 0), e(\"b\", 0))).status().equals(\"INVALID\"));\n        failed += check(\"unbalanced\", l.post(\"k1\", \"p1\", List.of(e(\"psp_clearing\", 10_000), e(\"merchant_payable\", -9_000))).status().equals(\"UNBALANCED\"));\n        failed += check(\"rejected posts move no money\", l.balance(\"psp_clearing\") == 0 && l.balance(\"merchant_payable\") == 0);\n\n        // a card payment of 100.00 with a 3.00 fee: debits positive, credits negative, sum zero\n        List<Entry> pay = List.of(e(\"psp_clearing\", 10_000), e(\"merchant_payable\", -9_700), e(\"fee_revenue\", -300));\n        Result r1 = l.post(\"k1\", \"p1\", pay); // same key as the failed unbalanced attempt: allowed\n        failed += check(\"posted after a rejected try with the same key\", r1.status().equals(\"POSTED\"));\n        failed += check(\"balances\", l.balance(\"psp_clearing\") == 10_000 && l.balance(\"merchant_payable\") == -9_700 && l.balance(\"fee_revenue\") == -300);\n\n        // retries\n        Result r2 = l.post(\"k1\", \"p1\", pay);\n        failed += check(\"replay returns the same transaction\", r2.status().equals(\"REPLAYED\") && r2.txnId().equals(r1.txnId()));\n        failed += check(\"replay moves no money\", l.balance(\"psp_clearing\") == 10_000);\n        failed += check(\"same key, different amount -> CONFLICT\", l.post(\"k1\", \"p1\", List.of(e(\"psp_clearing\", 5), e(\"x\", -5))).status().equals(\"CONFLICT\"));\n        failed += check(\"same key, different psp ref -> CONFLICT\", l.post(\"k1\", \"p999\", pay).status().equals(\"CONFLICT\"));\n        failed += check(\"unknown account has zero balance\", l.balance(\"nobody\") == 0);\n\n        // a partial refund of 20.00 is a NEW transaction (the ledger is append-only)\n        Result ref = l.post(\"k2\", null, List.of(e(\"merchant_payable\", 2_000), e(\"psp_clearing\", -2_000)));\n        failed += check(\"refund posted with new id\", ref.status().equals(\"POSTED\") && !ref.txnId().equals(r1.txnId()));\n        failed += check(\"balances after refund\", l.balance(\"psp_clearing\") == 8_000 && l.balance(\"merchant_payable\") == -7_700);\n        failed += check(\"same account twice in one transaction nets out\", l.post(\"k3\", null, List.of(e(\"a\", 50), e(\"a\", 25), e(\"b\", -75))).status().equals(\"POSTED\") && l.balance(\"a\") == 75);\n        failed += check(\"trial balance is zero\", l.trialBalance() == 0);\n\n        // reconciliation against the PSP settlement report (pspRef -> amount settled)\n        Ledger rec = new Ledger();\n        rec.post(\"a\", \"p1\", List.of(e(\"psp_clearing\", 1_000), e(\"merchant_payable\", -1_000)));\n        rec.post(\"b\", \"p2\", List.of(e(\"psp_clearing\", 2_000), e(\"merchant_payable\", -2_000)));\n        rec.post(\"c\", \"p3\", List.of(e(\"psp_clearing\", 3_000), e(\"merchant_payable\", -2_900), e(\"fee_revenue\", -100)));\n        rec.post(\"d\", null, List.of(e(\"ops\", 7), e(\"cash\", -7))); // internal, no PSP ref: ignored\n        Map<String, Long> report = new HashMap<>();\n        report.put(\"p1\", 1_000L);   // matches\n        report.put(\"p3\", 2_900L);   // PSP says 29.00, ledger says 30.00\n        report.put(\"p9\", 500L);     // PSP settled something we never recorded\n        failed += check(\"reconcile finds all three kinds\", rec.reconcile(report).equals(\n                List.of(\"AMOUNT_MISMATCH:p3\", \"MISSING_IN_LEDGER:p9\", \"MISSING_IN_PSP:p2\")));\n        failed += check(\"reconcile clean\", rec.reconcile(Map.of(\"p1\", 1_000L, \"p2\", 2_000L, \"p3\", 3_000L)).isEmpty());\n        failed += check(\"reconcile empty ledger vs empty report\", new Ledger().reconcile(Map.of()).isEmpty());\n\n        // large: 20,000 payments, every one retried, then reconciled\n        Ledger big = new Ledger();\n        Map<String, Long> settled = new HashMap<>();\n        int posted = 0, replayed = 0;\n        for (int i = 0; i < 20_000; i++) {\n            long amt = 100 + (i % 977);\n            long fee = amt * 3 / 100;\n            List<Entry> en = List.of(e(\"psp_clearing\", amt), e(\"merchant_payable\", -(amt - fee)), e(\"fee_revenue\", -fee));\n            if (big.post(\"key\" + i, \"ref\" + i, en).status().equals(\"POSTED\")) posted++;\n            if (big.post(\"key\" + i, \"ref\" + i, en).status().equals(\"REPLAYED\")) replayed++;\n            if (i != 4_242) settled.put(\"ref\" + i, amt);\n        }\n        failed += check(\"large: 20,000 posted, 20,000 replayed\", posted == 20_000 && replayed == 20_000);\n        failed += check(\"large: trial balance zero\", big.trialBalance() == 0);\n        failed += check(\"large: one missing settlement found\", big.reconcile(settled).equals(List.of(\"MISSING_IN_PSP:ref4242\")));\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static Entry e(String account, long amount) { return new Entry(account, amount); }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    /** One leg of a transaction. Amount in minor units (cents): positive = debit, negative = credit. */\n    record Entry(String account, long amount) {}\n\n    /** status: POSTED, REPLAYED, CONFLICT, UNBALANCED or INVALID; txnId set for POSTED and REPLAYED. */\n    record Result(String status, String txnId) {}\n\n    /**\n     * Append-only double-entry ledger with idempotency keys.\n     * Balances are a materialised view of the journal; nothing is ever updated in place.\n     */\n    static final class Ledger {\n        /** Rules, in order:\n         *  1. key seen before: same pspRef and same entries -> REPLAYED with the original txnId; else CONFLICT.\n         *  2. fewer than 2 entries or any zero amount -> INVALID; amounts not summing to 0 -> UNBALANCED.\n         *     Rejected requests are NOT stored under the key, so a corrected retry may reuse it.\n         *  3. otherwise append, remember the key, update balances -> POSTED with a new txnId. */\n        Result post(String idemKey, String pspRef, List<Entry> entries) {\n            return new Result(\"TODO\", null);\n        }\n\n        long balance(String account) { return -1; /* TODO */ }\n\n        /** Sum of every account balance. */\n        long trialBalance() { return -1; /* TODO */ }\n\n        /** For transactions with a pspRef, compare total debits with the PSP report.\n         *  Return sorted strings: AMOUNT_MISMATCH:ref, MISSING_IN_LEDGER:ref, MISSING_IN_PSP:ref. */\n        List<String> reconcile(Map<String, Long> pspReport) {\n            return List.of(\"TODO\");\n        }\n    }\n}\n",
+  "solution": "import java.util.*;\n\npublic class PaymentLedger {\n    public static void main(String[] args) {\n        int failed = 0;\n        Ledger l = new Ledger();\n\n        // invalid shapes are rejected and NOT remembered under the key\n        failed += check(\"empty entries\", l.post(\"k0\", null, List.of()).status().equals(\"INVALID\"));\n        failed += check(\"single entry\", l.post(\"k0\", null, List.of(e(\"cash\", 100))).status().equals(\"INVALID\"));\n        failed += check(\"zero-amount entry\", l.post(\"k0\", null, List.of(e(\"a\", 0), e(\"b\", 0))).status().equals(\"INVALID\"));\n        failed += check(\"unbalanced\", l.post(\"k1\", \"p1\", List.of(e(\"psp_clearing\", 10_000), e(\"merchant_payable\", -9_000))).status().equals(\"UNBALANCED\"));\n        failed += check(\"rejected posts move no money\", l.balance(\"psp_clearing\") == 0 && l.balance(\"merchant_payable\") == 0);\n\n        // a card payment of 100.00 with a 3.00 fee: debits positive, credits negative, sum zero\n        List<Entry> pay = List.of(e(\"psp_clearing\", 10_000), e(\"merchant_payable\", -9_700), e(\"fee_revenue\", -300));\n        Result r1 = l.post(\"k1\", \"p1\", pay); // same key as the failed unbalanced attempt: allowed\n        failed += check(\"posted after a rejected try with the same key\", r1.status().equals(\"POSTED\"));\n        failed += check(\"balances\", l.balance(\"psp_clearing\") == 10_000 && l.balance(\"merchant_payable\") == -9_700 && l.balance(\"fee_revenue\") == -300);\n\n        // retries\n        Result r2 = l.post(\"k1\", \"p1\", pay);\n        failed += check(\"replay returns the same transaction\", r2.status().equals(\"REPLAYED\") && r2.txnId().equals(r1.txnId()));\n        failed += check(\"replay moves no money\", l.balance(\"psp_clearing\") == 10_000);\n        failed += check(\"same key, different amount -> CONFLICT\", l.post(\"k1\", \"p1\", List.of(e(\"psp_clearing\", 5), e(\"x\", -5))).status().equals(\"CONFLICT\"));\n        failed += check(\"same key, different psp ref -> CONFLICT\", l.post(\"k1\", \"p999\", pay).status().equals(\"CONFLICT\"));\n        failed += check(\"unknown account has zero balance\", l.balance(\"nobody\") == 0);\n\n        // a partial refund of 20.00 is a NEW transaction (the ledger is append-only)\n        Result ref = l.post(\"k2\", null, List.of(e(\"merchant_payable\", 2_000), e(\"psp_clearing\", -2_000)));\n        failed += check(\"refund posted with new id\", ref.status().equals(\"POSTED\") && !ref.txnId().equals(r1.txnId()));\n        failed += check(\"balances after refund\", l.balance(\"psp_clearing\") == 8_000 && l.balance(\"merchant_payable\") == -7_700);\n        failed += check(\"same account twice in one transaction nets out\", l.post(\"k3\", null, List.of(e(\"a\", 50), e(\"a\", 25), e(\"b\", -75))).status().equals(\"POSTED\") && l.balance(\"a\") == 75);\n        failed += check(\"trial balance is zero\", l.trialBalance() == 0);\n\n        // reconciliation against the PSP settlement report (pspRef -> amount settled)\n        Ledger rec = new Ledger();\n        rec.post(\"a\", \"p1\", List.of(e(\"psp_clearing\", 1_000), e(\"merchant_payable\", -1_000)));\n        rec.post(\"b\", \"p2\", List.of(e(\"psp_clearing\", 2_000), e(\"merchant_payable\", -2_000)));\n        rec.post(\"c\", \"p3\", List.of(e(\"psp_clearing\", 3_000), e(\"merchant_payable\", -2_900), e(\"fee_revenue\", -100)));\n        rec.post(\"d\", null, List.of(e(\"ops\", 7), e(\"cash\", -7))); // internal, no PSP ref: ignored\n        Map<String, Long> report = new HashMap<>();\n        report.put(\"p1\", 1_000L);   // matches\n        report.put(\"p3\", 2_900L);   // PSP says 29.00, ledger says 30.00\n        report.put(\"p9\", 500L);     // PSP settled something we never recorded\n        failed += check(\"reconcile finds all three kinds\", rec.reconcile(report).equals(\n                List.of(\"AMOUNT_MISMATCH:p3\", \"MISSING_IN_LEDGER:p9\", \"MISSING_IN_PSP:p2\")));\n        failed += check(\"reconcile clean\", rec.reconcile(Map.of(\"p1\", 1_000L, \"p2\", 2_000L, \"p3\", 3_000L)).isEmpty());\n        failed += check(\"reconcile empty ledger vs empty report\", new Ledger().reconcile(Map.of()).isEmpty());\n\n        // large: 20,000 payments, every one retried, then reconciled\n        Ledger big = new Ledger();\n        Map<String, Long> settled = new HashMap<>();\n        int posted = 0, replayed = 0;\n        for (int i = 0; i < 20_000; i++) {\n            long amt = 100 + (i % 977);\n            long fee = amt * 3 / 100;\n            List<Entry> en = List.of(e(\"psp_clearing\", amt), e(\"merchant_payable\", -(amt - fee)), e(\"fee_revenue\", -fee));\n            if (big.post(\"key\" + i, \"ref\" + i, en).status().equals(\"POSTED\")) posted++;\n            if (big.post(\"key\" + i, \"ref\" + i, en).status().equals(\"REPLAYED\")) replayed++;\n            if (i != 4_242) settled.put(\"ref\" + i, amt);\n        }\n        failed += check(\"large: 20,000 posted, 20,000 replayed\", posted == 20_000 && replayed == 20_000);\n        failed += check(\"large: trial balance zero\", big.trialBalance() == 0);\n        failed += check(\"large: one missing settlement found\", big.reconcile(settled).equals(List.of(\"MISSING_IN_PSP:ref4242\")));\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static Entry e(String account, long amount) { return new Entry(account, amount); }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    /** One leg of a transaction. Amount in minor units (cents): positive = debit, negative = credit. */\n    record Entry(String account, long amount) {}\n\n    /** status: POSTED, REPLAYED, CONFLICT, UNBALANCED or INVALID; txnId set for POSTED and REPLAYED. */\n    record Result(String status, String txnId) {}\n\n    /**\n     * Append-only double-entry ledger with idempotency keys.\n     * Balances are a materialised view of the journal; nothing is ever updated in place.\n     */\n    static final class Ledger {\n        private record Txn(String id, String key, String pspRef, List<Entry> entries) {}\n\n        private final List<Txn> journal = new ArrayList<>();\n        private final Map<String, Txn> byKey = new HashMap<>();\n        private final Map<String, Long> balances = new HashMap<>();\n\n        Result post(String idemKey, String pspRef, List<Entry> entries) {\n            Txn prev = byKey.get(idemKey);\n            if (prev != null) {\n                boolean same = prev.entries().equals(entries) && Objects.equals(prev.pspRef(), pspRef);\n                return same ? new Result(\"REPLAYED\", prev.id()) : new Result(\"CONFLICT\", null);\n            }\n            // Validation failures are not stored under the key (like Stripe v1): the client may fix and retry.\n            if (entries.size() < 2) return new Result(\"INVALID\", null);\n            long sum = 0;\n            for (Entry en : entries) {\n                if (en.amount() == 0) return new Result(\"INVALID\", null);\n                sum += en.amount();\n            }\n            if (sum != 0) return new Result(\"UNBALANCED\", null);\n\n            // In a database these three writes are one transaction: journal rows, key row, balance rows.\n            Txn t = new Txn(\"txn-\" + (journal.size() + 1), idemKey, pspRef, List.copyOf(entries));\n            journal.add(t);\n            byKey.put(idemKey, t);\n            for (Entry en : entries) balances.merge(en.account(), en.amount(), Long::sum);\n            return new Result(\"POSTED\", t.id());\n        }\n\n        long balance(String account) { return balances.getOrDefault(account, 0L); }\n\n        /** Sum of every account balance. Double entry guarantees 0. */\n        long trialBalance() {\n            long s = 0;\n            for (long b : balances.values()) s += b;\n            return s;\n        }\n\n        /** Compare transactions carrying a PSP reference with the PSP's settlement report.\n         *  The ledger amount of a transaction is its total debits. Output is sorted. */\n        List<String> reconcile(Map<String, Long> pspReport) {\n            Map<String, Long> ours = new HashMap<>();\n            for (Txn t : journal) {\n                if (t.pspRef() == null) continue;\n                long debits = 0;\n                for (Entry en : t.entries()) if (en.amount() > 0) debits += en.amount();\n                ours.merge(t.pspRef(), debits, Long::sum);\n            }\n            List<String> out = new ArrayList<>();\n            for (var e : ours.entrySet()) {\n                Long theirs = pspReport.get(e.getKey());\n                if (theirs == null) out.add(\"MISSING_IN_PSP:\" + e.getKey());\n                else if (theirs.longValue() != e.getValue()) out.add(\"AMOUNT_MISMATCH:\" + e.getKey());\n            }\n            for (String ref : pspReport.keySet()) if (!ours.containsKey(ref)) out.add(\"MISSING_IN_LEDGER:\" + ref);\n            Collections.sort(out);\n            return out;\n        }\n    }\n}\n",
+  "rubric": [
+   "rejects transactions whose entries do not sum to zero",
+   "replay returns the original txnId and moves no money",
+   "conflict on same key with different payload",
+   "does not store rejected requests under the key",
+   "refunds are new transactions",
+   "reconciliation reports all three discrepancy kinds sorted",
+   "trial balance stays zero in the large case"
+  ]
+ },
+ "test": [
+  {
+   "q": "What does a timeout from the PSP tell you about the charge?",
+   "options": [
+    "It failed",
+    "It succeeded",
+    "Nothing: it may or may not have happened",
+    "It will be retried by the PSP"
+   ],
+   "answer": 2,
+   "why": "The request or the response may have been lost; only a retry with the same key or a status query can tell you."
+  },
+  {
+   "q": "In the debit-positive convention, which transaction is valid?",
+   "options": [
+    "psp_clearing +5000, merchant_payable -4800",
+    "psp_clearing +5000",
+    "psp_clearing -5000, merchant_payable -5000",
+    "psp_clearing +5000, merchant_payable -4850, fee_revenue -150"
+   ],
+   "answer": 3,
+   "why": "Only the three-leg one sums to zero (5000 - 4850 - 150). +5000/-4800 is off by 200, a lone leg cannot balance, and two credits sum to -10000."
+  },
+  {
+   "q": "A capture was recorded at 60.00 but should have been 50.00. How do you fix the ledger?",
+   "options": [
+    "Post a new transaction reversing 10.00 (or reversing all 60.00 and posting 50.00)",
+    "UPDATE the entry to 50.00",
+    "Delete the transaction and post a new one",
+    "Change the cached balance only"
+   ],
+   "answer": 0,
+   "why": "Entries are immutable; corrections are new balanced transactions so the history shows the error and the fix."
+  },
+  {
+   "q": "Which are reasons the payment service must not read idempotency keys from an asynchronous read replica?",
+   "options": [
+    "Replica lag may hide a key just written, so a retry executes again",
+    "Replicas cannot store unique indexes",
+    "A double charge can result",
+    "Replicas are always slower than the primary"
+   ],
+   "answer": [
+    0,
+    2
+   ],
+   "why": "Lag means the key may be missing on the replica, the retry looks new, and the card is charged again. Replicas do have indexes, and speed is not the issue."
+  },
+  {
+   "q": "Webhooks from a PSP are delivered...",
+   "options": [
+    "exactly once, in order",
+    "at least once, possibly out of order, so handlers dedupe and validate transitions",
+    "at most once, so you must poll instead",
+    "only for failed payments"
+   ],
+   "answer": 1,
+   "why": "PSPs retry until they get a 2xx and give no ordering guarantee, so idempotent, state-machine-guarded handlers are required."
+  },
+  {
+   "q": "Why do browsers send card details directly to the PSP and your backend sees only a token?",
+   "options": [
+    "Tokens are smaller",
+    "The PSP charges less",
+    "Tokens never expire",
+    "It keeps raw card data off your systems, shrinking PCI DSS scope"
+   ],
+   "answer": 3,
+   "why": "Handling raw card numbers brings your servers into PCI DSS scope with heavy controls; tokenisation keeps them out."
+  },
+  {
+   "q": "10 million payments/day, about 7 ledger entries each. Roughly how many entries per second on average?",
+   "options": [
+    "about 80",
+    "about 8,100",
+    "about 810",
+    "about 81,000"
+   ],
+   "answer": 2,
+   "why": "70,000,000 / 86,400 = about 810 per second."
+  },
+  {
+   "q": "In the pre-RPC / RPC / post-RPC split, where must the PSP network call happen?",
+   "options": [
+    "Between the two local transactions, with no database transaction open",
+    "Inside the pre-RPC database transaction",
+    "Inside the post-RPC transaction",
+    "In a distributed transaction with the PSP"
+   ],
+   "answer": 0,
+   "why": "Holding a DB transaction over a network call holds locks for seconds and still is not atomic with the remote side; PSPs do not take part in two-phase commit."
+  },
+  {
+   "q": "The PSP settlement file contains p9 at 5.00 and your ledger has no p9. What is the most likely class of cause?",
+   "options": [
+    "A bug in the trial balance",
+    "A captured payment whose webhook and API response were both lost, or a PSP-side adjustment",
+    "A duplicate idempotency key",
+    "Clock skew"
+   ],
+   "answer": 1,
+   "why": "'Only in PSP' means money moved that we never recorded: typically a missed event or an adjustment made by the PSP. Reconciliation turns it into an adjusting entry after investigation."
+  }
+ ],
+ "recall": [
+  {
+   "q": "What does an idempotency key identify?",
+   "a": "<p>One logical operation; created once, persisted before the first call, reused on every retry.</p>"
+  },
+  {
+   "q": "Stripe v1 idempotency: what is saved and for how long?",
+   "a": "<p>The status and body of the first execution (including 500s); parameters are compared on retry; keys are removed after at least 24 hours.</p>"
+  },
+  {
+   "q": "The double-entry invariant?",
+   "a": "<p>Every transaction's entries sum to zero (debits = credits), so the trial balance is always zero.</p>"
+  },
+  {
+   "q": "How do you fix a wrong ledger entry?",
+   "a": "<p>Append a reversing (or adjusting) transaction; never update or delete.</p>"
+  },
+  {
+   "q": "The three phases in Airbnb's Orpheus?",
+   "a": "<p>Pre-RPC (record request), RPC (network call only), post-RPC (record result); no network inside DB transactions.</p>"
+  },
+  {
+   "q": "How are 'exactly-once' effects achieved in practice?",
+   "a": "<p>At-least-once delivery plus idempotent processing (keys, dedupe tables, state-machine guards).</p>"
+  },
+  {
+   "q": "What three sources does three-way reconciliation compare?",
+   "a": "<p>Your ledger, the PSP's settlement report, and the bank statement.</p>"
+  },
+  {
+   "q": "Why integers in minor units for money?",
+   "a": "<p>Floating point cannot represent most decimal fractions exactly, so sums drift; integers are exact.</p>"
+  }
+ ]
+}

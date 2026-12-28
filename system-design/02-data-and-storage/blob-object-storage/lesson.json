@@ -1,0 +1,528 @@
+{
+ "id": "sd-blob-object-storage-v1",
+ "title": "Blob and object storage: how S3-style systems keep exabytes safe",
+ "kind": "system-design",
+ "level": "medium",
+ "category": "02-data-and-storage",
+ "minutes": 60,
+ "learner": "cloud engineer on a MapR team, strong in distributed file systems and storage internals, codes Java; angle: contrast a POSIX/HDFS-style namespace with an S3-style object store and go deep on metadata/data split, erasure coding and multipart upload",
+ "why": "<p>Photos, backups, logs, ML datasets and video are written once and read many times, and there are hundreds of billions of them. A POSIX file system with one metadata server cannot hold that many inodes, and full replication of exabytes triples a very large hardware bill.</p><p>Object storage answers three questions differently: <b>where do names live</b> (a sharded metadata service, separate from the bytes), <b>how do bytes survive disk, node and zone loss cheaply</b> (erasure coding instead of 3 copies), and <b>how does a 5 TB upload survive a flaky network</b> (multipart upload). Each answer trades away something a file system gives you.</p>",
+ "analogy": "<p>Valet parking. You hand over your car and get a ticket (the key). A board in the office records which bay holds which ticket (metadata). The cars sit in a huge lot (storage nodes). The board and the lot scale separately, and the valet never edits a car in place: you get back exactly what you handed over.</p><p>Where it breaks: a valet parks each car whole in one bay. An object store cuts the object into shards plus parity shards and spreads them over many bays, racks and buildings, so no single bay holds the whole car, and losing a few bays loses nothing.</p>",
+ "steps": [
+  {
+   "title": "Why not one giant file system?",
+   "body": "<p>You know HDFS: one NameNode keeps the whole namespace in RAM, roughly 150 bytes per file or block object. Scale that to 200 billion objects and the arithmetic is <code>2 × 10<sup>11</sup> × 150 B ≈ 30 TB</code> of heap on one machine. POSIX also promises things that are expensive across machines: atomic directory rename, in-place writes, byte-range locks, hard links.</p><p>An object store drops those promises. Its model is small and flat:</p><ul><li><b>Bucket + key → immutable bytes + metadata.</b> The key <code>photos/2026/a.jpg</code> is one string; the <code>/</code> is just a character, and \"folders\" are prefixes that LIST pretends are directories.</li><li><b>Whole-object operations:</b> PUT, GET (with byte ranges), HEAD, DELETE, LIST by prefix. To change an object you write a new one (or a new version).</li><li><b>HTTP API</b>, so any client and any CDN can speak it.</li></ul><p>Predict before reading on: which hard problem does immutability remove, and which does it leave?</p>",
+   "check": {
+    "q": "You must store 200 billion photos. Which statements are true?",
+    "options": [
+     "A single in-memory metadata server at about 150 bytes per object would need on the order of 30 TB of RAM",
+     "Immutable objects mean replicas, shards and caches never have to reconcile a partial in-place overwrite",
+     "Renaming the prefix photos/2026/ to archive/2026/ in an S3-style store is one atomic, constant-time operation",
+     "A range GET can read bytes 1,000,000 to 1,999,999 of an object without fetching the rest",
+     "Appending 1 KB to a 5 GB object rewrites only the last block in place, as on ext4"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "2 × 10^11 × 150 B is 3 × 10^13 B, about 30 TB, far beyond one heap, so metadata must be sharded. Immutability means a stored object never changes under a reader, so there is no torn overwrite to reconcile. Range GETs are standard and are how parallel downloads work. A prefix \"rename\" is really a copy plus delete of every object under it, which is neither atomic nor O(1). There is no in-place append on an S3 Standard object; you write a new object (or use multipart copy to build one)."
+   }
+  },
+  {
+   "title": "Split metadata from data, and commit the pointer last",
+   "body": "<p>Three tiers, each scaled on its own:</p><ul><li><b>Front-ends</b>: stateless HTTP servers that authenticate, rate-limit and stream bytes.</li><li><b>Metadata (index) service</b>: a sharded, replicated key-value store mapping <code>(bucket, key, version)</code> to size, checksum, ETag and the <b>manifest</b>: where the object's shards live.</li><li><b>Storage nodes</b>: disks full of shards, usually packed into large append-only extent files so a small object does not cost an inode.</li></ul><p>The write order is the important part. The front-end writes all shards durably first and only then commits the metadata row. The commit is the single atomic step that makes the object visible. If the front-end crashes in between, readers still see the old version (or 404), and the shards it wrote are orphans that a background garbage collector later reclaims by comparing storage against the index.</p><p>This is the same idea as a file system writing data blocks before the inode update (ext4 ordered mode), or a database writing the WAL before acknowledging.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n participant C as Client\n participant F as Front-end\n participant S as Storage nodes\n participant M as Metadata service\n C->>F: PUT bucket/key (stream)\n F->>F: split into stripes, encode parity\n F->>S: write k+m shards to different racks or zones\n S-->>F: durable acks\n F->>M: commit row (key, version, size, checksum, manifest)\n M-->>F: committed\n F-->>C: 200 OK + ETag\n Note over F,M: crash before commit = old version still visible, new shards are orphans for GC"
+   },
+   "check": {
+    "q": "A PUT crashes after every shard is durably written but before the metadata commit. Which statements are true?",
+    "options": [
+     "Readers now see the new object, because its bytes are durable",
+     "Readers still see the previous version of the key, or 404 if there was none",
+     "The written shards are orphans that a background collector must find and reclaim",
+     "The client already received 200 OK, so it will not retry",
+     "Committing the metadata row before writing the shards would be the safer order"
+    ],
+    "answer": [
+     1,
+     2
+    ],
+    "why": "Visibility comes only from the metadata commit, so the old version (or 404) is still what readers get. Nothing points at the new shards, so garbage collection must reclaim them. The client is acknowledged only after the commit, so it never saw 200 OK and will retry. Committing first would publish a pointer to bytes that may not exist yet, so a reader could get a broken object: that order is the unsafe one."
+   }
+  },
+  {
+   "title": "Durability: replication versus erasure coding",
+   "body": "<p><b>Replication (3 copies)</b>: 200% overhead, survives any 2 lost copies, and repair is a plain copy from one survivor. Reads hit one disk. Simple, fast, expensive.</p><p><b>Erasure coding RS(k, m)</b>: split a stripe into k data shards and compute m parity shards. <i>Any</i> k of the k+m shards rebuild the stripe. RS(10,4) stores 1.4 bytes per byte (40% overhead) and survives any 4 losses. The cost moves elsewhere:</p><ul><li><b>Repair traffic</b>: rebuilding one lost shard reads k shards over the network (10× the lost bytes).</li><li><b>Small objects</b>: a 4 KB object cut 10 ways gives 400-byte shards and 14 I/Os. Systems pack small objects into big extents first and code the extent.</li><li><b>Tail latency</b>: a read needs k nodes to answer; one slow node slows the read, unless you read k+1 and use the first k.</li></ul><p>The simplest erasure code is one XOR parity shard (k, 1), as in RAID-5. Step through it below; Reed-Solomon generalises the same idea to m parities using arithmetic in a finite field.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       9,
+       4,
+       7,
+       "?"
+      ],
+      "hot": [
+       0,
+       1,
+       2
+      ],
+      "pointers": {
+       "D0": 0,
+       "D1": 1,
+       "D2": 2,
+       "P": 3
+      },
+      "state": "k = 3 data shards (one byte each for clarity)",
+      "note": "Parity is the XOR of all data shards."
+     },
+     {
+      "cells": [
+       9,
+       4,
+       7,
+       10
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "D0": 0,
+       "D1": 1,
+       "D2": 2,
+       "P": 3
+      },
+      "state": "P = 9 ^ 4 ^ 7\n  = 13 ^ 7 = 10",
+      "note": "Store all four shards on four different racks."
+     },
+     {
+      "cells": [
+       9,
+       "lost",
+       7,
+       10
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "D0": 0,
+       "D1": 1,
+       "D2": 2,
+       "P": 3
+      },
+      "state": "rack holding D1 burns down",
+      "note": "Any 3 of the 4 shards are enough to rebuild."
+     },
+     {
+      "cells": [
+       9,
+       4,
+       7,
+       10
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "D0": 0,
+       "D1": 1,
+       "D2": 2,
+       "P": 3
+      },
+      "state": "D1 = D0 ^ D2 ^ P\n   = 9 ^ 7 ^ 10 = 14 ^ 10 = 4",
+      "note": "XOR of every survivor gives back the lost shard. Note the repair read 3 shards to rebuild 1."
+     }
+    ]
+   },
+   "check": {
+    "q": "Compare 3-way replication with RS(10,4) for 1 PB of user data. Which statements are true?",
+    "options": [
+     "Replication stores 3 PB of raw bytes; RS(10,4) stores 1.4 PB",
+     "RS(10,4) survives any 4 lost shards of a stripe; replication survives any 2 lost copies",
+     "Rebuilding one lost RS(10,4) shard reads about 10 shards' worth of data",
+     "RS(10,4) is the better fit for millions of hot 4 KB objects read at random",
+     "RS(10,4) needs all 14 shards online to serve a read"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "Overhead is (k+m)/k = 14/10 = 1.4 versus 3. Any k shards rebuild a stripe, so 4 may be lost; 3 copies tolerate 2 losses. Repair must read k = 10 shards, which is the main hidden cost. Tiny hot objects suffer from erasure coding (tiny shards, 10+ I/Os per read, slow tails), so they are replicated or packed first. A read needs only any 10 of the 14 shards."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<ul><li><b>Amazon S3.</b> Public talks describe front-ends, a sharded index (metadata) subsystem and a storage fleet that uses erasure coding; the exact k and m are not published. Storage nodes run <b>ShardStore</b>, a key-value store written in Rust and built around an LSM tree, described in a 2021 SOSP paper on validating it with lightweight formal methods. Since December 2020 S3 gives strong read-after-write consistency for PUT, DELETE and LIST; AWS has said it extended its metadata cache with a coherence mechanism, but the full design is not public. It is designed for 11 nines of annual object durability. Limits: up to 10,000 parts per multipart upload, parts at least 5 MiB except the last, and objects up to 50 TB since December 2025 (5 TB before).</li><li><b>Facebook Haystack and f4.</b> Haystack packs many photos into large volume files and keeps the small per-photo index in RAM, so a read is about one disk seek instead of several inode and directory lookups. Older, warm BLOBs move to <b>f4</b>, which uses RS(10,4) inside a data center plus an XOR copy across regions, for an effective replication factor of about 2.1 versus about 3.6 for Haystack.</li><li><b>Azure Storage.</b> Uses <b>Local Reconstruction Codes</b> LRC(12,2,2): 12 data fragments in two groups of 6, one local parity per group, plus 2 global parities. A single lost fragment, the common case, is rebuilt from 6 fragments instead of 12, at about 1.33× overhead.</li><li><b>Ceph (RADOS Gateway).</b> Placement is computed, not looked up: the <b>CRUSH</b> algorithm maps an object to storage daemons using the cluster map and failure-domain rules. Pools are either replicated or erasure-coded with a chosen k/m profile.</li><li><b>HDFS 3 erasure coding</b>: striped layout, default policy RS-6-3 with 1 MB cells, 1.5× overhead instead of 3×.</li><li><b>MapR-FS</b> (public docs): data lives in containers replicated across nodes (3 copies by default), with the CLDB tracking container locations, a directory approach rather than computed placement.</li></ul>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n subgraph LRC[\"Azure LRC(12,2,2)\"]\n  G1[\"x0..x5\"] --> PX[\"local parity px\"]\n  G2[\"y0..y5\"] --> PY[\"local parity py\"]\n  G1 --> GP[\"global parities p1, p2\"]\n  G2 --> GP\n end\n L1[\"lose x3\"] -.-> R1[\"rebuild from x0..x5 minus x3 plus px: 6 reads, not 12\"]"
+   },
+   "check": {
+    "q": "Facebook moved photos that were a few months old from Haystack to f4. What was the main reason?",
+    "options": [
+     "f4 serves reads with lower latency than Haystack",
+     "Warm data is read rarely, so erasure coding's lower storage overhead outweighs its costlier reconstruction",
+     "Haystack could not physically store more than a few billion photos",
+     "f4 stopped keeping data in more than one region, which saved most of the space",
+     "Erasure coding removes the need for a per-photo index"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "Request rates fall sharply as photos age, so the extra repair and degraded-read cost of RS(10,4) is paid rarely while the space saving (about 2.1 versus 3.6 effective copies) is paid on every byte. f4 is not the faster tier. Haystack's limit was cost, not capacity. f4 still protects across regions with an XOR scheme, and it still needs an index to find each BLOB. Only one option is correct here."
+   }
+  },
+  {
+   "title": "Multipart upload: large objects over unreliable networks",
+   "body": "<p>One 5 TB PUT on a single 1 Gbit/s stream takes about 11 hours (5 × 8 × 10<sup>12</sup> bits ÷ 10<sup>9</sup> bit/s = 40,000 s), and one dropped connection restarts it from zero. Multipart upload fixes both:</p><ol><li><b>Initiate</b> → server returns an <code>uploadId</code>.</li><li><b>UploadPart</b>(uploadId, partNumber 1..10,000, bytes) → part ETag. Parts go in parallel and in any order; a failed part is retried alone; re-uploading a part number replaces it.</li><li><b>Complete</b>(uploadId, list of (partNumber, ETag) in ascending order). The server checks every ETag, checks that every part except the last is at least 5 MiB, and atomically commits one object whose manifest points at the parts. Unlisted parts are discarded.</li><li><b>Abort</b>, or a lifecycle rule that aborts stale uploads, frees the parts. Until then, parts of an abandoned upload are stored and billed.</li></ol><p>The final ETag of a multipart object is not the MD5 of the whole object. The widely observed format is the MD5 of the concatenated binary part MD5s, plus <code>-N</code>; AWS documents it only as \"not an MD5 digest\", so treat it as opaque and use S3's additional checksums (CRC32C, SHA-256 and others) for end-to-end integrity.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n participant C as Client\n participant S as Object store\n C->>S: CreateMultipartUpload(bucket, key)\n S-->>C: uploadId\n par parallel parts\n  C->>S: UploadPart(1, 100 MiB)\n  S-->>C: ETag1\n and\n  C->>S: UploadPart(2, 100 MiB)\n  S-->>C: ETag2\n and\n  C->>S: UploadPart(3, 37 MiB)\n  S-->>C: ETag3\n end\n C->>S: Complete([1,ETag1],[2,ETag2],[3,ETag3])\n S->>S: verify order, ETags, sizes; commit one manifest\n S-->>C: 200 OK, ETag = md5(md5_1|md5_2|md5_3)-3"
+   },
+   "check": {
+    "q": "A client uploads a 100 GiB backup in 100 MiB parts with 16 parallel streams. Which statements are true?",
+    "options": [
+     "It needs 1,024 parts, well under the 10,000-part limit",
+     "If part 517 fails, only part 517 has to be sent again",
+     "The final ETag equals the MD5 of the whole 100 GiB file",
+     "If the client crashes and never completes or aborts, the uploaded parts keep using paid storage",
+     "Parts must be uploaded in ascending part-number order"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "100 GiB ÷ 100 MiB = 1,024 parts. Parts are independent, so only the failed one is retried. Uploaded parts persist until the upload is completed or aborted, which is why lifecycle rules that abort incomplete uploads exist. The multipart ETag is not the whole-object MD5. Only the list sent to Complete must be ascending; the uploads themselves can happen in any order."
+   }
+  },
+  {
+   "title": "Failure domains, repair and silent corruption",
+   "body": "<p><b>Place shards across failure domains.</b> A stripe's shards must not share a disk, a node, ideally a rack, and for regional durability not even an availability zone. With RS(6,3) spread 3 shards per zone over 3 zones, losing a whole zone leaves exactly 6 shards: still readable, with zero margin.</p><p><b>Repair fast; MTTR drives durability.</b> Durability is roughly the chance that more than m shards of one stripe die before repair finishes. Spread every disk's shards over many peers (declustering), so when a 20 TB disk dies, thousands of disks each rebuild a small slice in parallel instead of one spare rebuilding for days. Prioritise stripes by how many shards they have left.</p><p><b>Scrub.</b> Disks return wrong bytes silently (bit rot, misdirected writes, firmware bugs). Store a checksum per shard, verify on every read and in a background scrubber, and treat a mismatch as a lost shard. Checksums end to end, from the client's PUT to the bytes on disk, catch bugs in your own software too.</p><p><b>Metadata is the other single point of failure.</b> Each metadata shard is a replicated state machine (Paxos or Raft) with leader failover; lose the index and the bytes are unreachable even though they exist.</p>",
+   "check": {
+    "q": "Shards of RS(6,3) stripes are placed 3 per zone across 3 availability zones. Which statements are true?",
+    "options": [
+     "Losing an entire zone leaves 6 shards per stripe, so every object stays readable",
+     "Losing a zone plus one disk in another zone makes some stripes unreadable until repair",
+     "The storage overhead is 1.5×",
+     "After a zone loss each stripe can still lose one more shard and remain readable",
+     "Rebuilding the lost zone's shards means reading surviving shards across zones"
+    ],
+    "answer": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "why": "Nine shards minus a zone's three leaves six, exactly k. Any further loss in a stripe drops it to 5 < 6, so the stripes on that disk become unreadable until repair, and there is no extra margin. Overhead is 9/6 = 1.5. The lost zone holds no survivors, so rebuilding pulls data from the other two zones, which is why cross-zone bandwidth matters for erasure-coded regional storage."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "1. Requirements",
+   "prompt": "<p>Interview prompt: <b>\"Design an object storage service like S3.\"</b> List functional and non-functional requirements and what you will leave out.</p>",
+   "hints": [
+    "Functional: which operations does the API offer? Think beyond PUT and GET.",
+    "Non-functional: durability, availability, consistency, object size range.",
+    "Say out loud which POSIX features you are not offering."
+   ],
+   "reference": "<p><b>Functional:</b> create/delete bucket; PUT, GET (with byte ranges), HEAD, DELETE object; LIST by prefix with pagination; multipart upload; optional versioning and lifecycle rules (expire, move to a cold tier).</p><p><b>Non-functional:</b> durability around 11 nines per object per year; availability 99.9 to 99.99%; strong read-after-write for a key; objects from bytes to tens of TB; throughput that scales with prefixes; cost per GB is a first-class goal.</p><p><b>Out of scope:</b> POSIX semantics (rename, in-place writes, locking), cross-region replication (mention as an extension), search inside objects.</p>",
+   "rubric": [
+    "lists PUT/GET/DELETE/LIST and multipart",
+    "states a durability target separately from availability",
+    "states the consistency model",
+    "gives an object size range",
+    "explicitly excludes POSIX features"
+   ]
+  },
+  {
+   "title": "2. Capacity estimate",
+   "prompt": "<p>Assume 100 billion objects, average 1 MB, 100,000 GET/s and 10,000 PUT/s at peak, 20 TB disks, RS(10,4). Estimate raw storage, disk count, metadata size and network bandwidth. Show the arithmetic.</p>",
+   "hints": [
+    "Logical bytes first, then multiply by the coding overhead.",
+    "Disks are never filled to 100%: leave room for repair and growth.",
+    "Metadata: guess a row size (key, version, manifest, checksums) and multiply. Then think about its replication."
+   ],
+   "reference": "<p><b>Data:</b> 10<sup>11</sup> × 1 MB = 100 PB logical. × 1.4 (RS(10,4)) = 140 PB raw. ÷ 20 TB = 7,000 disks; at a 70% fill target ≈ <b>10,000 disks</b>, so ≈ 280 nodes of 36 disks.</p><p><b>Metadata:</b> ~500 B per row (key ~100 B, manifest, checksums, timestamps) × 10<sup>11</sup> = 50 TB; replicated 3× = 150 TB on SSD, which must be sharded across many metadata nodes.</p><p><b>Bandwidth:</b> GET 10<sup>5</sup>/s × 1 MB = 100 GB/s ≈ 800 Gbit/s egress. PUT 10<sup>4</sup>/s × 1 MB = 10 GB/s ingest, × 1.4 = 14 GB/s written internally.</p><p>Conclusion: data is huge but simple; <b>metadata</b> is the part that needs real distributed design.</p>",
+   "rubric": [
+    "computes 100 PB logical and 140 PB raw",
+    "applies a fill-factor headroom",
+    "estimates metadata size and notes it must be sharded",
+    "computes egress around 100 GB/s",
+    "accounts for internal write amplification of the coding"
+   ]
+  },
+  {
+   "title": "3. API and data model",
+   "prompt": "<p>Write the main API calls and the metadata schema. How do you partition the metadata, and what alternative do you reject?</p>",
+   "hints": [
+    "What is the primary key of an object row when versioning exists?",
+    "LIST by prefix needs keys in sorted order. What does that imply for partitioning?",
+    "What happens when everyone writes under one prefix?"
+   ],
+   "reference": "<pre>PUT  /{bucket}/{key}            -> ETag, versionId\nGET  /{bucket}/{key}  Range: bytes=a-b\nDELETE /{bucket}/{key}\nGET  /{bucket}?list-type=2&amp;prefix=p&amp;continuation-token=t\nPOST /{bucket}/{key}?uploads    -> uploadId\nPUT  /{bucket}/{key}?partNumber=n&amp;uploadId=u\nPOST /{bucket}/{key}?uploadId=u  (complete)</pre><p><b>Object row</b>: key <code>(bucket, key, versionId desc)</code> → size, ETag, checksum, created, storage class, manifest (list of stripe ids, each with shard locations or a placement group). <b>Bucket row</b>: owner, policy, versioning flag.</p><p><b>Partitioning:</b> by key <b>range</b> on (bucket, key), so LIST is a sorted scan of one or a few partitions; split hot ranges automatically. <b>Rejected:</b> hash partitioning, which spreads load evenly but turns every LIST into a scatter-gather and merge across all partitions.</p>",
+   "rubric": [
+    "includes range GET and multipart calls",
+    "object row keyed by bucket, key and version",
+    "manifest maps object to shard locations",
+    "range-partitions metadata and justifies it with LIST",
+    "names hash partitioning as rejected and why"
+   ]
+  },
+  {
+   "title": "4. High-level design",
+   "prompt": "<p>Draw the components and the PUT and GET paths. Where do small objects go?</p>",
+   "hints": [
+    "Stateless tier, metadata tier, storage tier, and background workers.",
+    "Who decides which nodes get the shards?",
+    "A 2 KB object coded RS(10,4) is a bad idea. What do you do instead?"
+   ],
+   "reference": "<p><b>Load balancer → API front-ends</b> (stateless: auth, throttling, encode/decode) → <b>metadata service</b> (range-partitioned KV, each partition a Raft group) and <b>placement service</b> (picks nodes in distinct failure domains, weighted by free space) → <b>storage nodes</b> (shards packed into large append-only extent files, per-shard checksums).</p><p><b>Background:</b> repair, scrubber, garbage collector for orphans and deletes, lifecycle mover, multipart reaper.</p><p><b>PUT:</b> stream → stripe → encode → write shards → commit metadata → 200. <b>GET:</b> metadata lookup (cacheable) → read k shards in parallel (optionally k+1, use first k) → decode → stream.</p><p><b>Small objects:</b> pack many into one extent (Haystack idea) and erasure-code the extent, or replicate small objects and code large ones. <b>Rejected:</b> one local file per object, which burns inodes and seeks.</p>",
+   "rubric": [
+    "separates front-end, metadata and storage tiers",
+    "includes a placement decision across failure domains",
+    "describes the PUT order with metadata commit last",
+    "handles small objects by packing or replication",
+    "lists background repair, scrub and GC"
+   ]
+  },
+  {
+   "title": "5. Deep dive: the durable write path",
+   "prompt": "<p>Go deep on one PUT of a 64 MB object with RS(10,4). When do you acknowledge the client, how do you pick nodes, and how do you handle a slow or dead node mid-write?</p>",
+   "hints": [
+    "Do you wait for all 14 shard acks or fewer?",
+    "If you ack with fewer, what must happen afterwards?",
+    "How does the commit stay atomic if two clients PUT the same key at once?"
+   ],
+   "reference": "<p>Cut the 64 MB into stripes (for example 10 × 1 MB cells each), encode 4 parity cells per stripe, and send the 14 shards to 14 nodes chosen across racks and zones. <b>Ack policy:</b> wait for all 14, or accept at least k+1 = 11 durable acks and record the missing shards in a repair queue, trading a short durability dip for lower tail latency. If a node is slow, pick a replacement node for that shard (the manifest records the actual location).</p><p><b>Commit:</b> a conditional write to the metadata partition leader assigns a version (monotonic per key) and makes it visible; concurrent PUTs to one key resolve to the higher version, and conditional headers (If-None-Match, If-Match) let clients ask for compare-and-set. Only then return 200 with the ETag.</p>",
+   "rubric": [
+    "describes striping and parity per stripe",
+    "states an explicit ack threshold and its trade-off",
+    "replaces slow nodes and records actual locations in the manifest",
+    "makes the metadata commit the atomic visibility point",
+    "resolves concurrent writers to one key"
+   ]
+  },
+  {
+   "title": "6. Failure handling",
+   "prompt": "<p>Walk through: a disk dies; a whole availability zone goes dark; a metadata leader crashes; a disk silently returns wrong bytes; a client abandons a 2 TB multipart upload.</p>",
+   "hints": [
+    "Which of these lose data, and which only lose availability?",
+    "Repair speed matters more than you think. Why?",
+    "How do you even notice silent corruption?"
+   ],
+   "reference": "<ul><li><b>Disk dies:</b> detected by heartbeats; its shards are rebuilt by many peers in parallel, stripes with the fewest surviving shards first.</li><li><b>Zone dark:</b> with shards spread across 3 zones, reads continue in degraded mode (decode from survivors); writes go to the remaining zones and are re-balanced later; throttle repair so it does not starve foreground traffic.</li><li><b>Metadata leader crash:</b> Raft elects a new leader within seconds; that partition is briefly unavailable for writes, never inconsistent.</li><li><b>Silent corruption:</b> per-shard checksums verified on read and by a scrubber; a bad shard is treated as lost and rebuilt.</li><li><b>Abandoned multipart:</b> a lifecycle rule aborts uploads older than N days and frees the parts.</li><li>Also: orphan shards from crashed PUTs are reclaimed by GC that diffs storage against the index.</li></ul>",
+   "rubric": [
+    "prioritises repair by remaining redundancy",
+    "explains degraded reads during a zone outage",
+    "uses consensus failover for metadata",
+    "uses checksums and scrubbing for silent corruption",
+    "cleans up abandoned multipart uploads and orphans"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why does an object store commit metadata after writing the data, and what would break with the opposite order?",
+   "rubric": [
+    "metadata commit is the atomic visibility point",
+    "data-first means a crash leaves only orphans, never a dangling pointer",
+    "metadata-first could expose an object whose bytes are missing or partial",
+    "orphans need garbage collection"
+   ],
+   "model": "<p>The metadata row is the only thing readers follow, so writing it last makes publication a single atomic step: either the reader sees the complete new version or the old one. With data first, a crash leaves unreferenced shards, which cost space until GC finds them but never corrupt a read. With metadata first, a reader can follow a pointer to shards that are missing or half-written, returning errors or wrong bytes. Same reason ext4 ordered mode writes data blocks before the inode update.</p>"
+  },
+  {
+   "q": "When would you choose replication over erasure coding?",
+   "rubric": [
+    "small objects where shards would be tiny",
+    "hot or latency-sensitive data",
+    "recently written data before it is coded in the background",
+    "when repair bandwidth or CPU is the bottleneck"
+   ],
+   "model": "<p>Replicate when objects are small (coding a 4 KB object gives 400-byte shards and 14 I/Os), when data is hot and latency-sensitive (one disk read instead of k, no decode, no slow-node tail), and when data is freshly written and likely to be overwritten or deleted soon. Many systems write replicated first and erasure-code later in the background, as Facebook did moving data from Haystack to f4. Erasure coding wins for large, cold or warm data where cost per byte dominates.</p>"
+  },
+  {
+   "q": "LIST by prefix is easy on one machine. Why does it get hard at S3 scale, and how does the metadata design make it work?",
+   "rubric": [
+    "listing needs keys in sorted order",
+    "hash partitioning scatters a prefix across all partitions",
+    "range partitioning keeps a prefix contiguous",
+    "pagination with continuation tokens",
+    "hot prefixes need automatic splitting"
+   ],
+   "model": "<p>LIST returns keys in lexicographic order, page by page. If metadata were hash-partitioned, every page would need a scatter-gather across all partitions and a merge. Range partitioning on (bucket, key) keeps each prefix contiguous, so a page is a sorted scan of one or two partitions, and the continuation token is just the last key returned. The price is hot spots: a single busy prefix lands on one partition, so the system must split partitions by load, which is why S3 quotes request rates per prefix.</p>"
+  },
+  {
+   "q": "What breaks if shards are placed by hashing the shard id onto nodes with no knowledge of racks or zones?",
+   "rubric": [
+    "several shards of one stripe can land in the same failure domain",
+    "one rack or zone loss can then exceed m",
+    "durability math assumes independent failures",
+    "placement must enforce distinct failure domains"
+   ],
+   "model": "<p>Random placement will often put 2 or more shards of a stripe on the same rack or in the same zone. Durability calculations assume shard failures are independent; a rack power loss or a zone outage then removes several shards of one stripe at once and can exceed m, losing data that the code was supposed to protect. Placement has to be failure-domain-aware: CRUSH rules in Ceph, or a placement service that enforces one shard per rack and a bounded number per zone.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build two core pieces of an object store in Java 21.</p><ul><li><b>XorErasure</b>: encode an object into k data shards plus one XOR parity shard, rebuild any single lost shard, and decode back to the original bytes. This is erasure coding with m = 1; Reed-Solomon extends it to m &gt; 1.</li><li><b>MultipartUpload</b>: accept parts and complete the upload with S3's validation rules (part order, ETag match, minimum part size except the last, part number range) and the composite <code>md5-of-md5s-N</code> ETag.</li></ul><p>Run <code>java BlobStoreLab.java</code>. The starter compiles and fails; fill in the TODOs until every case passes.</p>",
+  "filename": "BlobStoreLab.java",
+  "run": "java BlobStoreLab.java",
+  "starter": "import java.nio.charset.StandardCharsets;\nimport java.security.MessageDigest;\nimport java.util.*;\nimport java.util.function.BooleanSupplier;\n\npublic class BlobStoreLab {\n    static int failures = 0;\n\n    static void test(String name, BooleanSupplier t) {\n        boolean ok;\n        try { ok = t.getAsBoolean(); }\n        catch (RuntimeException e) { ok = false; name += \" (threw \" + e + \")\"; }\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        if (!ok) failures++;\n    }\n\n    static byte[] b(String s) { return s.getBytes(StandardCharsets.UTF_8); }\n\n    static boolean throwsWith(Runnable r, Class<? extends RuntimeException> type, String msg) {\n        try { r.run(); return false; }\n        catch (RuntimeException e) { return type.isInstance(e) && msg.equals(e.getMessage()); }\n    }\n\n    static byte[][] copyWithout(byte[][] shards, int... lost) {\n        byte[][] c = new byte[shards.length][];\n        for (int i = 0; i < shards.length; i++) c[i] = shards[i] == null ? null : shards[i].clone();\n        for (int i : lost) c[i] = null;\n        return c;\n    }\n\n    public static void main(String[] args) {\n        // ---------- Part 1: erasure coding with one XOR parity shard ----------\n        test(\"encode: k data shards + 1 parity, equal length, zero padded\", () -> {\n            byte[][] s = XorErasure.encode(b(\"abcdefghij\"), 4); // 10 bytes -> 4 shards of 3\n            if (s.length != 5) return false;\n            for (byte[] x : s) if (x.length != 3) return false;\n            return Arrays.equals(s[0], b(\"abc\")) && Arrays.equals(s[3], new byte[]{'j', 0, 0})\n                && s[4][0] == (byte) ('a' ^ 'd' ^ 'g' ^ 'j');\n        });\n        test(\"decode with all shards returns the original bytes (padding trimmed)\", () -> {\n            byte[] data = b(\"abcdefghij\");\n            return Arrays.equals(XorErasure.decode(XorErasure.encode(data, 4), data.length), data);\n        });\n        test(\"any single lost shard (data or parity) is rebuilt exactly\", () -> {\n            byte[] data = b(\"the quick brown fox jumps over the lazy dog\");\n            byte[][] s = XorErasure.encode(data, 5);\n            for (int lost = 0; lost < s.length; lost++) {\n                byte[][] r = XorErasure.reconstruct(copyWithout(s, lost));\n                if (!Arrays.equals(r[lost], s[lost])) return false;\n                if (!Arrays.equals(XorErasure.decode(r, data.length), data)) return false;\n            }\n            return true;\n        });\n        test(\"decode repairs a missing data shard by itself\", () -> {\n            byte[] data = b(\"object-storage\");\n            byte[][] s = copyWithout(XorErasure.encode(data, 3), 1);\n            return Arrays.equals(XorErasure.decode(s, data.length), data);\n        });\n        test(\"empty object and k = 1 (mirror) both work\", () -> {\n            byte[][] e = XorErasure.encode(new byte[0], 3);\n            byte[][] m = XorErasure.encode(b(\"xy\"), 1);\n            return e.length == 4 && XorErasure.decode(e, 0).length == 0\n                && Arrays.equals(m[1], b(\"xy\")) // with k = 1 the parity is a copy\n                && Arrays.equals(XorErasure.decode(copyWithout(m, 0), 2), b(\"xy\"));\n        });\n        test(\"two lost shards cannot be repaired\", () -> {\n            byte[][] s = copyWithout(XorErasure.encode(b(\"abcdef\"), 3), 0, 2);\n            return throwsWith(() -> XorErasure.reconstruct(s), IllegalStateException.class, \"too many lost shards\");\n        });\n        test(\"large: 1 MiB seeded random object, k = 10, lose shard 7\", () -> {\n            byte[] data = new byte[1 << 20];\n            new Random(42).nextBytes(data);\n            byte[][] s = copyWithout(XorErasure.encode(data, 10), 7);\n            return Arrays.equals(XorErasure.decode(s, data.length), data);\n        });\n\n        // ---------- Part 2: multipart upload (S3 rules, tiny min part size) ----------\n        test(\"complete in order: bytes joined, composite ETag = md5(concat of part md5s)-N\", () -> {\n            MultipartUpload u = new MultipartUpload(5);\n            String e1 = u.uploadPart(1, b(\"hello\"));\n            String e2 = u.uploadPart(2, b(\"world\"));\n            String e3 = u.uploadPart(3, b(\"!\"));\n            MultipartUpload.Completed c = u.complete(List.of(\n                new MultipartUpload.Part(1, e1), new MultipartUpload.Part(2, e2), new MultipartUpload.Part(3, e3)));\n            byte[] concat = new byte[48];\n            System.arraycopy(MultipartUpload.md5(b(\"hello\")), 0, concat, 0, 16);\n            System.arraycopy(MultipartUpload.md5(b(\"world\")), 0, concat, 16, 16);\n            System.arraycopy(MultipartUpload.md5(b(\"!\")), 0, concat, 32, 16);\n            String want = MultipartUpload.hex(MultipartUpload.md5(concat)) + \"-3\";\n            return e1.equals(MultipartUpload.hex(MultipartUpload.md5(b(\"hello\"))))\n                && Arrays.equals(c.data(), b(\"helloworld!\")) && c.etag().equals(want);\n        });\n        test(\"part numbers may have gaps; parts can arrive in any order\", () -> {\n            MultipartUpload u = new MultipartUpload(5);\n            String e7 = u.uploadPart(7, b(\"BBBBB\"));\n            String e2 = u.uploadPart(2, b(\"AAAAA\"));\n            MultipartUpload.Completed c = u.complete(List.of(\n                new MultipartUpload.Part(2, e2), new MultipartUpload.Part(7, e7)));\n            return Arrays.equals(c.data(), b(\"AAAAABBBBB\")) && c.etag().endsWith(\"-2\");\n        });\n        test(\"re-uploading a part number replaces the earlier bytes\", () -> {\n            MultipartUpload u = new MultipartUpload(5);\n            String old = u.uploadPart(1, b(\"first\"));\n            String neu = u.uploadPart(1, b(\"FIRST\"));\n            boolean oldRejected = throwsWith(() -> u.complete(List.of(new MultipartUpload.Part(1, old))),\n                IllegalArgumentException.class, \"InvalidPart\");\n            return oldRejected && Arrays.equals(u.complete(List.of(new MultipartUpload.Part(1, neu))).data(), b(\"FIRST\"));\n        });\n        test(\"list not in strictly ascending order -> InvalidPartOrder (duplicates too)\", () -> {\n            MultipartUpload u = new MultipartUpload(1);\n            String e1 = u.uploadPart(1, b(\"a\"));\n            String e2 = u.uploadPart(2, b(\"b\"));\n            return throwsWith(() -> u.complete(List.of(new MultipartUpload.Part(2, e2), new MultipartUpload.Part(1, e1))),\n                    IllegalArgumentException.class, \"InvalidPartOrder\")\n                && throwsWith(() -> u.complete(List.of(new MultipartUpload.Part(1, e1), new MultipartUpload.Part(1, e1))),\n                    IllegalArgumentException.class, \"InvalidPartOrder\");\n        });\n        test(\"unknown part or wrong ETag -> InvalidPart\", () -> {\n            MultipartUpload u = new MultipartUpload(1);\n            String e1 = u.uploadPart(1, b(\"a\"));\n            return throwsWith(() -> u.complete(List.of(new MultipartUpload.Part(1, \"deadbeef\"))),\n                    IllegalArgumentException.class, \"InvalidPart\")\n                && throwsWith(() -> u.complete(List.of(new MultipartUpload.Part(1, e1), new MultipartUpload.Part(2, e1))),\n                    IllegalArgumentException.class, \"InvalidPart\");\n        });\n        test(\"non-last part below minimum -> EntityTooSmall; small last part is fine\", () -> {\n            MultipartUpload u = new MultipartUpload(5);\n            String e1 = u.uploadPart(1, b(\"abc\"));\n            String e2 = u.uploadPart(2, b(\"defgh\"));\n            String e3 = u.uploadPart(3, b(\"i\"));\n            boolean tooSmall = throwsWith(() -> u.complete(List.of(new MultipartUpload.Part(1, e1), new MultipartUpload.Part(2, e2))),\n                IllegalArgumentException.class, \"EntityTooSmall\");\n            return tooSmall && Arrays.equals(u.complete(List.of(new MultipartUpload.Part(2, e2), new MultipartUpload.Part(3, e3))).data(), b(\"defghi\"));\n        });\n        test(\"part number outside 1..10000 rejected at upload; empty list rejected\", () -> {\n            MultipartUpload u = new MultipartUpload(1);\n            return throwsWith(() -> u.uploadPart(0, b(\"x\")), IllegalArgumentException.class, \"InvalidPartNumber\")\n                && throwsWith(() -> u.uploadPart(10_001, b(\"x\")), IllegalArgumentException.class, \"InvalidPartNumber\")\n                && throwsWith(() -> u.complete(List.of()), IllegalArgumentException.class, \"MalformedXML\");\n        });\n        test(\"large: 1000 parts of 1 KiB uploaded in reverse order\", () -> {\n            MultipartUpload u = new MultipartUpload(1024);\n            Random rnd = new Random(7);\n            byte[][] data = new byte[1000][1024];\n            String[] etags = new String[1000];\n            for (int i = 999; i >= 0; i--) { rnd.nextBytes(data[i]); etags[i] = u.uploadPart(i + 1, data[i]); }\n            List<MultipartUpload.Part> list = new ArrayList<>();\n            for (int i = 0; i < 1000; i++) list.add(new MultipartUpload.Part(i + 1, etags[i]));\n            byte[] got = u.complete(list).data();\n            for (int i = 0; i < 1000; i++)\n                if (!Arrays.equals(Arrays.copyOfRange(got, i * 1024, (i + 1) * 1024), data[i])) return false;\n            return got.length == 1000 * 1024;\n        });\n\n        System.out.println(failures == 0 ? \"ALL PASSED\" : failures + \" FAILED\");\n        System.exit(failures == 0 ? 0 : 1);\n    }\n}\n\n/** k data shards + 1 XOR parity shard (RAID-5 style). Real systems use Reed-Solomon to survive m > 1 losses. */\nclass XorErasure {\n    /** Split data into k equal shards of ceil(len/k) bytes (zero padded) and append one parity shard. */\n    static byte[][] encode(byte[] data, int k) {\n        if (k < 1) throw new IllegalArgumentException(\"k must be >= 1\");\n        // TODO: compute shardLen = ceil(len / k); copy bytes into k shards (zero padded); parity = XOR of all data shards.\n        return new byte[k + 1][0];\n    }\n\n    /** Rebuild at most one null shard in place and return the array. Throws IllegalStateException(\"too many lost shards\") if 2+ are null. */\n    static byte[][] reconstruct(byte[][] shards) {\n        // TODO: find the missing shard; it is the XOR of every surviving shard (data and parity alike).\n        return shards;\n    }\n\n    /** Return the original object: repair if needed, join the k data shards, trim to originalLength. */\n    static byte[] decode(byte[][] shards, int originalLength) {\n        // TODO: reconstruct, then copy the first originalLength bytes from data shards 0..k-1 (the last shard is parity).\n        return new byte[0];\n    }\n}\n\n/** One multipart upload session, following S3's CompleteMultipartUpload rules. */\nclass MultipartUpload {\n    record Part(int number, String etag) {}\n    record Completed(byte[] data, String etag) {}\n\n    private final int minPartSize; // S3 uses 5 MiB; tests shrink it\n    private final Map<Integer, byte[]> parts = new HashMap<>();\n\n    MultipartUpload(int minPartSize) { this.minPartSize = minPartSize; }\n\n    static byte[] md5(byte[] data) {\n        try { return MessageDigest.getInstance(\"MD5\").digest(data); }\n        catch (Exception e) { throw new RuntimeException(e); }\n    }\n\n    static String hex(byte[] bytes) {\n        StringBuilder sb = new StringBuilder();\n        for (byte x : bytes) sb.append(String.format(\"%02x\", x));\n        return sb.toString();\n    }\n\n    /** Store a part (1..10000, else IllegalArgumentException(\"InvalidPartNumber\")); a repeat number overwrites. Returns hex md5. */\n    String uploadPart(int partNumber, byte[] data) {\n        // TODO: validate the number, keep a copy of the bytes, return the part ETag (hex md5).\n        return \"\";\n    }\n\n    /**\n     * Validate the client's list and stitch the object. Errors (IllegalArgumentException message):\n     * MalformedXML (empty list), InvalidPartOrder (not strictly ascending), InvalidPart (unknown part or ETag mismatch),\n     * EntityTooSmall (a part other than the last is below minPartSize). Parts not listed are discarded.\n     * Composite ETag: hex(md5(md5(part1) || md5(part2) || ...)) + \"-\" + count.\n     */\n    Completed complete(List<Part> list) {\n        // TODO: check the four rules in that order, then concatenate the bytes and build the composite ETag.\n        return new Completed(new byte[0], \"\");\n    }\n}\n",
+  "solution": "import java.nio.charset.StandardCharsets;\nimport java.security.MessageDigest;\nimport java.util.*;\nimport java.util.function.BooleanSupplier;\n\npublic class BlobStoreLab {\n    static int failures = 0;\n\n    static void test(String name, BooleanSupplier t) {\n        boolean ok;\n        try { ok = t.getAsBoolean(); }\n        catch (RuntimeException e) { ok = false; name += \" (threw \" + e + \")\"; }\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        if (!ok) failures++;\n    }\n\n    static byte[] b(String s) { return s.getBytes(StandardCharsets.UTF_8); }\n\n    static boolean throwsWith(Runnable r, Class<? extends RuntimeException> type, String msg) {\n        try { r.run(); return false; }\n        catch (RuntimeException e) { return type.isInstance(e) && msg.equals(e.getMessage()); }\n    }\n\n    static byte[][] copyWithout(byte[][] shards, int... lost) {\n        byte[][] c = new byte[shards.length][];\n        for (int i = 0; i < shards.length; i++) c[i] = shards[i] == null ? null : shards[i].clone();\n        for (int i : lost) c[i] = null;\n        return c;\n    }\n\n    public static void main(String[] args) {\n        // ---------- Part 1: erasure coding with one XOR parity shard ----------\n        test(\"encode: k data shards + 1 parity, equal length, zero padded\", () -> {\n            byte[][] s = XorErasure.encode(b(\"abcdefghij\"), 4); // 10 bytes -> 4 shards of 3\n            if (s.length != 5) return false;\n            for (byte[] x : s) if (x.length != 3) return false;\n            return Arrays.equals(s[0], b(\"abc\")) && Arrays.equals(s[3], new byte[]{'j', 0, 0})\n                && s[4][0] == (byte) ('a' ^ 'd' ^ 'g' ^ 'j');\n        });\n        test(\"decode with all shards returns the original bytes (padding trimmed)\", () -> {\n            byte[] data = b(\"abcdefghij\");\n            return Arrays.equals(XorErasure.decode(XorErasure.encode(data, 4), data.length), data);\n        });\n        test(\"any single lost shard (data or parity) is rebuilt exactly\", () -> {\n            byte[] data = b(\"the quick brown fox jumps over the lazy dog\");\n            byte[][] s = XorErasure.encode(data, 5);\n            for (int lost = 0; lost < s.length; lost++) {\n                byte[][] r = XorErasure.reconstruct(copyWithout(s, lost));\n                if (!Arrays.equals(r[lost], s[lost])) return false;\n                if (!Arrays.equals(XorErasure.decode(r, data.length), data)) return false;\n            }\n            return true;\n        });\n        test(\"decode repairs a missing data shard by itself\", () -> {\n            byte[] data = b(\"object-storage\");\n            byte[][] s = copyWithout(XorErasure.encode(data, 3), 1);\n            return Arrays.equals(XorErasure.decode(s, data.length), data);\n        });\n        test(\"empty object and k = 1 (mirror) both work\", () -> {\n            byte[][] e = XorErasure.encode(new byte[0], 3);\n            byte[][] m = XorErasure.encode(b(\"xy\"), 1);\n            return e.length == 4 && XorErasure.decode(e, 0).length == 0\n                && Arrays.equals(m[1], b(\"xy\")) // with k = 1 the parity is a copy\n                && Arrays.equals(XorErasure.decode(copyWithout(m, 0), 2), b(\"xy\"));\n        });\n        test(\"two lost shards cannot be repaired\", () -> {\n            byte[][] s = copyWithout(XorErasure.encode(b(\"abcdef\"), 3), 0, 2);\n            return throwsWith(() -> XorErasure.reconstruct(s), IllegalStateException.class, \"too many lost shards\");\n        });\n        test(\"large: 1 MiB seeded random object, k = 10, lose shard 7\", () -> {\n            byte[] data = new byte[1 << 20];\n            new Random(42).nextBytes(data);\n            byte[][] s = copyWithout(XorErasure.encode(data, 10), 7);\n            return Arrays.equals(XorErasure.decode(s, data.length), data);\n        });\n\n        // ---------- Part 2: multipart upload (S3 rules, tiny min part size) ----------\n        test(\"complete in order: bytes joined, composite ETag = md5(concat of part md5s)-N\", () -> {\n            MultipartUpload u = new MultipartUpload(5);\n            String e1 = u.uploadPart(1, b(\"hello\"));\n            String e2 = u.uploadPart(2, b(\"world\"));\n            String e3 = u.uploadPart(3, b(\"!\"));\n            MultipartUpload.Completed c = u.complete(List.of(\n                new MultipartUpload.Part(1, e1), new MultipartUpload.Part(2, e2), new MultipartUpload.Part(3, e3)));\n            byte[] concat = new byte[48];\n            System.arraycopy(MultipartUpload.md5(b(\"hello\")), 0, concat, 0, 16);\n            System.arraycopy(MultipartUpload.md5(b(\"world\")), 0, concat, 16, 16);\n            System.arraycopy(MultipartUpload.md5(b(\"!\")), 0, concat, 32, 16);\n            String want = MultipartUpload.hex(MultipartUpload.md5(concat)) + \"-3\";\n            return e1.equals(MultipartUpload.hex(MultipartUpload.md5(b(\"hello\"))))\n                && Arrays.equals(c.data(), b(\"helloworld!\")) && c.etag().equals(want);\n        });\n        test(\"part numbers may have gaps; parts can arrive in any order\", () -> {\n            MultipartUpload u = new MultipartUpload(5);\n            String e7 = u.uploadPart(7, b(\"BBBBB\"));\n            String e2 = u.uploadPart(2, b(\"AAAAA\"));\n            MultipartUpload.Completed c = u.complete(List.of(\n                new MultipartUpload.Part(2, e2), new MultipartUpload.Part(7, e7)));\n            return Arrays.equals(c.data(), b(\"AAAAABBBBB\")) && c.etag().endsWith(\"-2\");\n        });\n        test(\"re-uploading a part number replaces the earlier bytes\", () -> {\n            MultipartUpload u = new MultipartUpload(5);\n            String old = u.uploadPart(1, b(\"first\"));\n            String neu = u.uploadPart(1, b(\"FIRST\"));\n            boolean oldRejected = throwsWith(() -> u.complete(List.of(new MultipartUpload.Part(1, old))),\n                IllegalArgumentException.class, \"InvalidPart\");\n            return oldRejected && Arrays.equals(u.complete(List.of(new MultipartUpload.Part(1, neu))).data(), b(\"FIRST\"));\n        });\n        test(\"list not in strictly ascending order -> InvalidPartOrder (duplicates too)\", () -> {\n            MultipartUpload u = new MultipartUpload(1);\n            String e1 = u.uploadPart(1, b(\"a\"));\n            String e2 = u.uploadPart(2, b(\"b\"));\n            return throwsWith(() -> u.complete(List.of(new MultipartUpload.Part(2, e2), new MultipartUpload.Part(1, e1))),\n                    IllegalArgumentException.class, \"InvalidPartOrder\")\n                && throwsWith(() -> u.complete(List.of(new MultipartUpload.Part(1, e1), new MultipartUpload.Part(1, e1))),\n                    IllegalArgumentException.class, \"InvalidPartOrder\");\n        });\n        test(\"unknown part or wrong ETag -> InvalidPart\", () -> {\n            MultipartUpload u = new MultipartUpload(1);\n            String e1 = u.uploadPart(1, b(\"a\"));\n            return throwsWith(() -> u.complete(List.of(new MultipartUpload.Part(1, \"deadbeef\"))),\n                    IllegalArgumentException.class, \"InvalidPart\")\n                && throwsWith(() -> u.complete(List.of(new MultipartUpload.Part(1, e1), new MultipartUpload.Part(2, e1))),\n                    IllegalArgumentException.class, \"InvalidPart\");\n        });\n        test(\"non-last part below minimum -> EntityTooSmall; small last part is fine\", () -> {\n            MultipartUpload u = new MultipartUpload(5);\n            String e1 = u.uploadPart(1, b(\"abc\"));\n            String e2 = u.uploadPart(2, b(\"defgh\"));\n            String e3 = u.uploadPart(3, b(\"i\"));\n            boolean tooSmall = throwsWith(() -> u.complete(List.of(new MultipartUpload.Part(1, e1), new MultipartUpload.Part(2, e2))),\n                IllegalArgumentException.class, \"EntityTooSmall\");\n            return tooSmall && Arrays.equals(u.complete(List.of(new MultipartUpload.Part(2, e2), new MultipartUpload.Part(3, e3))).data(), b(\"defghi\"));\n        });\n        test(\"part number outside 1..10000 rejected at upload; empty list rejected\", () -> {\n            MultipartUpload u = new MultipartUpload(1);\n            return throwsWith(() -> u.uploadPart(0, b(\"x\")), IllegalArgumentException.class, \"InvalidPartNumber\")\n                && throwsWith(() -> u.uploadPart(10_001, b(\"x\")), IllegalArgumentException.class, \"InvalidPartNumber\")\n                && throwsWith(() -> u.complete(List.of()), IllegalArgumentException.class, \"MalformedXML\");\n        });\n        test(\"large: 1000 parts of 1 KiB uploaded in reverse order\", () -> {\n            MultipartUpload u = new MultipartUpload(1024);\n            Random rnd = new Random(7);\n            byte[][] data = new byte[1000][1024];\n            String[] etags = new String[1000];\n            for (int i = 999; i >= 0; i--) { rnd.nextBytes(data[i]); etags[i] = u.uploadPart(i + 1, data[i]); }\n            List<MultipartUpload.Part> list = new ArrayList<>();\n            for (int i = 0; i < 1000; i++) list.add(new MultipartUpload.Part(i + 1, etags[i]));\n            byte[] got = u.complete(list).data();\n            for (int i = 0; i < 1000; i++)\n                if (!Arrays.equals(Arrays.copyOfRange(got, i * 1024, (i + 1) * 1024), data[i])) return false;\n            return got.length == 1000 * 1024;\n        });\n\n        System.out.println(failures == 0 ? \"ALL PASSED\" : failures + \" FAILED\");\n        System.exit(failures == 0 ? 0 : 1);\n    }\n}\n\n/** k data shards + 1 XOR parity shard (RAID-5 style). Real systems use Reed-Solomon to survive m > 1 losses. */\nclass XorErasure {\n    /** Split data into k equal shards of ceil(len/k) bytes (zero padded) and append one parity shard. */\n    static byte[][] encode(byte[] data, int k) {\n        if (k < 1) throw new IllegalArgumentException(\"k must be >= 1\");\n        int shardLen = (data.length + k - 1) / k;\n        byte[][] shards = new byte[k + 1][shardLen];\n        for (int i = 0; i < data.length; i++) shards[i / shardLen][i % shardLen] = data[i];\n        for (int s = 0; s < k; s++)\n            for (int j = 0; j < shardLen; j++) shards[k][j] ^= shards[s][j];\n        return shards;\n    }\n\n    /** Rebuild at most one null shard in place and return the array. Throws IllegalStateException(\"too many lost shards\") if 2+ are null. */\n    static byte[][] reconstruct(byte[][] shards) {\n        int missing = -1, len = -1;\n        for (int i = 0; i < shards.length; i++) {\n            if (shards[i] == null) {\n                if (missing != -1) throw new IllegalStateException(\"too many lost shards\");\n                missing = i;\n            } else len = shards[i].length;\n        }\n        if (missing == -1) return shards;\n        if (len == -1) throw new IllegalStateException(\"too many lost shards\");\n        byte[] rebuilt = new byte[len];\n        for (int i = 0; i < shards.length; i++)\n            if (i != missing)\n                for (int j = 0; j < len; j++) rebuilt[j] ^= shards[i][j];\n        shards[missing] = rebuilt;\n        return shards;\n    }\n\n    /** Return the original object: repair if needed, join the k data shards, trim to originalLength. */\n    static byte[] decode(byte[][] shards, int originalLength) {\n        reconstruct(shards);\n        if (shards.length < 2) throw new IllegalStateException(\"no data shards\");\n        byte[] out = new byte[originalLength];\n        int shardLen = shards[0].length;\n        for (int i = 0; i < originalLength; i++) out[i] = shards[i / shardLen][i % shardLen];\n        return out;\n    }\n}\n\n/** One multipart upload session, following S3's CompleteMultipartUpload rules. */\nclass MultipartUpload {\n    record Part(int number, String etag) {}\n    record Completed(byte[] data, String etag) {}\n\n    private final int minPartSize; // S3 uses 5 MiB; tests shrink it\n    private final Map<Integer, byte[]> parts = new HashMap<>();\n\n    MultipartUpload(int minPartSize) { this.minPartSize = minPartSize; }\n\n    static byte[] md5(byte[] data) {\n        try { return MessageDigest.getInstance(\"MD5\").digest(data); }\n        catch (Exception e) { throw new RuntimeException(e); }\n    }\n\n    static String hex(byte[] bytes) {\n        StringBuilder sb = new StringBuilder();\n        for (byte x : bytes) sb.append(String.format(\"%02x\", x));\n        return sb.toString();\n    }\n\n    /** Store a part (1..10000, else IllegalArgumentException(\"InvalidPartNumber\")); a repeat number overwrites. Returns hex md5. */\n    String uploadPart(int partNumber, byte[] data) {\n        if (partNumber < 1 || partNumber > 10_000) throw new IllegalArgumentException(\"InvalidPartNumber\");\n        parts.put(partNumber, data.clone());\n        return hex(md5(data));\n    }\n\n    /**\n     * Validate the client's list and stitch the object. Errors (IllegalArgumentException message):\n     * MalformedXML (empty list), InvalidPartOrder (not strictly ascending), InvalidPart (unknown part or ETag mismatch),\n     * EntityTooSmall (a part other than the last is below minPartSize). Parts not listed are discarded.\n     * Composite ETag: hex(md5(md5(part1) || md5(part2) || ...)) + \"-\" + count.\n     */\n    Completed complete(List<Part> list) {\n        if (list.isEmpty()) throw new IllegalArgumentException(\"MalformedXML\");\n        for (int i = 1; i < list.size(); i++)\n            if (list.get(i).number() <= list.get(i - 1).number()) throw new IllegalArgumentException(\"InvalidPartOrder\");\n        for (Part p : list) {\n            byte[] d = parts.get(p.number());\n            if (d == null || !hex(md5(d)).equals(p.etag())) throw new IllegalArgumentException(\"InvalidPart\");\n        }\n        for (int i = 0; i < list.size() - 1; i++)\n            if (parts.get(list.get(i).number()).length < minPartSize) throw new IllegalArgumentException(\"EntityTooSmall\");\n        int total = 0;\n        for (Part p : list) total += parts.get(p.number()).length;\n        byte[] out = new byte[total];\n        byte[] digests = new byte[16 * list.size()];\n        int off = 0;\n        for (int i = 0; i < list.size(); i++) {\n            byte[] d = parts.get(list.get(i).number());\n            System.arraycopy(d, 0, out, off, d.length);\n            off += d.length;\n            System.arraycopy(md5(d), 0, digests, 16 * i, 16);\n        }\n        return new Completed(out, hex(md5(digests)) + \"-\" + list.size());\n    }\n}\n",
+  "rubric": [
+   "shard length is ceil(len / k) with zero padding",
+   "parity is the XOR of all data shards",
+   "reconstruct XORs every surviving shard and rejects two or more losses",
+   "decode trims padding to the original length",
+   "complete validates empty list, order, ETags and part sizes in that order",
+   "composite ETag is md5 of concatenated binary part digests plus -N",
+   "re-uploading a part number replaces the old part"
+  ]
+ },
+ "test": [
+  {
+   "q": "What is the storage overhead of RS(6,3)?",
+   "options": [
+    "3×",
+    "1.5×",
+    "2×",
+    "1.33×"
+   ],
+   "answer": 1,
+   "why": "(k + m) / k = 9 / 6 = 1.5. 1.33× is Azure's LRC(12,2,2): 16 / 12."
+  },
+  {
+   "q": "With one XOR parity shard, D0 = 6, D2 = 3 and P = 12. D1 is lost. What is D1?",
+   "options": [
+    "9",
+    "15",
+    "5",
+    "10"
+   ],
+   "answer": 0,
+   "why": "D1 = D0 ^ D2 ^ P = 6 ^ 3 ^ 12. 6 ^ 3 = 5 (0110 ^ 0011 = 0101), then 5 ^ 12 = 0101 ^ 1100 = 1001 = 9. Check: 6 ^ 9 ^ 3 = 15 ^ 3 = 12 = P. 15 is just D0 ^ P and 5 is D0 ^ D2: each skips a survivor."
+  },
+  {
+   "q": "Why do object stores pack many small objects into one large extent file?",
+   "options": [
+    "To make LIST return results in sorted order",
+    "Because HTTP cannot carry objects smaller than 1 MB",
+    "To allow in-place updates of small objects",
+    "To avoid per-object inode and seek overhead and to give erasure coding large units to work on"
+   ],
+   "answer": 3,
+   "why": "One file per object wastes inodes and seeks (the problem Haystack solved), and coding tiny objects gives tiny shards and many I/Os. Packing fixes both."
+  },
+  {
+   "q": "A multipart Complete request lists parts 1, 3, 2. What happens?",
+   "options": [
+    "The server sorts them and completes",
+    "It fails with InvalidPartOrder",
+    "Part 2 is discarded",
+    "The object is stored with the parts in the order given"
+   ],
+   "answer": 1,
+   "why": "The list must be in ascending part-number order; S3 rejects it with InvalidPartOrder. Uploading the parts themselves can happen in any order."
+  },
+  {
+   "q": "Which metadata partitioning best supports LIST by prefix?",
+   "options": [
+    "Hash of (bucket, key)",
+    "Random assignment with a lookup table per key",
+    "Range partitioning on (bucket, key), splitting hot ranges",
+    "One partition per bucket, never split"
+   ],
+   "answer": 2,
+   "why": "Range partitioning keeps a prefix contiguous so LIST is a sorted scan. Hashing scatters it; a single partition per bucket cannot scale a large bucket."
+  },
+  {
+   "q": "Azure's LRC adds local parities on top of global ones. What does that buy?",
+   "options": [
+    "Cheaper repair of the common single-fragment failure: 6 reads instead of 12",
+    "Tolerating more simultaneous failures than any Reed-Solomon code",
+    "Lower overhead than storing a single copy",
+    "Removing the need for checksums"
+   ],
+   "answer": 0,
+   "why": "Most failures are a single fragment, so rebuilding from the local group of 6 halves the repair reads, for a small overhead increase (1.33× vs 1.17× for RS(12,2))."
+  },
+  {
+   "q": "A storage node returns bytes whose checksum does not match. The best response is:",
+   "options": [
+    "Return the bytes and log a warning",
+    "Fail the GET with 500 and stop",
+    "Re-run the checksum until it matches",
+    "Treat the shard as lost: read another shard to decode, and queue the bad one for rebuild"
+   ],
+   "answer": 3,
+   "why": "A checksum mismatch is equivalent to a lost shard. Erasure coding lets you serve the read from other shards and repair the bad one."
+  },
+  {
+   "q": "Which statements about S3 today are true? Select all that apply.",
+   "options": [
+    "It offers strong read-after-write consistency for new objects, overwrites and deletes",
+    "A multipart upload can have at most 10,000 parts",
+    "Every part, including the last, must be at least 5 MiB",
+    "The maximum object size is 50 TB"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Strong consistency arrived in December 2020, the part limit is 10,000, and the maximum object size became 50 TB in December 2025. The last part may be smaller than 5 MiB."
+  },
+  {
+   "q": "Why does mean time to repair matter so much for erasure-coded durability?",
+   "options": [
+    "Data is lost only if more than m shards of one stripe fail before repair completes, so a shorter repair window shrinks that risk sharply",
+    "Repair time decides read latency",
+    "Faster repair lowers the storage overhead",
+    "It does not; only k and m matter"
+   ],
+   "answer": 0,
+   "why": "Loss needs m+1 overlapping failures within one repair window. Declustered, parallel repair shortens the window, and the probability of overlapping failures falls steeply with it."
+  }
+ ],
+ "recall": [
+  {
+   "q": "What makes an object visible after a PUT?",
+   "a": "<p>The metadata commit, done after all shards are durable. Crash before it leaves only orphans for GC.</p>"
+  },
+  {
+   "q": "Overhead and fault tolerance of RS(k, m)?",
+   "a": "<p>Overhead (k+m)/k; survives any m lost shards; any k shards rebuild the stripe.</p>"
+  },
+  {
+   "q": "Main hidden cost of erasure coding?",
+   "a": "<p>Repair traffic: rebuilding one shard reads k shards. Also worse tails and poor fit for tiny objects.</p>"
+  },
+  {
+   "q": "S3 multipart limits?",
+   "a": "<p>Up to 10,000 parts; each at least 5 MiB except the last; Complete needs ascending part numbers with matching ETags.</p>"
+  },
+  {
+   "q": "Is a multipart ETag the MD5 of the object?",
+   "a": "<p>No. In practice it is md5 of the concatenated part MD5s plus <code>-N</code>; treat it as opaque and use additional checksums.</p>"
+  },
+  {
+   "q": "Why range-partition object metadata?",
+   "a": "<p>LIST by prefix becomes a sorted scan of one or a few partitions; split hot ranges by load.</p>"
+  },
+  {
+   "q": "Haystack's core trick?",
+   "a": "<p>Pack many photos into big volume files with an in-memory index, so a read is about one seek, not several inode lookups.</p>"
+  },
+  {
+   "q": "What does scrubbing catch?",
+   "a": "<p>Silent corruption (bit rot, misdirected writes): checksum mismatch → treat shard as lost → rebuild.</p>"
+  }
+ ]
+}

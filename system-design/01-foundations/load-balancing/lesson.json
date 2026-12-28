@@ -1,0 +1,526 @@
+{
+ "id": "sd-load-balancing-v1",
+ "title": "Load balancing: L4 vs L7, algorithms, P2C and Maglev",
+ "kind": "system-design",
+ "level": "basic",
+ "category": "01-foundations",
+ "minutes": 55,
+ "learner": "cloud engineer strong in distributed storage, networking basics and OS internals, codes Java; preparing for L5/SD3 and wants to know how Maglev, Envoy and cloud LBs actually pick a backend and survive failures",
+ "why": "<p>As soon as there are two servers, something must decide which one gets each request. Done badly, one server melts while others idle, a dead server keeps receiving traffic, or every client reconnects when the load balancer fleet changes. Interviewers use load balancing to probe whether you know <b>what layer</b> it runs at (L4 connections vs L7 requests), <b>which algorithm</b> fits (round robin, least connections, power of two choices, hashing), and <b>how the balancer itself scales and fails</b> (it is a distributed system too).</p>",
+ "analogy": "<p>Supermarket checkouts with a floor manager directing customers. Round robin: send people to tills 1, 2, 3 in turn. Least connections: send them to the shortest queue. Power of two choices: glance at two random tills and pick the shorter, without surveying the whole shop. Hashing: loyalty-card holders always go to the same till.</p><p>Where it breaks: the floor manager sees every queue live, but a fleet of load balancers sees only its own traffic and stale numbers. If ten managers all send everyone to \"the shortest queue\" at once, that queue becomes the longest: a herd. And a checkout's speed is visible, while a server's real load (CPU, GC, slow disk) is not.</p>",
+ "steps": [
+  {
+   "title": "Where load balancing happens",
+   "body": "<p>A large service balances at several layers, each with a different job:</p><ul><li><b>DNS / global server load balancing</b>: returns different IPs per region or by health; coarse, cached by resolvers for the TTL, so slow to react.</li><li><b>Anycast + ECMP</b>: routers spread packets for one virtual IP (VIP) over many L4 balancers by hashing the flow's 5-tuple.</li><li><b>L4 balancers</b> (Google Maglev, Facebook Katran, AWS NLB): forward packets of a TCP/UDP connection to a backend without parsing HTTP.</li><li><b>L7 proxies</b> (Envoy, NGINX, HAProxy, AWS ALB): terminate TLS and HTTP, route per request by path, header or method, retry, and observe.</li><li><b>Client-side balancing</b> (gRPC clients, service mesh sidecars, Finagle): the caller picks the backend itself from a service-discovery list, removing a hop.</li></ul>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  C[\"client\"] --> DNS[\"DNS / GSLB: pick region\"]\n  DNS --> R[\"routers: anycast VIP, ECMP\"]\n  R --> L4a[\"L4 LB 1\"]\n  R --> L4b[\"L4 LB 2\"]\n  L4a --> L7a[\"L7 proxy (Envoy)\"]\n  L4b --> L7b[\"L7 proxy (Envoy)\"]\n  L7a --> S1[\"service A pods\"]\n  L7b --> S2[\"service B pods\"]"
+   },
+   "check": {
+    "q": "A region fails. Which layer's reaction is slowest by default, and why?",
+    "options": [
+     "DNS, because resolvers and clients cache answers for the TTL and some ignore short TTLs",
+     "The L7 proxy, because parsing HTTP takes minutes",
+     "ECMP, because routers must reboot to change routes",
+     "Client-side balancing, because clients cannot detect failed connections"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "DNS changes only take effect when cached records expire, and some resolvers and clients hold them longer than the TTL, so DNS failover takes from tens of seconds to many minutes. L7 proxies react per request in milliseconds. Routers update ECMP routes within seconds once BGP withdraws a route, with no reboot. Clients see failed connections immediately and can retry elsewhere."
+   }
+  },
+  {
+   "title": "L4 vs L7",
+   "body": "<p><b>L4</b> balances <b>connections</b> (or UDP flows). It sees IPs and ports, picks a backend when a connection starts, and sends every packet of it there. It is fast (kernel bypass or XDP, millions of packets per second per machine), protocol-agnostic, and can use <b>direct server return</b> so responses skip the balancer. It cannot route by URL, cannot retry a failed HTTP request, and balances connections, not requests.</p><p><b>L7</b> balances <b>requests</b>. It terminates TLS and the HTTP connection, so it can route by path or header, retry idempotent requests, apply rate limits, add tracing, and spread the requests of one long-lived connection over many backends. It costs CPU (TLS, parsing) and adds a hop and a few hundred microseconds or more.</p><p>The classic trap: <b>gRPC over HTTP/2</b> keeps one long-lived connection carrying many multiplexed requests. Behind an L4 balancer each client sticks to one backend for the connection's lifetime, so load becomes badly uneven. You need L7 (or client-side) balancing for gRPC.</p>",
+   "check": {
+    "q": "A gRPC service has 3 clients with one long-lived HTTP/2 connection each and 10 backends behind an L4 load balancer. Which statements are true?",
+    "options": [
+     "At most 3 of the 10 backends receive traffic",
+     "Adding backends does not help existing clients until they reconnect",
+     "An L7 proxy that balances each HTTP/2 stream would spread requests across all 10",
+     "L4 is fine because it balances each RPC separately",
+     "Client-side load balancing with connections to several backends is another fix"
+    ],
+    "answer": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "why": "L4 picks a backend per connection, so 3 connections touch at most 3 backends, and new backends get nothing until connections are re-established. An L7 proxy sees each stream (request) and can spread them, and gRPC's client-side balancing (e.g. round robin over several subchannels) achieves the same without a proxy. L4 cannot see individual RPCs inside the connection."
+   }
+  },
+  {
+   "title": "Algorithms: from round robin to least connections",
+   "body": "<ul><li><b>Round robin</b>: next backend in turn. Fine when requests cost about the same and backends are identical.</li><li><b>Weighted round robin</b>: heavier backends get proportionally more. NGINX uses a <b>smooth</b> variant so a 5:1:1 split interleaves (a a b a c a a) instead of sending five requests to a in a row. Step through it below.</li><li><b>Least connections / least outstanding requests</b>: send to the backend with the fewest in flight. Adapts to slow requests and slow backends, because a slow backend accumulates in-flight work. Needs accurate counts.</li><li><b>Random</b>: stateless, surprisingly OK at scale, but individual backends drift above average.</li><li><b>Hashing</b> (source IP, header, consistent hash): affinity for caches or sessions, at the cost of balance.</li></ul><p>Smooth weighted round robin: each pick, add each backend's weight to its current value, choose the largest, subtract the total weight from the winner.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       5,
+       1,
+       1
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "pick": 0
+      },
+      "state": "pick 1: current += weight -> [5, 1, 1]\nchoose max = a, subtract total 7 -> [-2, 1, 1]\nsequence so far: a",
+      "note": "a has the largest current weight, so a goes first."
+     },
+     {
+      "cells": [
+       3,
+       2,
+       2
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "pick": 0
+      },
+      "state": "pick 2: current += weight -> [3, 2, 2]\nchoose max = a, subtract total 7 -> [-4, 2, 2]\nsequence so far: a a",
+      "note": "a still leads (3 vs 2, 2), so a again."
+     },
+     {
+      "cells": [
+       1,
+       3,
+       3
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "pick": 1
+      },
+      "state": "pick 3: current += weight -> [1, 3, 3]\nchoose max = b, subtract total 7 -> [1, -4, 3]\nsequence so far: a a b",
+      "note": "b (3) beats a (1) and ties c (3); the tie goes to the lower index. Light backends get a turn early instead of waiting behind five a's."
+     },
+     {
+      "cells": [
+       6,
+       -3,
+       4
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "pick": 0
+      },
+      "state": "pick 4: current += weight -> [6, -3, 4]\nchoose max = a, subtract total 7 -> [-1, -3, 4]\nsequence so far: a a b a",
+      "note": "a again; c has been building up."
+     },
+     {
+      "cells": [
+       4,
+       -2,
+       5
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "pick": 2
+      },
+      "state": "pick 5: current += weight -> [4, -2, 5]\nchoose max = c, subtract total 7 -> [4, -2, -2]\nsequence so far: a a b a c",
+      "note": "c wins with 5 against a's 4."
+     },
+     {
+      "cells": [
+       9,
+       -1,
+       -1
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "pick": 0
+      },
+      "state": "pick 6: current += weight -> [9, -1, -1]\nchoose max = a, subtract total 7 -> [2, -1, -1]\nsequence so far: a a b a c a",
+      "note": "Back to a."
+     },
+     {
+      "cells": [
+       7,
+       0,
+       0
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "pick": 0
+      },
+      "state": "pick 7: current += weight -> [7, 0, 0]\nchoose max = a, subtract total 7 -> [0, 0, 0]\nsequence so far: a a b a c a a",
+      "note": "a again; all current weights return to 0 after 7 picks, so the cycle repeats: a a b a c a a."
+     }
+    ]
+   },
+   "check": {
+    "q": "Backends serve requests whose cost varies 100× (some are cheap lookups, some are big reports). Which statements are true?",
+    "options": [
+     "Round robin can pile several expensive requests on one backend while others idle",
+     "Least outstanding requests adapts, because a backend busy with big reports keeps a high in-flight count",
+     "Weighted round robin fixes it, as long as weights match each machine's hardware",
+     "Least connections over HTTP/1.1 keep-alive connections may measure connections, not the work in them",
+     "Random selection guarantees every backend the same load"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Round robin ignores request cost, so expensive requests can cluster. Least outstanding requests reacts to work actually in flight. Weights describe machine capacity, not per-request cost, so WRR still clusters heavy requests. With keep-alive, an idle connection counts the same as a busy one, so counting connections is a poor proxy for load. Random gives equal load only on average, with noticeable spread per backend."
+   }
+  },
+  {
+   "title": "Many balancers, stale data: power of two choices",
+   "body": "<p>Least connections assumes one balancer that sees every request. Real fleets have dozens of L7 proxies or thousands of client-side balancers, each with a partial, slightly stale view. If each one sends to the globally least-loaded backend, they all pick the same one at the same moment: a <b>herd</b> that overloads the \"best\" backend (made worse when a freshly restarted, cold backend looks emptiest).</p><p><b>Power of two choices (P2C)</b>: sample two backends at random and send to the less loaded. Mitzenmacher showed that for n requests into n backends, the maximum load drops from about log n / log log n (pure random) to about log log n: an exponential improvement from just one extra sample. Randomness breaks the herd, and comparing two keeps the tail short. In the lab, 10,000 requests over 100 backends gave a max of 102 with P2C versus 134 with pure random.</p><p>Envoy's default for <code>LEAST_REQUEST</code> with equal weights is P2C (configurable choice count). Many gRPC and Finagle balancers use similar ideas.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  R[\"request\"] --> S{\"sample 2 random backends\"}\n  S --> A[\"backend 7: 12 in flight\"]\n  S --> B[\"backend 42: 3 in flight\"]\n  B --> W[\"send to backend 42\"]\n  H[\"vs global least-loaded\"] -.->|\"every balancer picks the same one\"| HERD[\"herd overload\"]"
+   },
+   "check": {
+    "q": "50 independent proxies each track in-flight counts only for their own requests. Which statements are true?",
+    "options": [
+     "Global least-loaded selection can make all 50 proxies choose the same backend simultaneously",
+     "P2C avoids the herd because different proxies sample different pairs",
+     "P2C needs exact global load information to work",
+     "Sampling 3 instead of 2 gives a further, but much smaller, improvement",
+     "With P2C a cold, just-started backend can never receive a burst"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Identical deterministic choice from similar views produces a herd; random sampling spreads choices. P2C works with local, stale counts because it only needs to compare two candidates. Going from 1 to 2 choices is the big win; d choices improve the bound only by a constant factor (log log n / log d). A cold backend can still be chosen often if it looks empty, which is why proxies add slow start ramps."
+   }
+  },
+  {
+   "title": "Consistent hashing at L4: Maglev",
+   "body": "<p>An L4 fleet has a special problem: packets of one TCP connection may land on any balancer (ECMP hashing, or after a balancer is added or removed), and every one of them must send the connection to the <b>same backend</b>. Each balancer keeps a connection-tracking table, but a packet that arrives at a balancer that has never seen the flow needs a deterministic answer. So the choice must come from a hash of the 5-tuple that every balancer computes identically.</p><p><b>Maglev hashing</b> builds a lookup table of prime size M (Google used 65,537). Each backend gets a permutation of slots: <code>offset = h1(name) mod M</code>, <code>skip = h2(name) mod (M − 1) + 1</code>, slot j = <code>(offset + j × skip) mod M</code>. Backends take turns claiming their next free preferred slot until the table is full. Results:</p><ul><li><b>Balance</b>: each backend gets ⌊M/N⌋ or ⌈M/N⌉ slots (the turns guarantee it).</li><li><b>Minimal disruption</b>: removing a backend mostly reassigns only its own slots; in the lab, removing 1 of 10 backends moved only about 0.2% of the other slots.</li><li><b>Fast lookup</b>: one hash, one array index.</li></ul><p>Compared with a ring (Karger), Maglev trades a little disruption for near-perfect balance and O(1) lookup; compared with rendezvous hashing, lookup is O(1) instead of O(N).</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart TB\n  P[\"packet 5-tuple\"] --> H[\"hash mod M\"]\n  H --> T[\"lookup table: M = 65,537 slots\"]\n  T --> B[\"backend owning that slot\"]\n  subgraph build[\"table build\"]\n    PA[\"A: offset 3, skip 5 -> 3,1,6,4,2,0,5\"]\n    PB[\"B: offset 0, skip 3 -> 0,3,6,2,5,1,4\"]\n    PA --> TURN[\"take turns, claim next free slot\"]\n    PB --> TURN\n    TURN --> TBL[\"M=7 table: B A B A A A B\"]\n  end"
+   },
+   "check": {
+    "q": "Work the tiny example: M = 7, A has permutation 3,1,6,4,2,0,5 and B has 0,3,6,2,5,1,4; A goes first each round. Which statements are true?",
+    "options": [
+     "Round 1: A takes slot 3, B takes slot 0",
+     "Round 2: A takes slot 1, B skips taken slot 3 and takes slot 6",
+     "Final table (slots 0..6) is B A B A A A B",
+     "A and B each end up with exactly 3.5 slots",
+     "If M were not prime, skips could cycle through only some slots, and a permutation might never reach a free slot"
+    ],
+    "answer": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "why": "Round 1: A gets 3, B gets 0. Round 2: A's next is 1 (free); B's next is 3 (taken), then 6. Round 3: A tries 6 (taken), gets 4; B gets 2. Round 4: A tries 2 and 0 (taken), gets 5. Table: 0 B, 1 A, 2 B, 3 A, 4 A, 5 A, 6 B, so A has 4 and B has 3 (slots are whole; counts differ by at most one). A prime M makes every skip in 1..M−1 coprime with M, so each permutation visits every slot."
+   }
+  },
+  {
+   "title": "How real systems do it: Maglev, Envoy, cloud LBs and failure handling",
+   "body": "<ul><li><b>Google Maglev</b> (NSDI 2016): software L4 balancers on commodity Linux servers. Routers spread a VIP's packets over Maglev machines with ECMP; each Maglev looks up a connection-tracking table, falls back to Maglev hashing for new flows, and encapsulates packets (GRE) to the backend, which replies directly to the client (direct server return). Losing a Maglev machine only moves ECMP flows to others, which compute the same hash.</li><li><b>Facebook Katran</b>: an L4 balancer built on XDP/eBPF, also using a Maglev-style consistent hash.</li><li><b>Envoy</b>: L7 proxy with round robin, least request (P2C by default), ring hash, Maglev, random. Active health checks plus <b>outlier detection</b> (eject hosts after consecutive 5xx), <b>slow start</b> for new hosts, and a <b>panic threshold</b> (default 50%): if too few hosts look healthy, it balances across all hosts, assuming the health checks are what is broken.</li><li><b>AWS</b>: NLB is L4 (flow hash on the 5-tuple, very high connection rates, static IPs); ALB is L7 (path/host routing, round robin or least outstanding requests).</li><li><b>HAProxy / NGINX</b>: roundrobin, leastconn, source/URI hashing; NGINX's weighted RR is the smooth variant from step 3.</li></ul><p>Always: <b>connection draining</b> before removing a backend, health checks that test real dependencies but not so deeply that one shared dependency failing ejects everything.</p>",
+   "check": {
+    "q": "A bad config makes the health-check endpoint return 500 on 80% of hosts, while they actually serve user traffic fine. With Envoy defaults, what happens?",
+    "options": [
+     "Healthy hosts drop below the 50% panic threshold, so Envoy balances across all hosts",
+     "Traffic is concentrated on the 20% that pass, likely overloading them",
+     "Envoy stops all traffic until an operator intervenes",
+     "Panic mode exists precisely because a mass health-check failure is more often a checking bug than a real mass outage"
+    ],
+    "answer": [
+     0,
+     3
+    ],
+    "why": "With only 20% passing, below the default 50% panic threshold, Envoy ignores health status and spreads load over every host. That avoids squeezing everything onto 20% (which would happen without panic mode), and Envoy keeps serving rather than stopping. The design reason is that 'most hosts unhealthy at once' usually means the check or its dependency is broken."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "1. Requirements",
+   "prompt": "<p>Design the load-balancing tier for a public API: HTTPS and gRPC, 1 M requests/s at peak, two regions. List what you need to know before choosing anything.</p>",
+   "hints": [
+    "Protocols and connection patterns (short HTTP/1.1, long gRPC, WebSockets).",
+    "TLS, affinity, latency budget, failure goals, who runs the LB (cloud vs self-hosted)."
+   ],
+   "reference": "<p>Protocols (HTTP/1.1, HTTP/2 gRPC streams, WebSockets: long-lived connections change the algorithm); new connections per second (assume 100 K/s) vs requests per second (1 M/s); TLS termination where, and certificate management; need for affinity (none: stateless services); routing rules (by path and host); latency budget for the LB tier (under 2 ms p99); failure goals (survive loss of any LB machine, any zone, one region); response size (avg 5 KB) for bandwidth; managed cloud LB vs self-run.</p>",
+   "rubric": [
+    "distinguishes connections/s from requests/s",
+    "asks about long-lived protocols",
+    "asks where TLS terminates",
+    "states failure goals for the LB tier itself"
+   ]
+  },
+  {
+   "title": "2. Capacity estimate",
+   "prompt": "<p>Estimate how many L7 proxies you need per region and the bandwidth through the tier. Assume one proxy handles 40 K req/s with TLS at 70% target, average response 5 KB, and each region must take the full load if the other fails.</p>",
+   "hints": [
+    "Usable per proxy: 40 K × 0.7.",
+    "Bandwidth = 1 M × 5 KB."
+   ],
+   "reference": "<p>Per region (sized for full failover): 1,000,000 / 28,000 ≈ 36 proxies, + 2 spare = 38 per region. Bandwidth: 1 M × 5 KB = 5 GB/s ≈ 40 Gbps of responses at peak, so several 25 Gbps NICs across the L7 fleet, and at the L4 tier direct server return keeps response bytes off the L4 machines (they only see the smaller request direction).</p>",
+   "rubric": [
+    "divides by usable capacity",
+    "sizes each region for full failover",
+    "computes ≈40 Gbps",
+    "notes DSR keeps responses off L4"
+   ]
+  },
+  {
+   "title": "3. Layered high-level design",
+   "prompt": "<p>Draw the path from the client to a service pod and say what each layer is for. Name one alternative you reject.</p>",
+   "hints": [
+    "DNS/GSLB → anycast/ECMP → L4 → L7 → pods.",
+    "Why not one big pair of hardware load balancers?"
+   ],
+   "reference": "<p>GeoDNS/GSLB picks a region by latency and health. Each region announces a VIP; routers ECMP-hash flows across a fleet of L4 balancers (Maglev/Katran style or a cloud NLB), which pick an L7 proxy by consistent hash. L7 proxies (Envoy) terminate TLS, route by host/path, balance per request to pods discovered via service discovery, retry and emit metrics. Internal service-to-service calls use client-side or sidecar balancing. Rejected: an active-standby pair of hardware appliances: capacity is capped by one box, failover is all-or-nothing, and scaling means buying bigger boxes, the opposite of the scale-out fleet.</p>",
+   "rubric": [
+    "includes DNS/GSLB, L4 and L7 roles",
+    "explains ECMP spreading over an L4 fleet",
+    "per-request balancing at L7 for gRPC",
+    "rejects a single appliance pair with reasons"
+   ]
+  },
+  {
+   "title": "4. Choose the L7 algorithm",
+   "prompt": "<p>Request costs vary widely and you run 38 proxies per region. Choose the algorithm and its extras, and say why you reject the others.</p>",
+   "hints": [
+    "Many balancers, stale views.",
+    "What about new pods, and pods on bigger machines?"
+   ],
+   "reference": "<p>Least outstanding requests with power of two choices: adapts to slow requests and slow pods using each proxy's local in-flight counts, and avoids the herd that global least-loaded selection causes across 38 proxies. Add weights when pods differ in size, slow start (ramp traffic to new pods over 30 to 60 s so JIT and caches warm), and outlier ejection. Rejected: round robin (ignores request cost), least connections on keep-alive connections (counts idle connections), and pure hashing (no load awareness, hot keys).</p>",
+   "rubric": [
+    "picks P2C least-request",
+    "explains herd avoidance",
+    "adds slow start and weights",
+    "rejects RR and hashing with specific reasons"
+   ]
+  },
+  {
+   "title": "5. Deep dive: keep connections stable at L4",
+   "prompt": "<p>An L4 balancer machine is removed for maintenance. Explain how established TCP connections survive and how new ones are placed.</p>",
+   "hints": [
+    "ECMP moves that machine's flows to other L4 machines.",
+    "Those machines never saw the flows. What do they use?"
+   ],
+   "reference": "<p>Routers withdraw the machine's route (BGP), and ECMP rehashes its flows onto other L4 machines. Those machines have no connection-tracking entry for the flows, so they fall back to the consistent hash (Maglev table) of the 5-tuple. Because every L4 machine builds the same table from the same backend list, they choose the same backend the original machine chose, and the TCP connection continues. New connections are hashed the same way and then recorded in connection tracking, which also protects them if the backend set changes later (the tracked entry wins over the new table). Remaining risk: if the backend set changes and the flow moves L4 machines at the same time, Maglev's small disruption can break a few connections.</p>",
+   "rubric": [
+    "ECMP rehashing after route withdrawal",
+    "consistent hash gives same backend on any L4 machine",
+    "connection tracking takes precedence for known flows",
+    "names the residual disruption case"
+   ]
+  },
+  {
+   "title": "6. Failure handling",
+   "prompt": "<p>List how the tier handles: a backend dying, a backend slowly degrading, a proxy dying, a mass health-check failure, and a whole region failing.</p>",
+   "hints": [
+    "Active vs passive health checks.",
+    "Panic threshold; draining; GSLB."
+   ],
+   "reference": "<p>Dead backend: active health checks (every few seconds) and passive detection (connection errors) remove it; idempotent requests retry on another pod within a retry budget. Degrading backend: outlier detection on consecutive 5xx or latency ejects it temporarily; P2C already sends it less because its in-flight count rises. Proxy dies: the L4 tier health-checks proxies and rehashes; clients retry. Mass health-check failure: panic threshold keeps traffic flowing across all hosts; alert on it. Deploys: connection draining and slow start. Region failure: GSLB stops returning that region (minutes, bounded by TTL), and the surviving region is pre-sized for full load.</p>",
+   "rubric": [
+    "active and passive health checks",
+    "outlier ejection for gray failure",
+    "retries limited by a budget and to idempotent requests",
+    "panic threshold or equivalent",
+    "region failover sized in advance"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why does an L4 load balancer handle gRPC traffic poorly, and what are the two fixes?",
+   "rubric": [
+    "HTTP/2 multiplexes many requests on one long-lived connection",
+    "L4 balances per connection",
+    "fix 1: L7 proxy balancing per stream",
+    "fix 2: client-side balancing over several connections"
+   ],
+   "model": "<p>gRPC runs over HTTP/2, which multiplexes all calls from a client over one long-lived connection. L4 decides once per connection, so each client is pinned to one backend for hours, and new backends get nothing. Fix with an L7 proxy that terminates HTTP/2 and balances each stream, or with client-side balancing where the client opens subchannels to several backends and spreads calls itself (optionally with max connection age to force periodic rebalancing).</p>"
+  },
+  {
+   "q": "Why can 'send to the least-loaded backend' be worse than random when there are many balancers?",
+   "rubric": [
+    "each balancer has stale, partial information",
+    "deterministic choice makes them agree",
+    "herd overloads the chosen backend",
+    "P2C adds randomness while still preferring less load"
+   ],
+   "model": "<p>Each balancer sees only its own in-flight counts, updated after the fact. When a backend looks least loaded, every balancer picks it in the same instant, so it receives a burst many times its fair share, then looks busy and everyone moves to the next one: oscillation. Random choices do not coordinate, so they do not herd. P2C keeps that randomness but compares two samples, which cuts the max load dramatically.</p>"
+  },
+  {
+   "q": "When would you choose hash-based balancing despite worse load balance?",
+   "rubric": [
+    "cache affinity (local caches, sharded caches)",
+    "stateful connections or sessions",
+    "L4 consistency across LB fleet",
+    "bounded-load consistent hashing to cap imbalance"
+   ],
+   "model": "<p>When the backend keeps useful local state: a per-node cache that gets far better hit ratios when the same keys always go to the same node, sticky protocol state, or the L4 need for every balancer to pick the same backend for a flow. Mitigate the imbalance with virtual nodes, Maglev's balanced table, or consistent hashing with bounded loads (spill to the next node when one exceeds, say, 125% of average), an algorithm published by Google researchers (Mirrokni, Thorup, Zadimoghaddam) and available in HAProxy as hash-balance-factor.</p>"
+  }
+ ],
+ "test": [
+  {
+   "q": "What does an L4 load balancer pick a backend for?",
+   "options": [
+    "Each HTTP request",
+    "Each TCP connection or UDP flow",
+    "Each TLS record",
+    "Each DNS query"
+   ],
+   "answer": 1,
+   "why": "L4 sees IPs and ports and keeps all packets of one connection on one backend."
+  },
+  {
+   "q": "Smooth weighted round robin with weights a=5, b=1, c=1. What are the first 7 picks?",
+   "options": [
+    "a a a a a b c",
+    "a b c a a a a",
+    "a a b a c a a",
+    "b c a a a a a"
+   ],
+   "answer": 2,
+   "why": "Current weights after picks: a wins twice, then b (3, beating a at 1 and tying c), a, c (5), a, a; all return to zero after 7."
+  },
+  {
+   "q": "Why does power of two choices beat global least-loaded selection in a large fleet of balancers?",
+   "options": [
+    "It uses exact global load",
+    "It needs no load information at all",
+    "Random sampling stops balancers from herding onto the same backend, while comparing two keeps the tail short",
+    "It always picks the least-loaded backend"
+   ],
+   "answer": 2,
+   "why": "P2C works with stale local data; randomness prevents synchronised choices."
+  },
+  {
+   "q": "Maglev with M = 65,537 and 10 backends. How many table slots does each backend own?",
+   "options": [
+    "Exactly 6,553 or 6,554",
+    "Anywhere from 0 to 65,537",
+    "Exactly 65,537 / 10 = 6,553.7",
+    "It depends on traffic"
+   ],
+   "answer": 0,
+   "why": "Backends take turns claiming slots, so counts are ⌊M/N⌋ or ⌈M/N⌉."
+  },
+  {
+   "q": "Why must the Maglev table size M be prime?",
+   "options": [
+    "Hashing is faster mod a prime",
+    "So any skip in 1..M−1 is coprime with M and each permutation visits every slot",
+    "It reduces memory",
+    "Primes balance load by traffic volume"
+   ],
+   "answer": 1,
+   "why": "If gcd(skip, M) > 1 the permutation cycles over a subset and may never find a free slot."
+  },
+  {
+   "q": "In Envoy, 70% of hosts fail health checks at once. With the default panic threshold, what happens?",
+   "options": [
+    "Traffic goes only to the 30% healthy hosts",
+    "Envoy returns 503 for all requests",
+    "Envoy restarts the failed hosts",
+    "Envoy balances across all hosts, ignoring health status"
+   ],
+   "answer": 3,
+   "why": "Below 50% healthy, Envoy enters panic mode and uses all hosts, assuming the checks are wrong."
+  },
+  {
+   "q": "Which algorithm fits short, uniform requests to identical stateless backends behind one balancer?",
+   "options": [
+    "Round robin",
+    "Source-IP hash",
+    "Maglev",
+    "Least connections with slow start"
+   ],
+   "answer": 0,
+   "why": "When requests and backends are uniform, round robin is simplest and balanced. Hashing adds imbalance for no benefit."
+  },
+  {
+   "q": "What is direct server return?",
+   "options": [
+    "The backend sends responses straight to the client, bypassing the L4 balancer",
+    "The client connects to backends without DNS",
+    "The balancer caches responses",
+    "The server returns a redirect"
+   ],
+   "answer": 0,
+   "why": "With DSR (as in Maglev's GRE-encapsulated forwarding) only the request direction goes through the L4 balancer, which matters because responses are usually much larger."
+  },
+  {
+   "q": "A new pod joins and the L7 balancer uses least outstanding requests. What is the risk and the fix?",
+   "options": [
+    "No risk; it has zero load",
+    "It gets a burst while its caches and JIT are cold; use slow start",
+    "It never receives traffic; use round robin",
+    "It causes DNS cache misses; lower TTL"
+   ],
+   "answer": 1,
+   "why": "An empty pod looks least loaded and gets flooded while cold. Slow start ramps its weight over a warm-up window."
+  }
+ ],
+ "recall": [
+  {
+   "q": "L4 vs L7 in one line?",
+   "a": "<p>L4: per connection, fast, protocol-blind, DSR possible. L7: per request, TLS + routing + retries, more CPU.</p>"
+  },
+  {
+   "q": "Smooth WRR rule?",
+   "a": "<p>Each pick: current += weight for all; pick max; winner -= total weight. 5:1:1 → a a b a c a a.</p>"
+  },
+  {
+   "q": "Power of two choices?",
+   "a": "<p>Sample two backends, pick the less loaded. Max load ~log log n vs ~log n / log log n for random; avoids herds.</p>"
+  },
+  {
+   "q": "Maglev permutation?",
+   "a": "<p>offset = h1 mod M, skip = h2 mod (M−1) + 1, slot j = (offset + j·skip) mod M; M prime (65,537); take turns filling.</p>"
+  },
+  {
+   "q": "Why consistent hashing at L4?",
+   "a": "<p>Any L4 machine receiving a flow (after ECMP changes) must choose the same backend without shared state.</p>"
+  },
+  {
+   "q": "Why is gRPC bad behind L4?",
+   "a": "<p>One long-lived HTTP/2 connection carries all calls, so L4 pins each client to one backend.</p>"
+  },
+  {
+   "q": "Envoy panic threshold?",
+   "a": "<p>Default 50%: if fewer hosts are healthy, balance across all hosts, since the checks are likely wrong.</p>"
+  },
+  {
+   "q": "Three protections when adding or removing backends?",
+   "a": "<p>Slow start for new hosts, connection draining for leaving hosts, outlier ejection for degrading hosts.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Implement four balancers: NGINX-style <b>smooth weighted round robin</b>, <b>least connections</b>, <b>power of two choices</b> with an injected random source, and the <b>Maglev</b> lookup table (with injectable hashes so a 7-slot table can be checked by hand, plus a 65,537-slot balance and disruption test). Hash functions are given. Needs Java 17+.</p>",
+  "filename": "LoadBalancers.java",
+  "run": "java LoadBalancers.java",
+  "rubric": [
+   "smooth WRR interleaves 5:1:1 as a a b a c a a and skips zero weights",
+   "least connections breaks ties by lowest index and rejects releasing an idle backend",
+   "P2C redraws until the two samples differ and keeps the first on ties",
+   "Maglev uses floorMod offsets, skip in [1, M−1], and takes turns until all M slots are full",
+   "empty backend lists throw IllegalStateException"
+  ],
+  "starter": "import java.util.*;\nimport java.util.function.IntUnaryOperator;\nimport java.util.function.Supplier;\n\npublic class LoadBalancers {\n\n    public static void main(String[] args) {\n        // ---- smooth weighted round robin (nginx) ----\n        check(\"swrr 5:1:1 interleaves\", () -> picks(new SmoothWrr(List.of(\"a\", \"b\", \"c\"), new int[]{5, 1, 1}), 7), \"a a b a c a a\");\n        check(\"swrr equal weights is plain round robin\", () -> picks(new SmoothWrr(List.of(\"x\", \"y\", \"z\"), new int[]{1, 1, 1}), 6), \"x y z x y z\");\n        check(\"swrr single backend\", () -> picks(new SmoothWrr(List.of(\"solo\"), new int[]{3}), 3), \"solo solo solo\");\n        check(\"swrr counts match weights over a cycle\", () -> {\n            SmoothWrr w = new SmoothWrr(List.of(\"a\", \"b\", \"c\"), new int[]{3, 2, 1});\n            Map<String, Integer> c = new TreeMap<>();\n            for (int i = 0; i < 600; i++) c.merge(w.next(), 1, Integer::sum);\n            return c.toString();\n        }, \"{a=300, b=200, c=100}\");\n        check(\"swrr zero-weight backend never picked\", () -> picks(new SmoothWrr(List.of(\"a\", \"drain\"), new int[]{1, 0}), 3), \"a a a\");\n        check(\"swrr empty pool\", () -> { try { new SmoothWrr(List.of(), new int[0]).next(); return \"picked\"; }\n                                         catch (IllegalStateException e) { return \"no backend\"; } }, \"no backend\");\n\n        // ---- least connections ----\n        check(\"least-conn picks idle, ties go to lowest index\", () -> {\n            LeastConn lc = new LeastConn(3);\n            int a = lc.acquire(), b = lc.acquire(), c = lc.acquire(); // 0,1,2\n            lc.release(1);\n            return a + \"\" + b + c + lc.acquire() + lc.acquire();      // 1 (idle), then 0 (tie, lowest)\n        }, \"01210\");\n        check(\"least-conn follows slow backend\", () -> {\n            LeastConn lc = new LeastConn(2);\n            for (int i = 0; i < 10; i++) { int k = lc.acquire(); if (k == 1) lc.release(1); } // backend 1 finishes instantly\n            return Arrays.toString(lc.active());\n        }, \"[1, 0]\");\n        check(\"least-conn release of idle backend is rejected\", () -> { try { new LeastConn(2).release(0); return \"ok\"; }\n                                                                    catch (IllegalStateException e) { return \"rejected\"; } }, \"rejected\");\n\n        // ---- power of two choices ----\n        check(\"p2c picks the less loaded of the two sampled\", () -> {\n            int[] load = {5, 1, 9, 0};\n            Iterator<Integer> script = List.of(0, 2).iterator();        // samples 0 and 2 -> picks 0 (5 < 9)\n            return P2C.pick(load, bound -> script.next());\n        }, 0);\n        check(\"p2c never samples the same backend twice\", () -> {\n            int[] load = {7, 3};\n            Iterator<Integer> script = List.of(0, 0, 0, 1).iterator();   // second draw repeats 0 twice, then 1\n            return P2C.pick(load, bound -> script.next());\n        }, 1);\n        check(\"p2c tie keeps the first sample\", () -> {\n            int[] load = {2, 2, 2};\n            Iterator<Integer> script = List.of(2, 1).iterator();\n            return P2C.pick(load, bound -> script.next());\n        }, 2);\n        check(\"p2c with one backend\", () -> P2C.pick(new int[]{4}, bound -> 0), 0);\n        check(\"p2c max load far below uniform random (100 backends, 10k requests)\", () -> {\n            Random r1 = new Random(42), r2 = new Random(42);\n            int[] p2c = new int[100], rnd = new int[100];\n            for (int i = 0; i < 10_000; i++) {\n                p2c[P2C.pick(p2c, r1::nextInt)]++;\n                rnd[r2.nextInt(100)]++;\n            }\n            int maxP = Arrays.stream(p2c).max().getAsInt(), maxR = Arrays.stream(rnd).max().getAsInt();\n            return maxP <= 103 && maxR >= 115;\n        }, true);\n\n        // ---- Maglev hashing ----\n        List<String> ten = new ArrayList<>();\n        for (int i = 0; i < 10; i++) ten.add(\"be-\" + i);\n        check(\"maglev fills every slot\", () -> { Maglev m = new Maglev(ten, 65_537); return Arrays.stream(m.table()).allMatch(x -> x >= 0); }, true);\n        check(\"maglev balance: slots per backend differ by at most 1\", () -> {\n            int[] cnt = new int[10];\n            for (int x : new Maglev(ten, 65_537).table()) cnt[x]++;\n            return Arrays.stream(cnt).max().getAsInt() - Arrays.stream(cnt).min().getAsInt() <= 1;\n        }, true);\n        check(\"maglev small table by hand (M=7, 2 backends)\", () -> Arrays.toString(new Maglev(List.of(\"A\", \"B\"), 7, s -> s.equals(\"A\") ? 3 : 0, s -> s.equals(\"A\") ? 4 : 2).table()),\n              \"[1, 0, 1, 0, 0, 0, 1]\");\n        check(\"maglev same key -> same backend\", () -> {\n            Maglev m = new Maglev(ten, 65_537);\n            return m.lookup(\"flow 10.0.0.1:5555->10.1.1.1:443\").equals(m.lookup(\"flow 10.0.0.1:5555->10.1.1.1:443\"));\n        }, true);\n        check(\"maglev removing 1 of 10 backends moves few other slots\", () -> {\n            int[] before = new Maglev(ten, 65_537).table();\n            List<String> nine = new ArrayList<>(ten); nine.remove(\"be-3\");\n            int[] after = new Maglev(nine, 65_537).table();\n            int moved = 0, kept = 0;\n            for (int i = 0; i < before.length; i++) {\n                if (ten.get(before[i]).equals(\"be-3\")) continue;            // these must move\n                kept++;\n                if (!ten.get(before[i]).equals(nine.get(after[i]))) moved++;\n            }\n            return moved * 100.0 / kept < 5.0;                               // well under 5% disruption\n        }, true);\n        check(\"maglev empty backend list\", () -> { try { new Maglev(List.of(), 7).lookup(\"k\"); return \"picked\"; }\n                                                    catch (IllegalStateException e) { return \"no backend\"; } }, \"no backend\");\n        if (failed > 0) { System.out.println(failed + \" test(s) failed\"); System.exit(1); }\n        System.out.println(\"all tests passed\");\n    }\n\n    static String picks(SmoothWrr w, int n) {\n        StringJoiner j = new StringJoiner(\" \");\n        for (int i = 0; i < n; i++) j.add(w.next());\n        return j.toString();\n    }\n\n    static int failed = 0;\n\n    static void check(String name, Supplier<Object> actual, Object expected) {\n        Object got;\n        try { got = actual.get(); }\n        catch (RuntimeException e) { got = \"threw \" + e.getClass().getSimpleName(); }\n        if (Objects.equals(got, expected)) System.out.println(\"PASS \" + name);\n        else { failed++; System.out.println(\"FAIL \" + name + \": expected \" + expected + \", got \" + got); }\n    }\n}\n\n/** nginx-style smooth weighted round robin. */\nclass SmoothWrr {\n    final List<String> backends;\n    final int[] weight;\n    final int[] current;\n\n    SmoothWrr(List<String> backends, int[] weights) {\n        this.backends = backends;\n        this.weight = weights.clone();\n        this.current = new int[weights.length];\n    }\n\n    /** Each pick: add every weight to its current value; choose the largest current (ties: lowest index);\n     *  subtract the total weight from the chosen one. Throw IllegalStateException if nothing can be picked. */\n    String next() {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n}\n\n/** Least connections over n backends. */\nclass LeastConn {\n    final int[] active;\n\n    LeastConn(int n) { active = new int[n]; }\n\n    /** Pick the backend with the fewest active connections (ties: lowest index), count it, return its index. */\n    int acquire() {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** A connection to backend i finished. Releasing an idle backend is a bug: IllegalStateException. */\n    void release(int i) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    int[] active() { return active.clone(); }\n}\n\n/** Power of two random choices. */\nclass P2C {\n    /** rnd.applyAsInt(bound) returns a value in [0, bound). Draw a first index i, then draw again until you get\n     *  j != i (skip if only one backend). Return whichever has lower load; on a tie return i. Does not change load. */\n    static int pick(int[] load, IntUnaryOperator rnd) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n}\n\n/** Maglev consistent hashing (Google, NSDI 2016). */\nclass Maglev {\n    final List<String> backends;\n    final int m;\n    final int[] entry;\n\n    Maglev(List<String> backends, int m) {\n        this(backends, m, s -> Maglev.hash(s, 0x9E3779B97F4A7C15L), s -> Maglev.hash(s, 0xC2B2AE3D27D4EB4FL));\n    }\n\n    /** offsetHash and skipHash are injectable so a tiny table can be worked out by hand. m must be prime. */\n    Maglev(List<String> backends, int m, java.util.function.ToLongFunction<String> offsetHash,\n           java.util.function.ToLongFunction<String> skipHash) {\n        this.backends = backends;\n        this.m = m;\n        this.entry = new int[m];\n        Arrays.fill(entry, -1);\n        if (!backends.isEmpty()) populate(offsetHash, skipHash);\n    }\n\n    /** For backend i: offset = offsetHash mod M, skip = skipHash mod (M - 1) + 1,\n     *  permutation[i][j] = (offset + j * skip) mod M.\n     *  Take turns over backends 0..N-1: each claims the next slot of its own permutation that is still free,\n     *  until all M slots are filled. Use Math.floorMod for non-negative results. */\n    void populate(java.util.function.ToLongFunction<String> offsetHash, java.util.function.ToLongFunction<String> skipHash) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    /** Backend name for a flow key: entry[hash(key) mod M]. IllegalStateException when there are no backends. */\n    String lookup(String key) {\n        // TODO: implement\n        throw new UnsupportedOperationException(\"TODO\");\n    }\n\n    int[] table() { return entry.clone(); }\n\n    /** Given: seeded FNV-1a 64 with a final mix. Deterministic across JVMs. */\n    static long hash(String s, long seed) {\n        long h = 0xcbf29ce484222325L ^ seed;\n        for (int i = 0; i < s.length(); i++) { h ^= s.charAt(i); h *= 0x100000001b3L; }\n        h ^= (h >>> 33); h *= 0xff51afd7ed558ccdL; h ^= (h >>> 33);\n        return h;\n    }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.IntUnaryOperator;\nimport java.util.function.Supplier;\n\npublic class LoadBalancers {\n\n    public static void main(String[] args) {\n        // ---- smooth weighted round robin (nginx) ----\n        check(\"swrr 5:1:1 interleaves\", () -> picks(new SmoothWrr(List.of(\"a\", \"b\", \"c\"), new int[]{5, 1, 1}), 7), \"a a b a c a a\");\n        check(\"swrr equal weights is plain round robin\", () -> picks(new SmoothWrr(List.of(\"x\", \"y\", \"z\"), new int[]{1, 1, 1}), 6), \"x y z x y z\");\n        check(\"swrr single backend\", () -> picks(new SmoothWrr(List.of(\"solo\"), new int[]{3}), 3), \"solo solo solo\");\n        check(\"swrr counts match weights over a cycle\", () -> {\n            SmoothWrr w = new SmoothWrr(List.of(\"a\", \"b\", \"c\"), new int[]{3, 2, 1});\n            Map<String, Integer> c = new TreeMap<>();\n            for (int i = 0; i < 600; i++) c.merge(w.next(), 1, Integer::sum);\n            return c.toString();\n        }, \"{a=300, b=200, c=100}\");\n        check(\"swrr zero-weight backend never picked\", () -> picks(new SmoothWrr(List.of(\"a\", \"drain\"), new int[]{1, 0}), 3), \"a a a\");\n        check(\"swrr empty pool\", () -> { try { new SmoothWrr(List.of(), new int[0]).next(); return \"picked\"; }\n                                         catch (IllegalStateException e) { return \"no backend\"; } }, \"no backend\");\n\n        // ---- least connections ----\n        check(\"least-conn picks idle, ties go to lowest index\", () -> {\n            LeastConn lc = new LeastConn(3);\n            int a = lc.acquire(), b = lc.acquire(), c = lc.acquire(); // 0,1,2\n            lc.release(1);\n            return a + \"\" + b + c + lc.acquire() + lc.acquire();      // 1 (idle), then 0 (tie, lowest)\n        }, \"01210\");\n        check(\"least-conn follows slow backend\", () -> {\n            LeastConn lc = new LeastConn(2);\n            for (int i = 0; i < 10; i++) { int k = lc.acquire(); if (k == 1) lc.release(1); } // backend 1 finishes instantly\n            return Arrays.toString(lc.active());\n        }, \"[1, 0]\");\n        check(\"least-conn release of idle backend is rejected\", () -> { try { new LeastConn(2).release(0); return \"ok\"; }\n                                                                    catch (IllegalStateException e) { return \"rejected\"; } }, \"rejected\");\n\n        // ---- power of two choices ----\n        check(\"p2c picks the less loaded of the two sampled\", () -> {\n            int[] load = {5, 1, 9, 0};\n            Iterator<Integer> script = List.of(0, 2).iterator();        // samples 0 and 2 -> picks 0 (5 < 9)\n            return P2C.pick(load, bound -> script.next());\n        }, 0);\n        check(\"p2c never samples the same backend twice\", () -> {\n            int[] load = {7, 3};\n            Iterator<Integer> script = List.of(0, 0, 0, 1).iterator();   // second draw repeats 0 twice, then 1\n            return P2C.pick(load, bound -> script.next());\n        }, 1);\n        check(\"p2c tie keeps the first sample\", () -> {\n            int[] load = {2, 2, 2};\n            Iterator<Integer> script = List.of(2, 1).iterator();\n            return P2C.pick(load, bound -> script.next());\n        }, 2);\n        check(\"p2c with one backend\", () -> P2C.pick(new int[]{4}, bound -> 0), 0);\n        check(\"p2c max load far below uniform random (100 backends, 10k requests)\", () -> {\n            Random r1 = new Random(42), r2 = new Random(42);\n            int[] p2c = new int[100], rnd = new int[100];\n            for (int i = 0; i < 10_000; i++) {\n                p2c[P2C.pick(p2c, r1::nextInt)]++;\n                rnd[r2.nextInt(100)]++;\n            }\n            int maxP = Arrays.stream(p2c).max().getAsInt(), maxR = Arrays.stream(rnd).max().getAsInt();\n            return maxP <= 103 && maxR >= 115;\n        }, true);\n\n        // ---- Maglev hashing ----\n        List<String> ten = new ArrayList<>();\n        for (int i = 0; i < 10; i++) ten.add(\"be-\" + i);\n        check(\"maglev fills every slot\", () -> { Maglev m = new Maglev(ten, 65_537); return Arrays.stream(m.table()).allMatch(x -> x >= 0); }, true);\n        check(\"maglev balance: slots per backend differ by at most 1\", () -> {\n            int[] cnt = new int[10];\n            for (int x : new Maglev(ten, 65_537).table()) cnt[x]++;\n            return Arrays.stream(cnt).max().getAsInt() - Arrays.stream(cnt).min().getAsInt() <= 1;\n        }, true);\n        check(\"maglev small table by hand (M=7, 2 backends)\", () -> Arrays.toString(new Maglev(List.of(\"A\", \"B\"), 7, s -> s.equals(\"A\") ? 3 : 0, s -> s.equals(\"A\") ? 4 : 2).table()),\n              \"[1, 0, 1, 0, 0, 0, 1]\");\n        check(\"maglev same key -> same backend\", () -> {\n            Maglev m = new Maglev(ten, 65_537);\n            return m.lookup(\"flow 10.0.0.1:5555->10.1.1.1:443\").equals(m.lookup(\"flow 10.0.0.1:5555->10.1.1.1:443\"));\n        }, true);\n        check(\"maglev removing 1 of 10 backends moves few other slots\", () -> {\n            int[] before = new Maglev(ten, 65_537).table();\n            List<String> nine = new ArrayList<>(ten); nine.remove(\"be-3\");\n            int[] after = new Maglev(nine, 65_537).table();\n            int moved = 0, kept = 0;\n            for (int i = 0; i < before.length; i++) {\n                if (ten.get(before[i]).equals(\"be-3\")) continue;            // these must move\n                kept++;\n                if (!ten.get(before[i]).equals(nine.get(after[i]))) moved++;\n            }\n            return moved * 100.0 / kept < 5.0;                               // well under 5% disruption\n        }, true);\n        check(\"maglev empty backend list\", () -> { try { new Maglev(List.of(), 7).lookup(\"k\"); return \"picked\"; }\n                                                    catch (IllegalStateException e) { return \"no backend\"; } }, \"no backend\");\n        if (failed > 0) { System.out.println(failed + \" test(s) failed\"); System.exit(1); }\n        System.out.println(\"all tests passed\");\n    }\n\n    static String picks(SmoothWrr w, int n) {\n        StringJoiner j = new StringJoiner(\" \");\n        for (int i = 0; i < n; i++) j.add(w.next());\n        return j.toString();\n    }\n\n    static int failed = 0;\n\n    static void check(String name, Supplier<Object> actual, Object expected) {\n        Object got;\n        try { got = actual.get(); }\n        catch (RuntimeException e) { got = \"threw \" + e.getClass().getSimpleName(); }\n        if (Objects.equals(got, expected)) System.out.println(\"PASS \" + name);\n        else { failed++; System.out.println(\"FAIL \" + name + \": expected \" + expected + \", got \" + got); }\n    }\n}\n\n/** nginx-style smooth weighted round robin. */\nclass SmoothWrr {\n    final List<String> backends;\n    final int[] weight;\n    final int[] current;\n\n    SmoothWrr(List<String> backends, int[] weights) {\n        this.backends = backends;\n        this.weight = weights.clone();\n        this.current = new int[weights.length];\n    }\n\n    /** Each pick: add every weight to its current value; choose the largest current (ties: lowest index);\n     *  subtract the total weight from the chosen one. Throw IllegalStateException if nothing can be picked. */\n    String next() {\n        int total = 0, best = -1;\n        for (int i = 0; i < weight.length; i++) {\n            if (weight[i] <= 0) continue;\n            current[i] += weight[i];\n            total += weight[i];\n            if (best < 0 || current[i] > current[best]) best = i;\n        }\n        if (best < 0) throw new IllegalStateException(\"no backend\");\n        current[best] -= total;\n        return backends.get(best);\n    }\n}\n\n/** Least connections over n backends. */\nclass LeastConn {\n    final int[] active;\n\n    LeastConn(int n) { active = new int[n]; }\n\n    /** Pick the backend with the fewest active connections (ties: lowest index), count it, return its index. */\n    int acquire() {\n        int best = 0;\n        for (int i = 1; i < active.length; i++) if (active[i] < active[best]) best = i;\n        active[best]++;\n        return best;\n    }\n\n    /** A connection to backend i finished. Releasing an idle backend is a bug: IllegalStateException. */\n    void release(int i) {\n        if (active[i] == 0) throw new IllegalStateException(\"not active\");\n        active[i]--;\n    }\n\n    int[] active() { return active.clone(); }\n}\n\n/** Power of two random choices. */\nclass P2C {\n    /** rnd.applyAsInt(bound) returns a value in [0, bound). Draw a first index i, then draw again until you get\n     *  j != i (skip if only one backend). Return whichever has lower load; on a tie return i. Does not change load. */\n    static int pick(int[] load, IntUnaryOperator rnd) {\n        int n = load.length;\n        int i = rnd.applyAsInt(n);\n        if (n == 1) return i;\n        int j = rnd.applyAsInt(n);\n        while (j == i) j = rnd.applyAsInt(n);\n        return load[j] < load[i] ? j : i;\n    }\n}\n\n/** Maglev consistent hashing (Google, NSDI 2016). */\nclass Maglev {\n    final List<String> backends;\n    final int m;\n    final int[] entry;\n\n    Maglev(List<String> backends, int m) {\n        this(backends, m, s -> Maglev.hash(s, 0x9E3779B97F4A7C15L), s -> Maglev.hash(s, 0xC2B2AE3D27D4EB4FL));\n    }\n\n    /** offsetHash and skipHash are injectable so a tiny table can be worked out by hand. m must be prime. */\n    Maglev(List<String> backends, int m, java.util.function.ToLongFunction<String> offsetHash,\n           java.util.function.ToLongFunction<String> skipHash) {\n        this.backends = backends;\n        this.m = m;\n        this.entry = new int[m];\n        Arrays.fill(entry, -1);\n        if (!backends.isEmpty()) populate(offsetHash, skipHash);\n    }\n\n    /** For backend i: offset = offsetHash mod M, skip = skipHash mod (M - 1) + 1,\n     *  permutation[i][j] = (offset + j * skip) mod M.\n     *  Take turns over backends 0..N-1: each claims the next slot of its own permutation that is still free,\n     *  until all M slots are filled. Use Math.floorMod for non-negative results. */\n    void populate(java.util.function.ToLongFunction<String> offsetHash, java.util.function.ToLongFunction<String> skipHash) {\n        int n = backends.size();\n        long[] offset = new long[n], skip = new long[n];\n        int[] next = new int[n];\n        for (int i = 0; i < n; i++) {\n            offset[i] = Math.floorMod(offsetHash.applyAsLong(backends.get(i)), (long) m);\n            skip[i] = Math.floorMod(skipHash.applyAsLong(backends.get(i)), (long) (m - 1)) + 1;\n        }\n        int filled = 0;\n        while (true) {\n            for (int i = 0; i < n; i++) {\n                int c = (int) ((offset[i] + next[i] * skip[i]) % m);\n                while (entry[c] >= 0) {\n                    next[i]++;\n                    c = (int) ((offset[i] + next[i] * skip[i]) % m);\n                }\n                entry[c] = i;\n                next[i]++;\n                if (++filled == m) return;\n            }\n        }\n    }\n\n    /** Backend name for a flow key: entry[hash(key) mod M]. IllegalStateException when there are no backends. */\n    String lookup(String key) {\n        if (backends.isEmpty()) throw new IllegalStateException(\"no backend\");\n        return backends.get(entry[(int) Math.floorMod(hash(key, 0x165667B19E3779F9L), (long) m)]);\n    }\n\n    int[] table() { return entry.clone(); }\n\n    /** Given: seeded FNV-1a 64 with a final mix. Deterministic across JVMs. */\n    static long hash(String s, long seed) {\n        long h = 0xcbf29ce484222325L ^ seed;\n        for (int i = 0; i < s.length(); i++) { h ^= s.charAt(i); h *= 0x100000001b3L; }\n        h ^= (h >>> 33); h *= 0xff51afd7ed558ccdL; h ^= (h >>> 33);\n        return h;\n    }\n}\n"
+ }
+}

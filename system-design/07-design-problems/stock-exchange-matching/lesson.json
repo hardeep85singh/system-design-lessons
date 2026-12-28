@@ -1,0 +1,521 @@
+{
+ "id": "sd-stock-exchange-matching-v1",
+ "title": "Design a Stock Exchange Matching Engine",
+ "kind": "system-design",
+ "level": "hard",
+ "category": "07-design-problems",
+ "minutes": 75,
+ "learner": "cloud engineer strong in distributed systems, storage and OS internals, codes Java; preparing for L5/SD3 and wants the deep why behind sequencers, deterministic single-threaded matching and event-sourced replication",
+ "why": "<p>An exchange must answer one question millions of times a second, fairly and identically for everyone: <b>who trades with whom, at what price, and in what order?</b> If two copies of the system ever disagree on the order of two messages, they disagree on who got filled, and money moves to the wrong place. If the answer takes milliseconds instead of microseconds, traders leave for a faster venue.</p><p>The usual web toolkit (stateless services, a shared database, horizontal scale-out) gets this wrong. The winning design is the opposite: <b>one totally ordered input log, one single-threaded in-memory state machine per book, and replicas that replay the same log</b>. This lesson builds up why.</p>",
+ "analogy": "<p>A deli counter with a ticket machine. The ticket number (the <b>sequencer</b>) decides who is served first, there is one server behind the counter (the <b>single-threaded matcher</b>), and a camera records every ticket so a new server could replay the day (the <b>journal</b>).</p><p>Where it breaks: at a deli, the ticket alone sets your turn. On an exchange <b>price beats time</b>, so a later customer offering a better price jumps the queue. Customers can also tear up their ticket (cancel), and the server serves two queues (buyers and sellers) that only meet when their prices cross.</p>",
+ "steps": [
+  {
+   "title": "The obvious design, and why it fails",
+   "body": "<p>A first instinct: store orders in a relational table, and for each new buy run <code>SELECT ... FROM orders WHERE side='SELL' AND price &lt;= :limit ORDER BY price, ts LIMIT 1 FOR UPDATE</code>, update both rows, commit. Scale by adding stateless app servers in front of the database.</p><p>Three things go wrong. <b>Latency</b>: each match is a network round trip plus row locks plus a durable commit, so milliseconds, not microseconds. <b>Contention</b>: every order for a hot symbol fights over the same few rows at the top of the book, so adding app servers adds lock waits, not throughput. <b>Fairness</b>: with many servers racing, the order in which two orders arrive at the database depends on thread scheduling and network jitter, so \"time priority\" is whatever the lock manager happened to do, and no one can reproduce it later.</p><p>Notice the shape of the workload: the state is small (one book per symbol fits in cache), every operation touches the top of that book, and correctness depends on a single agreed order. That shape rewards <b>one writer per book</b>, not many.</p>",
+   "check": {
+    "q": "Predict: you put 20 stateless app servers in front of one database and send 50,000 orders per second for one hot symbol. Which statements are true?",
+    "options": [
+     "Throughput for that symbol is capped by lock contention on the top rows of the book, not by the number of app servers",
+     "Two orders that reach the gateway in one order can be matched in the opposite order",
+     "Adding read replicas of the database fixes matching throughput",
+     "Replaying the same orders tomorrow is guaranteed to produce the same trades",
+     "Each match pays for a durable commit, so latency is set by the database round trip and fsync"
+    ],
+    "answer": [
+     0,
+     1,
+     4
+    ],
+    "why": "True: every order for the symbol wants the same best-price rows, so they serialize on row locks however many app servers you add. True: with racing servers, arrival order at the database depends on scheduling and network jitter, so time priority is not what the gateway saw. True: a durable commit per match puts a round trip and an fsync on the critical path. False: matching is a write workload on the same rows; read replicas do not help writes. False: the outcome depended on lock-acquisition order, which is not recorded or reproducible."
+   }
+  },
+  {
+   "title": "The order book and price-time priority",
+   "body": "<p>Each symbol has a <b>book</b> with two sides. Bids (buys) are sorted highest price first; asks (sells) lowest first. Inside one price level, orders wait in a <b>FIFO queue</b> by arrival. An incoming order is the <b>taker</b>; resting orders are <b>makers</b>. The taker walks the opposite side from the best price while prices cross its limit, filling against the front of each queue. Each trade happens at the <b>maker's</b> price. Whatever is left of a limit order rests; a market order's leftover is dropped.</p><p>Three structures make it fast: a sorted map of price to level (a red-black tree, or in real engines often an array indexed by price tick near the current price), a doubly linked FIFO per level, and a hash map from order id to its node so <b>cancel is O(1)</b>. Cancels matter: on many equity venues most orders are cancelled rather than filled, so cancel is the hottest path, not an afterthought.</p><p>Step through: asks hold #2 and #3 at 100 and #1 at 101 (#1 arrived first). A buy #4 arrives: limit 101, quantity 12.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "#2 100x5",
+       "#3 100x5",
+       "#1 101x5"
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "incoming: BUY #4 limit 101 qty 12\ntrades: none",
+      "note": "Asks in priority order. #1 arrived first, but its price is worse, so it sits behind both orders at 100. Price beats time."
+     },
+     {
+      "cells": [
+       "#2 100x0",
+       "#3 100x5",
+       "#1 101x5"
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "front": 0
+      },
+      "state": "remaining 12 -> 7\ntrades: (maker #2, 100, 5)",
+      "note": "Best ask 100 is at or below the limit 101, so the book crosses. Fill 5 against the front of the 100 queue, at the maker's price 100. #2 is used up and leaves."
+     },
+     {
+      "cells": [
+       "-",
+       "#3 100x0",
+       "#1 101x5"
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "front": 1
+      },
+      "state": "remaining 7 -> 2\ntrades: (#2,100,5) (#3,100,5)",
+      "note": "Next in the same queue is #3. Fill 5 at 100. The 100 level is now empty and is removed from the price map."
+     },
+     {
+      "cells": [
+       "-",
+       "-",
+       "#1 101x3"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "front": 2
+      },
+      "state": "remaining 2 -> 0\ntrades: (#2,100,5) (#3,100,5) (#1,101,2)",
+      "note": "Best ask is now 101, still crosses the limit. Fill 2 at 101. #1 keeps 3 and keeps its place at the front of 101."
+     },
+     {
+      "cells": [
+       "#1 101x3"
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "book: asks {101: [#1 x3]}, bids {}\nbuyer paid 100x10 + 101x2",
+      "note": "The taker is fully filled, so nothing rests. The buyer was willing to pay 101 but got 10 shares at 100: price improvement comes from trading at the maker's price."
+     }
+    ]
+   },
+   "check": {
+    "q": "The book holds bids #5 at 99 (qty 4, arrived first) and #6 at 99 (qty 4). A SELL limit 99 qty 6 arrives, then #5 cancels. Which statements are true?",
+    "options": [
+     "#5 is filled 4 and #6 is filled 2, both at 99",
+     "After the cancel request, #6 is left resting with 2",
+     "#5 and #6 split the 6 evenly, 3 each, because they share a price",
+     "The cancel of #5 succeeds and removes 0 shares from the book",
+     "The trade prints at the seller's limit price because the seller is the taker"
+    ],
+    "answer": [
+     0,
+     1
+    ],
+    "why": "True: price-time priority fills the earlier order at the level first, #5 for 4, then #6 for the remaining 2, at the maker price 99. True: #6 had 4 and gave 2, so 2 rest. False: an even split is pro-rata allocation, a different rule used on some futures markets, not FIFO. False: #5 is fully filled, so it is no longer live and the cancel is rejected (too late to cancel); it does not succeed. False: trades print at the maker's price; here both prices happen to be 99, but the rule is the resting order's price, not the taker's limit."
+   }
+  },
+  {
+   "title": "The sequencer: one total order, one writer",
+   "body": "<p>Fairness and reproducibility both need <b>one agreed order of all inputs</b>. A <b>sequencer</b> stamps every inbound message (new, cancel, replace) with a gap-free, monotonically increasing sequence number before anyone acts on it. From then on, the sequence number, not wall-clock time, defines time priority.</p><p>The matching engine then processes that stream on <b>one thread per book</b> (or per shard of symbols). Why not many threads? Every order for a symbol touches the same top of book, so threads would serialize on a lock anyway, and they would add cache-line bouncing and nondeterminism. A single thread with the book in L1/L2 cache, no locks and no allocation on the hot path processes a message in about a microsecond. It is the same reason Redis runs commands on one thread: when the work per operation is tiny and memory-resident, coordination is the cost.</p><p>Scale comes from <b>partitioning by symbol</b>: books for different symbols never interact, so each shard gets its own sequenced stream and its own thread. The limit is the single hottest symbol, which must fit on one core.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n C1[\"Trader A\"] --> G1[\"Gateway 1\"]\n C2[\"Trader B\"] --> G2[\"Gateway 2\"]\n G1 --> R[\"Pre-trade risk\"]\n G2 --> R\n R --> S[\"Sequencer: stamps seq 1,2,3...\"]\n S --> J[(\"Journal (replicated)\")]\n S --> M1[\"Matcher shard A-F (1 thread)\"]\n S --> M2[\"Matcher shard G-M (1 thread)\"]\n M1 --> O[\"Execution reports + market data (sequenced)\"]\n M2 --> O"
+   },
+   "check": {
+    "q": "An interviewer pushes: \"Use 16 threads per symbol to match faster.\" Which single statement is the best reply?",
+    "options": [
+     "Agreed: matching is CPU-bound, so 16 threads give close to 16 times the throughput",
+     "Threads on one book serialize on the top of book anyway, and the interleaving makes the result nondeterministic, so replicas and replay diverge; scale by sharding symbols instead",
+     "Threads are fine as long as each thread takes the lock in sequence-number order",
+     "Use optimistic concurrency with compare-and-swap on each price level so no locks are needed"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "Only the second is right: every operation on one book contends on the same best levels, and any parallel interleaving makes the outcome depend on scheduling, so a standby replaying the log could produce different trades. Sharding by symbol keeps one writer per book. The first ignores contention. The third forces the threads to run one at a time, which is a single thread with extra handoff cost. The fourth still contends on the same levels, retries under load, and keeps nondeterministic ordering."
+   }
+  },
+  {
+   "title": "Event sourcing: the log is the database",
+   "body": "<p>If the matcher is deterministic (same inputs in the same order give the same outputs, with no reads of wall clock, random numbers or hash-map iteration order that varies between runs), then <b>the sequenced input log is the complete state</b>. The book in memory is just a cache of replaying it.</p><p>That gives you three things at once. <b>Durability</b>: persist and replicate the input before (or while) matching; the book can be rebuilt. <b>Hot standby</b>: a second matcher on another machine consumes the same sequenced stream and holds an identical book; failover is a switch, not a recovery. <b>Audit and debugging</b>: replay the day to reproduce any trade exactly, which regulators require.</p><p>Restart time is bounded with periodic <b>snapshots</b>: load the latest snapshot, replay the log after its sequence number. This is exactly a file system journal or a database WAL plus checkpoint, applied to the whole application rather than to disk blocks.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n participant G as Gateway\n participant S as Sequencer\n participant J as Journal (local + remote)\n participant P as Primary matcher\n participant B as Standby matcher\n G->>S: NewOrder(clOrdId=77)\n S->>J: append seq=1042\n S->>P: seq=1042 NewOrder\n S->>B: seq=1042 NewOrder\n J-->>S: durable on 2 sites\n P->>G: Ack + Fill (seq 1042)\n Note over B: same input, same order, same book; outputs suppressed"
+   },
+   "check": {
+    "q": "Which of these would break replay determinism in the matcher? Select all that apply.",
+    "options": [
+     "Stamping each fill with System.nanoTime() read inside the matcher",
+     "Iterating a HashSet of order objects that use the default identity hashCode to decide which order fills first",
+     "Using the sequencer's timestamp carried in the input message",
+     "Breaking ties at one price by a random number to look fair",
+     "Storing prices as long integer ticks instead of double"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Reading the local clock inside the matcher gives different values on the standby and on replay, so it breaks determinism. Identity hash codes are assigned at run time and differ between processes, so the iteration order (and therefore who fills first) differs on the standby and on replay; it also ignores arrival order. A random tie-break obviously differs between runs. The sequencer's timestamp is part of the input, so replay sees the same value; that is the fix for the clock problem. Integer ticks make arithmetic exact; doubles can round, but the swap toward integers improves determinism rather than breaking it."
+   }
+  },
+  {
+   "title": "Microseconds: where the latency goes",
+   "body": "<p>Inside the matcher, work per message is tiny, so latency is dominated by everything around it. Low-latency engines attack each piece:</p><ul><li><b>No locks, no queues with locks</b>: hand messages between stages through a pre-allocated <b>ring buffer</b> with sequence counters (the LMAX Disruptor), so producers and consumers never take a mutex.</li><li><b>No allocation, no GC pauses</b> on the hot path: pre-allocate order objects in pools; Java engines tune or avoid the collector.</li><li><b>Busy-spin, pinned cores</b>: a thread spinning on an isolated core avoids the microseconds of a context switch and wake-up.</li><li><b>Kernel bypass networking</b> (user-space NIC drivers) avoids syscalls and copies; the same idea as O_DIRECT bypassing the page cache.</li><li><b>Market data by UDP multicast</b>: one packet reaches every subscriber, instead of N unicast copies, with sequence numbers so receivers detect gaps.</li><li><b>Co-location</b>: traders rent racks in the exchange data centre, and venues equalise cable lengths so no one is closer than another.</li></ul><p>Journaling is the one I/O you cannot drop. It is batched: a journaler thread writes everything that has arrived since its last write in one sequential append, which amortises the fsync the same way group commit does in a database.</p>",
+   "check": {
+    "q": "Your p99 latency spikes to 40 ms every few minutes while the median is 8 µs. Which causes fit that pattern?",
+    "options": [
+     "A stop-the-world garbage collection pause in the matcher JVM",
+     "The matcher thread being descheduled because it shares a core with other processes",
+     "A periodic snapshot taken by the matcher thread itself, pausing matching while it serialises the book",
+     "The order book's tree depth growing with the number of price levels",
+     "A journal fsync that waits on a slow disk once its batch fills"
+    ],
+    "answer": [
+     0,
+     1,
+     2,
+     4
+    ],
+    "why": "Rare, large, periodic stalls with a tiny median point to something that occasionally stops the thread: GC pauses, the OS scheduling something else on the core, a snapshot done inline on the matching thread, or a blocking fsync. The fix for snapshots is to take them from the standby or a replica that replays the log, never on the primary's hot thread. Tree depth grows as log of the number of levels, which adds nanoseconds smoothly; it does not produce 40 ms spikes."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<p><b>LMAX</b> (a retail FX exchange) published its design: an input ring buffer (the Disruptor) feeds three consumers. A <b>journaler</b> writes inputs to disk and a <b>replicator</b> sends them to the standby; the <b>business logic processor</b>, single-threaded and fully in memory, consumes an entry only after it is journaled and replicated. Martin Fowler's write-up reports about 6 million orders per second on that one thread. Restart is snapshot plus replay of the journal.</p><p><b>Nasdaq</b> separates protocols by job: <b>OUCH</b> for order entry over TCP sessions, and <b>ITCH</b>, an order-by-order market data feed, sent over UDP multicast framed by <b>MoldUDP64</b>, which carries sequence numbers so a receiver that misses a packet can request it again. Public material does not give the matching engine's internal structure in detail.</p><p><b>Aeron Cluster</b> (open source, used by trading firms) replicates the sequenced input log with <b>Raft</b> and runs a deterministic service on each node, which is the same \"replicated log plus state machine\" idea as etcd, applied to a matching engine. That answers \"who is the sequencer when it dies?\": the Raft leader is, and a new one is elected.</p><p><b>Matching rules differ by market.</b> Most equity venues use price-time (FIFO). Some futures markets, including some interest-rate products at CME, use <b>pro-rata</b> allocation, splitting a fill among orders at a price by size, which rewards large resting orders instead of speed. Many venues also run <b>call auctions</b> at the open and close, which collect orders and clear at one price instead of matching continuously.</p>",
+   "check": {
+    "q": "In LMAX's design, the business logic processor consumes a ring-buffer slot only after the journaler and replicator have handled it. What does that ordering buy, and what does it cost?",
+    "options": [
+     "It guarantees that any input the matcher acted on can be recovered after a crash, from disk or from the standby",
+     "It adds the journal and replication latency to the critical path, which batching keeps small",
+     "It lets the business logic processor use multiple threads safely",
+     "It removes the need for snapshots, because the journal is always short"
+    ],
+    "answer": [
+     0,
+     1
+    ],
+    "why": "Acting only on persisted and replicated inputs means no output is ever based on an input that could be lost, which is the durability guarantee. The price is waiting for that I/O; LMAX batches it so one write covers many messages. It does not make the processor multi-threaded; it stays single-threaded by design. The journal grows all day, so snapshots are still needed to bound restart time."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements and scope",
+   "prompt": "<p>The interviewer says: \"Design a stock exchange.\" List the functional and non-functional requirements you would pin down in the first five minutes, and what you would put out of scope.</p>",
+   "hints": [
+    "Which order types and which actions on an order?",
+    "Who consumes the output besides the trader who sent the order?",
+    "What do latency, fairness and durability mean here, as numbers or guarantees?"
+   ],
+   "reference": "<p><b>Functional:</b> place limit and market orders; cancel and replace; match continuously with price-time priority; send execution reports (ack, fill, partial fill, cancel ack, reject) to the owner; publish market data (top of book, depth, trades) to everyone; pre-trade risk checks (credit and position limits, price bands, fat-finger quantity); trading halts.</p><p><b>Non-functional:</b> deterministic and fair (same inputs, same results, no one jumps the sequence); no lost acknowledged order or trade (RPO 0); matching latency in tens of microseconds at p99; failover in seconds with no divergence; full audit trail for regulators.</p><p><b>Out of scope:</b> clearing and settlement (T+1), brokerage accounts, the UI, auctions and complex order types unless asked.</p>",
+   "rubric": [
+    "lists limit, market, cancel and replace",
+    "names market data as a separate output from execution reports",
+    "states determinism and fairness as explicit requirements",
+    "states zero loss of acknowledged orders and trades",
+    "puts clearing and settlement out of scope"
+   ]
+  },
+  {
+   "title": "Capacity estimate",
+   "prompt": "<p>Estimate the message rate, the per-message time budget for the hottest book, the journal size per day, and the market-data fan-out. State your assumptions.</p>",
+   "hints": [
+    "Start from messages per day, including cancels, and a trading day of 6.5 hours.",
+    "Peaks at the open and close are much higher than the average.",
+    "What happens if every subscriber gets its own unicast copy of every update?"
+   ],
+   "reference": "<p>Assume 10,000 symbols and 1 billion inbound messages per day (new, cancel, replace; cancels dominate).</p><ul><li>Day = 6.5 h = 23,400 s. Average = 1e9 / 23,400 ≈ <b>43,000 msg/s</b>.</li><li>Peak at open and close ≈ 20x average ≈ <b>~1 million msg/s</b> across all symbols.</li><li>Hottest symbol ≈ 5% of peak ≈ 50,000 msg/s, so the budget is 1 s / 50,000 = <b>20 µs per message</b> on one thread. A tuned matcher needs about 1 µs, so one core per hot shard is enough with headroom.</li><li>Journal: binary messages of ~64 bytes, 1e9 × 64 B ≈ <b>64 GB/day</b>, sequential appends; trivial for NVMe, and peak write is 1e6 × 64 B = 64 MB/s.</li><li>Live book: 10 million resting orders × ~100 bytes ≈ <b>1 GB</b> of RAM in total, split across shards.</li><li>Market data: ~1 update per inbound message; with 1,000 subscribers, unicast would be 1e6 × 1,000 = 1e9 packets/s at peak, which is why it goes out as <b>multicast</b> (1e6 packets/s, once).</li></ul>",
+   "rubric": [
+    "shows the 1e9 / 23,400 arithmetic for the average rate",
+    "applies a peak multiplier for open and close",
+    "derives a per-message time budget for the hottest symbol",
+    "computes journal bytes per day from message size",
+    "uses the fan-out number to justify multicast"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the order-entry messages, the responses, the market-data levels, and the core records. Say how prices are represented and how retries stay safe.</p>",
+   "hints": [
+    "Order entry is a long-lived session, not REST.",
+    "What makes a resent NewOrder not create a second order?",
+    "Why would money be stored as a double nowhere in this system?"
+   ],
+   "reference": "<p><b>Order entry</b> over a persistent TCP session (FIX or a binary protocol like OUCH): <code>NewOrder(clOrdId, symbol, side, type, price, qty, timeInForce)</code>, <code>Cancel(clOrdId)</code>, <code>Replace(clOrdId, newPrice, newQty)</code>. Responses: <code>Ack(orderId, seq)</code>, <code>Fill(execId, price, qty, leavesQty)</code>, <code>CancelAck</code>, <code>Reject(reason)</code>. The session has its own message sequence numbers so a reconnecting client can ask for what it missed.</p><p><b>Idempotency:</b> <code>clOrdId</code> is unique per session per day; a duplicate is rejected, so a retry after a timeout cannot double-place.</p><p><b>Market data:</b> L1 (best bid/ask and last trade), L2 (quantity per price level), L3 (every order event, like ITCH). All carry sequence numbers.</p><p><b>Records:</b> <code>Order{orderId, clOrdId, account, symbol, side, priceTicks:int64, qty, leavesQty, tif, seq}</code>, <code>Trade{execId, buyOrderId, sellOrderId, priceTicks, qty, seq}</code>. Prices are fixed-point integers in ticks (for example 1 tick = $0.01 or $0.0001), never floating point, because 0.1 + 0.2 must equal 0.3 and comparisons must be exact.</p><p><b>Rejected:</b> REST over HTTP per order (connection and parsing overhead, no session sequencing) and a database as the source of truth for the book.</p>",
+   "rubric": [
+    "uses a persistent session protocol rather than per-request REST",
+    "includes a client order id for idempotent retries",
+    "includes leavesQty or equivalent for partial fills",
+    "represents prices as integer ticks and says why",
+    "separates L1, L2 and L3 market data"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Draw the path of one order from the client to a trade, and the paths of the outputs. Name each component's single job, and which ones hold state.</p>",
+   "hints": [
+    "Gateways are many and stateless-ish; what must be exactly one per shard?",
+    "Where does pre-trade risk sit relative to the sequencer?",
+    "Who needs trades after the matcher: the trader, the public, clearing?"
+   ],
+   "reference": "<p><b>Gateways</b> (many): terminate sessions, authenticate, validate syntax, throttle per client. <b>Pre-trade risk</b>: checks credit, position limits and price bands before an order may enter the book. <b>Sequencer</b> (one leader per shard): assigns the global sequence number, journals, replicates. <b>Matching engine</b> (one thread per symbol shard, primary plus hot standby): holds the books in memory and emits sequenced outputs. <b>Execution report router</b>: sends fills back to the owning gateway session. <b>Market data publisher</b>: turns book events into L1/L2/L3 multicast feeds. <b>Drop copy, clearing and surveillance</b>: consume the output log asynchronously and write to databases; they are off the critical path.</p><p>State on the critical path: sequencer log and books only. Everything downstream is derived from the logs and can be rebuilt. Rejected alternative: a database in the middle of the hot path (latency and lock contention from step 1).</p>",
+   "rubric": [
+    "places risk checks before the order reaches the book",
+    "has exactly one sequencer or leader per shard",
+    "partitions matching by symbol",
+    "keeps databases and clearing off the critical path, fed from the output log",
+    "sends execution reports and market data on separate paths"
+   ]
+  },
+  {
+   "title": "Deep dive: the matcher's data structures and determinism",
+   "prompt": "<p>Specify the order book data structures with the cost of add, cancel, match and best-price lookup. Then list everything the matcher must avoid to stay deterministic.</p>",
+   "hints": [
+    "Three operations dominate: add at a level, cancel by id, take from the front of the best level.",
+    "Prices are bounded and clustered near the current price; is a tree the only option?",
+    "List every source of input that is not in the sequenced log."
+   ],
+   "reference": "<p><b>Per side:</b> price levels in a sorted structure (a red-black tree: O(log P) insert of a new level and O(1) best via a cached pointer; or an array indexed by tick offset around the current price: O(1) insert, with a scan to the next non-empty level when the best empties). <b>Per level:</b> an intrusive doubly linked FIFO with a running total quantity, so L2 depth is O(1). <b>Index:</b> a hash map from orderId to node, so cancel is O(1) unlink. Match is O(1) per fill. Order nodes come from a pre-allocated pool.</p><p><b>Determinism rules:</b> no wall clock (use the sequencer timestamp in the message); no randomness; no iteration over unordered collections to make decisions; integer arithmetic only; no dependence on thread timing; configuration changes (halts, new symbols, tick sizes) enter through the same sequenced log as orders.</p>",
+   "rubric": [
+    "gives O(1) cancel via an id-to-node index",
+    "keeps a FIFO per price level",
+    "states the cost of finding the best price and of adding a new level",
+    "mentions the array-by-tick alternative to a tree",
+    "lists clock, randomness and unordered iteration as determinism hazards",
+    "routes admin and configuration changes through the sequenced log"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>Walk through what happens when each of these fails: the primary matcher, the sequencer, a gateway, a market-data receiver that drops packets, and a runaway client algorithm.</p>",
+   "hints": [
+    "The standby has the same book; what stops it from sending duplicate fills while the primary is alive?",
+    "Who decides there is a new sequencer, and how is split brain avoided?",
+    "Multicast has no retransmit. What do the sequence numbers let a receiver do?"
+   ],
+   "reference": "<ul><li><b>Primary matcher dies:</b> the standby has consumed the same log up to the same sequence and holds the same book. It is promoted and starts emitting outputs from the next sequence; outputs carry sequence numbers, so downstream drops any duplicate it already saw.</li><li><b>Sequencer dies:</b> it is replicated by consensus (Raft, as in Aeron Cluster) or a primary/backup pair with fencing; a new leader is elected with a higher term, and the old one is fenced so two sequencers never number messages at once. Only entries committed on a quorum were acted on, so nothing acknowledged is lost.</li><li><b>Gateway dies:</b> clients reconnect to another gateway and use session sequence numbers to recover missed reports; <b>cancel-on-disconnect</b> optionally pulls their resting orders so they are not exposed while blind.</li><li><b>Market data gap:</b> the receiver sees a sequence jump, requests a retransmit from a recovery server, or loads a snapshot and replays.</li><li><b>Runaway algorithm:</b> per-session throttles, risk limits, a <b>kill switch</b> that cancels all orders for an account, and market-wide circuit breakers or halts that stop matching for a symbol.</li></ul>",
+   "rubric": [
+    "promotes a standby that replayed the same log, with duplicate outputs suppressed by sequence number",
+    "replicates the sequencer by consensus or fenced failover to avoid two leaders",
+    "uses session sequence numbers for client recovery",
+    "handles multicast gaps with retransmit or snapshot",
+    "includes a kill switch or circuit breaker"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why can one thread per book beat a multi-threaded design on both latency and throughput here, when for most web services more threads mean more throughput?",
+   "rubric": [
+    "all operations on a book touch the same top-of-book state",
+    "locks and cache-line transfers cost more than the work itself",
+    "the book fits in CPU cache, so a single thread is memory-fast",
+    "determinism and replay come for free with a single writer",
+    "throughput scales by sharding symbols, not by threads per book"
+   ],
+   "model": "<p>Web requests are mostly independent and wait on I/O, so threads overlap waiting. Matching is the opposite: tiny CPU-only operations that all touch the same few cache lines at the top of one book. With many threads, each operation pays for a lock and for moving cache lines between cores, which costs more than the matching itself. One pinned thread keeps the book hot in cache and needs no synchronisation, and because there is exactly one writer, the output is a pure function of the input order, which is what makes the standby and replay work. Throughput comes from running independent books (symbols) on separate threads.</p>"
+  },
+  {
+   "q": "What breaks if the primary and standby matchers receive the same orders but in a slightly different order, for example because each listens to the gateways directly?",
+   "rubric": [
+    "the books diverge because priority depends on arrival order",
+    "different fills mean a failover changes history",
+    "the fix is a single sequencer whose output both consume",
+    "mentions that this is the state machine replication requirement"
+   ],
+   "model": "<p>Two orders at the same price in a different order give different time priority, so a different counterparty fills, and from then on the books differ. If the primary dies, the standby's book does not match the fills already sent to clients: positions are wrong. This is the state machine replication rule: replicas must apply the same commands in the same order. So both must consume one sequenced stream, never their own view of the gateways.</p>"
+  },
+  {
+   "q": "When would you not use continuous price-time matching?",
+   "rubric": [
+    "opening and closing auctions to find one fair price with concentrated liquidity",
+    "pro-rata where the venue wants to reward size over speed",
+    "mentions that price-time rewards the fastest participants and drives a latency race",
+    "names a trade-off of the alternative"
+   ],
+   "model": "<p>At the open and close, liquidity is concentrated and a single clearing price is fairer, so venues run call auctions: collect orders, then match at the price that maximises executed volume. Some futures markets use pro-rata because price-time turns the queue front into a speed race; pro-rata rewards large resting size, though it invites oversized orders that the trader does not really want filled. Some venues have experimented with frequent batch auctions to remove the advantage of microseconds.</p>"
+  },
+  {
+   "q": "One symbol becomes 60% of all traffic on a meme-stock day. Your shard holding it hits 100% CPU. What do you do, and what can you not do?",
+   "rubric": [
+    "cannot split one symbol's book across threads without losing priority and determinism",
+    "move other symbols off that shard so the hot symbol owns its core",
+    "reduce work on the hot path: lighter risk checks moved earlier, cheaper data structures",
+    "apply per-client throttles and rate limits at gateways",
+    "measures per-message cost to know the real ceiling"
+   ],
+   "model": "<p>A single book must stay on one thread, so you cannot shard the symbol itself. You can isolate it: rebalance so the hot symbol is alone on a dedicated, pinned core with nothing else, and push everything else (risk calculations, market-data formatting, persistence) to other threads in the pipeline so the matcher does only matching. Then protect it at the edge with per-session message throttles, which venues already enforce. The ceiling is roughly one over the per-message cost; at 1 µs that is about a million messages per second for one book.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build the core of the system: a single-symbol <b>matching engine</b> with price-time priority. Implement <code>submit</code> (LIMIT and MARKET), <code>cancel</code>, <code>bestBid</code>, <code>bestAsk</code> and <code>depth</code>.</p><ul><li>Trades print at the <b>maker's</b> (resting order's) price, in execution order.</li><li>LIMIT orders match while the book crosses, then rest. MARKET orders sweep at any price and never rest.</li><li>Within a price, the earlier order fills first, and a partially filled maker keeps its place.</li><li>Cancel must be cheap: find a resting order by id without scanning the book.</li><li>Reject a reused id, a non-positive quantity, or a non-positive limit price with <code>IllegalArgumentException</code>.</li><li>Stay deterministic: the test replays the same 2,000-order log twice and expects identical trades.</li></ul><p>Needs Java 17 or later (records). Run <code>java MatchingEngine.java</code>.</p>",
+  "filename": "MatchingEngine.java",
+  "run": "java MatchingEngine.java",
+  "starter": "import java.util.*;\n\npublic class MatchingEngine {\n    // ---------- tests ----------\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // empty book\n        failed += check(\"empty book has no best bid/ask\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            return e.bestBid() == NONE && e.bestAsk() == NONE;\n        });\n        // resting orders that do not cross\n        failed += check(\"non-crossing orders rest\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            List<Trade> t1 = e.submit(1, Side.BUY, Type.LIMIT, 100, 10);\n            List<Trade> t2 = e.submit(2, Side.SELL, Type.LIMIT, 101, 5);\n            return t1.isEmpty() && t2.isEmpty()\n                    && e.bestBid() == 100 && e.bestAsk() == 101\n                    && e.depth(Side.BUY, 100) == 10 && e.depth(Side.SELL, 101) == 5;\n        });\n        // full fill at the maker's price\n        failed += check(\"fills at resting (maker) price\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.SELL, Type.LIMIT, 100, 10);\n            List<Trade> t = e.submit(2, Side.BUY, Type.LIMIT, 105, 10);\n            return t.equals(List.of(new Trade(1, 2, 100, 10)))\n                    && e.bestAsk() == NONE && e.bestBid() == NONE;\n        });\n        // partial fill: remainder of taker rests\n        failed += check(\"taker remainder rests\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.SELL, Type.LIMIT, 100, 4);\n            List<Trade> t = e.submit(2, Side.BUY, Type.LIMIT, 100, 10);\n            return t.equals(List.of(new Trade(1, 2, 100, 4)))\n                    && e.bestBid() == 100 && e.depth(Side.BUY, 100) == 6 && e.bestAsk() == NONE;\n        });\n        // partial fill: remainder of maker stays at the front\n        failed += check(\"partially filled maker keeps time priority\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.BUY, Type.LIMIT, 50, 10);\n            e.submit(2, Side.BUY, Type.LIMIT, 50, 10);\n            e.submit(3, Side.SELL, Type.LIMIT, 50, 3);\n            List<Trade> t = e.submit(4, Side.SELL, Type.LIMIT, 50, 8);\n            return t.equals(List.of(new Trade(1, 4, 50, 7), new Trade(2, 4, 50, 1)))\n                    && e.depth(Side.BUY, 50) == 9;\n        });\n        // price-time priority\n        failed += check(\"better price first, then earlier time\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.SELL, Type.LIMIT, 101, 5);\n            e.submit(2, Side.SELL, Type.LIMIT, 100, 5);\n            e.submit(3, Side.SELL, Type.LIMIT, 100, 5);\n            List<Trade> t = e.submit(4, Side.BUY, Type.LIMIT, 101, 12);\n            return t.equals(List.of(\n                    new Trade(2, 4, 100, 5), new Trade(3, 4, 100, 5), new Trade(1, 4, 101, 2)))\n                    && e.depth(Side.SELL, 101) == 3;\n        });\n        // limit price is respected while sweeping\n        failed += check(\"limit stops the sweep\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.SELL, Type.LIMIT, 100, 5);\n            e.submit(2, Side.SELL, Type.LIMIT, 102, 5);\n            List<Trade> t = e.submit(3, Side.BUY, Type.LIMIT, 101, 8);\n            return t.equals(List.of(new Trade(1, 3, 100, 5)))\n                    && e.bestBid() == 101 && e.depth(Side.BUY, 101) == 3 && e.bestAsk() == 102;\n        });\n        // market order: sweeps, never rests\n        failed += check(\"market order sweeps then drops remainder\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.BUY, Type.LIMIT, 99, 5);\n            e.submit(2, Side.BUY, Type.LIMIT, 98, 5);\n            List<Trade> t = e.submit(3, Side.SELL, Type.MARKET, 0, 20);\n            return t.equals(List.of(\n                    new Trade(1, 3, 99, 5), new Trade(2, 3, 98, 5)))\n                    && e.bestBid() == NONE && e.bestAsk() == NONE;\n        });\n        failed += check(\"market order on empty book does nothing\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            List<Trade> t = e.submit(1, Side.BUY, Type.MARKET, 0, 10);\n            return t.isEmpty()\n                    && e.bestBid() == NONE && !e.cancel(1);\n        });\n        // cancel\n        failed += check(\"cancel removes order, second cancel and unknown id fail\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.SELL, Type.LIMIT, 100, 5);\n            e.submit(2, Side.SELL, Type.LIMIT, 100, 5);\n            boolean c1 = e.cancel(1);\n            boolean c2 = e.cancel(1);\n            boolean c3 = e.cancel(999);\n            List<Trade> t = e.submit(3, Side.BUY, Type.LIMIT, 100, 5);\n            return c1 && !c2 && !c3 && t.equals(List.of(new Trade(2, 3, 100, 5))) && e.bestAsk() == NONE;\n        });\n        failed += check(\"cannot cancel a fully filled order\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.BUY, Type.LIMIT, 100, 5);\n            e.submit(2, Side.SELL, Type.LIMIT, 100, 5);\n            return !e.cancel(1) && !e.cancel(2);\n        });\n        failed += check(\"empty level is removed from the book\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.BUY, Type.LIMIT, 100, 5);\n            e.submit(2, Side.BUY, Type.LIMIT, 99, 5);\n            e.cancel(1);\n            return e.bestBid() == 99 && e.depth(Side.BUY, 100) == 0;\n        });\n        // rejects\n        failed += check(\"rejects duplicate id, zero qty, non-positive limit price\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.BUY, Type.LIMIT, 100, 5);\n            boolean dup = throwsIAE(() -> e.submit(1, Side.BUY, Type.LIMIT, 100, 5));\n            boolean zero = throwsIAE(() -> e.submit(2, Side.BUY, Type.LIMIT, 100, 0));\n            boolean badPx = throwsIAE(() -> e.submit(3, Side.SELL, Type.LIMIT, 0, 5));\n            return dup && zero && badPx && e.depth(Side.BUY, 100) == 5;\n        });\n        // determinism: same input log, same output log (event sourcing / replay)\n        failed += check(\"replaying the same log gives identical trades\", () -> {\n            long[][] log = new long[2000][];\n            long seed = 42;\n            for (int i = 0; i < log.length; i++) {\n                seed = seed * 6364136223846793005L + 1442695040888963407L;\n                long r = seed >>> 33;\n                long side = r & 1, px = 95 + (r >> 1) % 11, qty = 1 + (r >> 5) % 20;\n                log[i] = new long[]{i + 1, side, px, qty};\n            }\n            List<Trade> a = replay(log), b = replay(log);\n            return !a.isEmpty() && a.equals(b);\n        });\n        // large: 10,000 asks then one big buy sweeps them all\n        failed += check(\"large sweep fills everything in price order\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            int n = 10_000;\n            for (int i = 0; i < n; i++) e.submit(i + 1, Side.SELL, Type.LIMIT, 1000 + (i % 100), 3);\n            List<Trade> t = e.submit(n + 1, Side.BUY, Type.LIMIT, 1099, 3L * n);\n            long qty = 0;\n            boolean nonDecreasing = true;\n            for (int i = 0; i < t.size(); i++) {\n                qty += t.get(i).qty();\n                if (i > 0 && t.get(i).price() < t.get(i - 1).price()) nonDecreasing = false;\n            }\n            return t.size() == n && qty == 3L * n && nonDecreasing\n                    && t.get(0).makerId() == 1 && t.get(1).makerId() == 101\n                    && e.bestAsk() == NONE && e.bestBid() == NONE;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static List<Trade> replay(long[][] log) {\n        MatchingEngine e = new MatchingEngine();\n        List<Trade> out = new ArrayList<>();\n        for (long[] m : log) out.addAll(e.submit(m[0], m[1] == 0 ? Side.BUY : Side.SELL, Type.LIMIT, m[2], m[3]));\n        return out;\n    }\n\n    static boolean throwsIAE(Runnable r) {\n        try { r.run(); return false; } catch (IllegalArgumentException ex) { return true; }\n    }\n\n    static int check(String name, java.util.function.BooleanSupplier test) {\n        boolean ok;\n        try { ok = test.getAsBoolean(); }\n        catch (RuntimeException ex) { System.out.println(\"FAIL \" + name + \": \" + ex); return 1; }\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    // ---------- types ----------\n    enum Side { BUY, SELL }\n    enum Type { LIMIT, MARKET }\n    record Trade(long makerId, long takerId, long price, long qty) {}\n    static final long NONE = -1;\n\n    static final class Order {\n        final long id; final Side side; final long price; long remaining;\n        Order(long id, Side side, long price, long qty) { this.id = id; this.side = side; this.price = price; this.remaining = qty; }\n    }\n\n    // ---------- the engine ----------\n    // TODO: choose the book structures. You need, per side, price levels sorted best-first,\n    // a FIFO queue inside each level, and a way to find a resting order by id for cancel.\n\n    // Submit an order; returns trades in execution order. Trade price is the resting (maker) order's price.\n    // LIMIT: match while the book crosses the limit, then rest the remainder.\n    // MARKET: match at any price, then drop the remainder (never rests). price is ignored.\n    // Throws IllegalArgumentException for a reused id, qty <= 0, or a LIMIT price <= 0.\n    List<Trade> submit(long id, Side side, Type type, long price, long qty) {\n        throw new UnsupportedOperationException(\"submit not written yet\");\n    }\n\n    // Remove a resting order. Returns false if it is unknown, already filled or already cancelled.\n    boolean cancel(long id) {\n        throw new UnsupportedOperationException(\"cancel not written yet\");\n    }\n\n    long bestBid() { throw new UnsupportedOperationException(\"bestBid not written yet\"); }\n    long bestAsk() { throw new UnsupportedOperationException(\"bestAsk not written yet\"); }\n\n    // Total resting quantity at one price on one side (0 if the level does not exist).\n    long depth(Side side, long price) {\n        throw new UnsupportedOperationException(\"depth not written yet\");\n    }\n}\n",
+  "solution": "import java.util.*;\n\npublic class MatchingEngine {\n    // ---------- tests ----------\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // empty book\n        failed += check(\"empty book has no best bid/ask\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            return e.bestBid() == NONE && e.bestAsk() == NONE;\n        });\n        // resting orders that do not cross\n        failed += check(\"non-crossing orders rest\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            List<Trade> t1 = e.submit(1, Side.BUY, Type.LIMIT, 100, 10);\n            List<Trade> t2 = e.submit(2, Side.SELL, Type.LIMIT, 101, 5);\n            return t1.isEmpty() && t2.isEmpty()\n                    && e.bestBid() == 100 && e.bestAsk() == 101\n                    && e.depth(Side.BUY, 100) == 10 && e.depth(Side.SELL, 101) == 5;\n        });\n        // full fill at the maker's price\n        failed += check(\"fills at resting (maker) price\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.SELL, Type.LIMIT, 100, 10);\n            List<Trade> t = e.submit(2, Side.BUY, Type.LIMIT, 105, 10);\n            return t.equals(List.of(new Trade(1, 2, 100, 10)))\n                    && e.bestAsk() == NONE && e.bestBid() == NONE;\n        });\n        // partial fill: remainder of taker rests\n        failed += check(\"taker remainder rests\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.SELL, Type.LIMIT, 100, 4);\n            List<Trade> t = e.submit(2, Side.BUY, Type.LIMIT, 100, 10);\n            return t.equals(List.of(new Trade(1, 2, 100, 4)))\n                    && e.bestBid() == 100 && e.depth(Side.BUY, 100) == 6 && e.bestAsk() == NONE;\n        });\n        // partial fill: remainder of maker stays at the front\n        failed += check(\"partially filled maker keeps time priority\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.BUY, Type.LIMIT, 50, 10);\n            e.submit(2, Side.BUY, Type.LIMIT, 50, 10);\n            e.submit(3, Side.SELL, Type.LIMIT, 50, 3);\n            List<Trade> t = e.submit(4, Side.SELL, Type.LIMIT, 50, 8);\n            return t.equals(List.of(new Trade(1, 4, 50, 7), new Trade(2, 4, 50, 1)))\n                    && e.depth(Side.BUY, 50) == 9;\n        });\n        // price-time priority\n        failed += check(\"better price first, then earlier time\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.SELL, Type.LIMIT, 101, 5);\n            e.submit(2, Side.SELL, Type.LIMIT, 100, 5);\n            e.submit(3, Side.SELL, Type.LIMIT, 100, 5);\n            List<Trade> t = e.submit(4, Side.BUY, Type.LIMIT, 101, 12);\n            return t.equals(List.of(\n                    new Trade(2, 4, 100, 5), new Trade(3, 4, 100, 5), new Trade(1, 4, 101, 2)))\n                    && e.depth(Side.SELL, 101) == 3;\n        });\n        // limit price is respected while sweeping\n        failed += check(\"limit stops the sweep\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.SELL, Type.LIMIT, 100, 5);\n            e.submit(2, Side.SELL, Type.LIMIT, 102, 5);\n            List<Trade> t = e.submit(3, Side.BUY, Type.LIMIT, 101, 8);\n            return t.equals(List.of(new Trade(1, 3, 100, 5)))\n                    && e.bestBid() == 101 && e.depth(Side.BUY, 101) == 3 && e.bestAsk() == 102;\n        });\n        // market order: sweeps, never rests\n        failed += check(\"market order sweeps then drops remainder\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.BUY, Type.LIMIT, 99, 5);\n            e.submit(2, Side.BUY, Type.LIMIT, 98, 5);\n            List<Trade> t = e.submit(3, Side.SELL, Type.MARKET, 0, 20);\n            return t.equals(List.of(\n                    new Trade(1, 3, 99, 5), new Trade(2, 3, 98, 5)))\n                    && e.bestBid() == NONE && e.bestAsk() == NONE;\n        });\n        failed += check(\"market order on empty book does nothing\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            List<Trade> t = e.submit(1, Side.BUY, Type.MARKET, 0, 10);\n            return t.isEmpty()\n                    && e.bestBid() == NONE && !e.cancel(1);\n        });\n        // cancel\n        failed += check(\"cancel removes order, second cancel and unknown id fail\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.SELL, Type.LIMIT, 100, 5);\n            e.submit(2, Side.SELL, Type.LIMIT, 100, 5);\n            boolean c1 = e.cancel(1);\n            boolean c2 = e.cancel(1);\n            boolean c3 = e.cancel(999);\n            List<Trade> t = e.submit(3, Side.BUY, Type.LIMIT, 100, 5);\n            return c1 && !c2 && !c3 && t.equals(List.of(new Trade(2, 3, 100, 5))) && e.bestAsk() == NONE;\n        });\n        failed += check(\"cannot cancel a fully filled order\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.BUY, Type.LIMIT, 100, 5);\n            e.submit(2, Side.SELL, Type.LIMIT, 100, 5);\n            return !e.cancel(1) && !e.cancel(2);\n        });\n        failed += check(\"empty level is removed from the book\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.BUY, Type.LIMIT, 100, 5);\n            e.submit(2, Side.BUY, Type.LIMIT, 99, 5);\n            e.cancel(1);\n            return e.bestBid() == 99 && e.depth(Side.BUY, 100) == 0;\n        });\n        // rejects\n        failed += check(\"rejects duplicate id, zero qty, non-positive limit price\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            e.submit(1, Side.BUY, Type.LIMIT, 100, 5);\n            boolean dup = throwsIAE(() -> e.submit(1, Side.BUY, Type.LIMIT, 100, 5));\n            boolean zero = throwsIAE(() -> e.submit(2, Side.BUY, Type.LIMIT, 100, 0));\n            boolean badPx = throwsIAE(() -> e.submit(3, Side.SELL, Type.LIMIT, 0, 5));\n            return dup && zero && badPx && e.depth(Side.BUY, 100) == 5;\n        });\n        // determinism: same input log, same output log (event sourcing / replay)\n        failed += check(\"replaying the same log gives identical trades\", () -> {\n            long[][] log = new long[2000][];\n            long seed = 42;\n            for (int i = 0; i < log.length; i++) {\n                seed = seed * 6364136223846793005L + 1442695040888963407L;\n                long r = seed >>> 33;\n                long side = r & 1, px = 95 + (r >> 1) % 11, qty = 1 + (r >> 5) % 20;\n                log[i] = new long[]{i + 1, side, px, qty};\n            }\n            List<Trade> a = replay(log), b = replay(log);\n            return !a.isEmpty() && a.equals(b);\n        });\n        // large: 10,000 asks then one big buy sweeps them all\n        failed += check(\"large sweep fills everything in price order\", () -> {\n            MatchingEngine e = new MatchingEngine();\n            int n = 10_000;\n            for (int i = 0; i < n; i++) e.submit(i + 1, Side.SELL, Type.LIMIT, 1000 + (i % 100), 3);\n            List<Trade> t = e.submit(n + 1, Side.BUY, Type.LIMIT, 1099, 3L * n);\n            long qty = 0;\n            boolean nonDecreasing = true;\n            for (int i = 0; i < t.size(); i++) {\n                qty += t.get(i).qty();\n                if (i > 0 && t.get(i).price() < t.get(i - 1).price()) nonDecreasing = false;\n            }\n            return t.size() == n && qty == 3L * n && nonDecreasing\n                    && t.get(0).makerId() == 1 && t.get(1).makerId() == 101\n                    && e.bestAsk() == NONE && e.bestBid() == NONE;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static List<Trade> replay(long[][] log) {\n        MatchingEngine e = new MatchingEngine();\n        List<Trade> out = new ArrayList<>();\n        for (long[] m : log) out.addAll(e.submit(m[0], m[1] == 0 ? Side.BUY : Side.SELL, Type.LIMIT, m[2], m[3]));\n        return out;\n    }\n\n    static boolean throwsIAE(Runnable r) {\n        try { r.run(); return false; } catch (IllegalArgumentException ex) { return true; }\n    }\n\n    static int check(String name, java.util.function.BooleanSupplier test) {\n        boolean ok;\n        try { ok = test.getAsBoolean(); }\n        catch (RuntimeException ex) { System.out.println(\"FAIL \" + name + \": \" + ex); return 1; }\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    // ---------- types ----------\n    enum Side { BUY, SELL }\n    enum Type { LIMIT, MARKET }\n    record Trade(long makerId, long takerId, long price, long qty) {}\n    static final long NONE = -1;\n\n    static final class Order {\n        final long id; final Side side; final long price; long remaining;\n        Order(long id, Side side, long price, long qty) { this.id = id; this.side = side; this.price = price; this.remaining = qty; }\n    }\n\n    // ---------- the engine ----------\n    // Price levels: best bid = highest key, best ask = lowest key.\n    // Each level is a FIFO; LinkedHashMap gives FIFO iteration plus O(1) removal by id (cancel).\n    private final TreeMap<Long, LinkedHashMap<Long, Order>> bids = new TreeMap<>(Comparator.reverseOrder());\n    private final TreeMap<Long, LinkedHashMap<Long, Order>> asks = new TreeMap<>();\n    private final Map<Long, Order> live = new HashMap<>();   // resting orders by id\n    private final Set<Long> seenIds = new HashSet<>();       // every id ever accepted\n\n    // Submit an order; returns trades in execution order. Trade price is the resting (maker) order's price.\n    // LIMIT: match while the book crosses the limit, then rest the remainder.\n    // MARKET: match at any price, then drop the remainder (never rests). price is ignored.\n    // Throws IllegalArgumentException for a reused id, qty <= 0, or a LIMIT price <= 0.\n    List<Trade> submit(long id, Side side, Type type, long price, long qty) {\n        if (qty <= 0) throw new IllegalArgumentException(\"qty must be positive\");\n        if (type == Type.LIMIT && price <= 0) throw new IllegalArgumentException(\"limit price must be positive\");\n        if (!seenIds.add(id)) throw new IllegalArgumentException(\"duplicate order id \" + id);\n\n        TreeMap<Long, LinkedHashMap<Long, Order>> opposite = side == Side.BUY ? asks : bids;\n        List<Trade> trades = new ArrayList<>();\n        long remaining = qty;\n\n        while (remaining > 0 && !opposite.isEmpty()) {\n            Map.Entry<Long, LinkedHashMap<Long, Order>> best = opposite.firstEntry();\n            long levelPx = best.getKey();\n            if (type == Type.LIMIT && (side == Side.BUY ? levelPx > price : levelPx < price)) break;\n            Iterator<Order> it = best.getValue().values().iterator();\n            while (remaining > 0 && it.hasNext()) {\n                Order maker = it.next();\n                long fill = Math.min(remaining, maker.remaining);\n                trades.add(new Trade(maker.id, id, levelPx, fill));\n                remaining -= fill;\n                maker.remaining -= fill;\n                if (maker.remaining == 0) { it.remove(); live.remove(maker.id); }\n            }\n            if (best.getValue().isEmpty()) opposite.remove(levelPx);\n        }\n\n        if (remaining > 0 && type == Type.LIMIT) {\n            Order o = new Order(id, side, price, remaining);\n            (side == Side.BUY ? bids : asks).computeIfAbsent(price, p -> new LinkedHashMap<>()).put(id, o);\n            live.put(id, o);\n        }\n        return trades;\n    }\n\n    // Remove a resting order. Returns false if it is unknown, already filled or already cancelled.\n    boolean cancel(long id) {\n        Order o = live.remove(id);\n        if (o == null) return false;\n        TreeMap<Long, LinkedHashMap<Long, Order>> book = o.side == Side.BUY ? bids : asks;\n        LinkedHashMap<Long, Order> level = book.get(o.price);\n        level.remove(id);\n        if (level.isEmpty()) book.remove(o.price);\n        return true;\n    }\n\n    long bestBid() { return bids.isEmpty() ? NONE : bids.firstKey(); }\n    long bestAsk() { return asks.isEmpty() ? NONE : asks.firstKey(); }\n\n    // Total resting quantity at one price on one side (0 if the level does not exist).\n    long depth(Side side, long price) {\n        LinkedHashMap<Long, Order> level = (side == Side.BUY ? bids : asks).get(price);\n        if (level == null) return 0;\n        long sum = 0;\n        for (Order o : level.values()) sum += o.remaining;\n        return sum;\n    }\n}\n",
+  "rubric": [
+   "keeps bids sorted highest first and asks lowest first",
+   "uses a FIFO per price level so time priority holds",
+   "trades at the maker's price",
+   "cancel finds the order by id in O(1) or O(log n), not by scanning",
+   "removes empty price levels so best bid and ask stay correct",
+   "market orders never rest",
+   "no wall clock or randomness in the matching path"
+  ]
+ },
+ "test": [
+  {
+   "q": "Asks: 100 x 5 (order A), 102 x 5 (order B). A BUY LIMIT 101 x 8 arrives. What is the result?",
+   "options": [
+    "One trade of 5 at 100; a bid of 3 rests at 101",
+    "One trade of 5 at 101; a bid of 3 rests at 101",
+    "Trades of 5 at 100 and 3 at 102",
+    "One trade of 8 at 100"
+   ],
+   "answer": 0,
+   "why": "The buy crosses 100 and fills 5 at the maker price 100. 102 is above the limit 101, so the sweep stops and the remaining 3 rest as a bid at 101."
+  },
+  {
+   "q": "Why is the matcher's output a deterministic function of its input log?",
+   "options": [
+    "Because it runs on a real-time operating system",
+    "Because it runs on one thread, applies inputs in sequence order, and reads nothing outside the log",
+    "Because every trade is written to a database before it is sent",
+    "Because the network delivers packets in order"
+   ],
+   "answer": 1,
+   "why": "Determinism comes from a single writer applying a fixed input order with no hidden inputs such as the clock or randomness. A real-time OS, database writes or in-order networks do not by themselves remove those hidden inputs."
+  },
+  {
+   "q": "Which data structure choice gives O(1) cancel of a resting order by id?",
+   "options": [
+    "A sorted array of orders per side, binary searched by price",
+    "A priority queue (binary heap) per side",
+    "A hash map from order id to a node in a doubly linked list per price level",
+    "A skip list ordered by (price, time)"
+   ],
+   "answer": 2,
+   "why": "The hash map finds the node in O(1) and unlinking from a doubly linked list is O(1). A heap needs O(n) to find an arbitrary element, a sorted array needs O(n) shifting, and a skip list is O(log n)."
+  },
+  {
+   "q": "Market data is sent by UDP multicast. A receiver sees sequence 5,001 then 5,004. What should it do?",
+   "options": [
+    "Ignore it; UDP loss is normal and the book self-corrects",
+    "Reconnect its TCP order-entry session",
+    "Ask the exchange to resend over the multicast group to everyone",
+    "Request 5,002 to 5,003 from a retransmission or snapshot service before applying 5,004"
+   ],
+   "answer": 3,
+   "why": "A gap means its local book is now wrong, so it must fill the gap (retransmit request, as MoldUDP64 supports) or rebuild from a snapshot. Ignoring it leaves a wrong book, the order-entry session is unrelated, and re-multicasting to everyone is wasteful."
+  },
+  {
+   "q": "Peak is 1 million messages/s across all symbols, and the hottest symbol gets 5% of it. What per-message time budget does its single matcher thread have?",
+   "options": [
+    "1 µs",
+    "20 µs",
+    "50 µs",
+    "200 µs"
+   ],
+   "answer": 1,
+   "why": "5% of 1,000,000 is 50,000 messages/s; 1 s / 50,000 = 20 µs per message."
+  },
+  {
+   "q": "Why do exchanges store prices as integer ticks rather than double?",
+   "options": [
+    "Doubles cannot represent negative prices",
+    "Integers use less memory than doubles",
+    "Exact comparison and arithmetic: a binary double cannot represent most decimal prices exactly, which breaks equality checks and sums",
+    "The FIX protocol forbids decimals"
+   ],
+   "answer": 2,
+   "why": "Values like 0.1 have no exact binary representation, so 'is this order at the same price?' and totals can be off by tiny amounts. Both types are 8 bytes, doubles handle negatives, and FIX carries decimal prices as text."
+  },
+  {
+   "q": "Where should the snapshot of the order book be taken, to avoid latency spikes?",
+   "options": [
+    "On the primary matcher thread at a quiet moment",
+    "On a standby or replica that replays the same log, recording the sequence number it reflects",
+    "In the database, by querying all orders",
+    "Snapshots are unnecessary because replay from the start of day is fast"
+   ],
+   "answer": 1,
+   "why": "A replica has an identical book, so snapshotting there costs the primary nothing; the stored sequence number says where replay resumes. Doing it on the primary stalls matching, the database is not the source of truth, and replay alone gets slower as the day's log grows."
+  },
+  {
+   "q": "Which statements about the sequencer are true? Select all that apply.",
+   "options": [
+    "It assigns gap-free, increasing sequence numbers that define time priority",
+    "There must be exactly one active sequencer per shard at a time",
+    "It decides which orders match",
+    "Its log is what the standby matcher replays to stay identical"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "The sequencer only orders and persists inputs; matching is the engine's job. One active sequencer per shard avoids two conflicting orders of events, and its log is the input both matchers consume."
+  },
+  {
+   "q": "A client's connection times out right after it sends NewOrder. It reconnects and sends the same NewOrder again. What prevents a double order?",
+   "options": [
+    "The sequencer drops messages that arrive within 1 ms of each other",
+    "TCP guarantees exactly-once delivery across reconnects",
+    "The matcher cancels the older of two identical orders",
+    "The client order id is unique per session per day, so the duplicate is rejected and the client learns the original's status"
+   ],
+   "answer": 3,
+   "why": "Idempotency comes from the client-supplied id; the client can also recover missed reports through session sequence numbers. TCP guarantees nothing across a new connection, time-based dropping is wrong, and silently cancelling orders would be a bug."
+  },
+  {
+   "q": "Which matching rule would a venue choose to reward size over speed at the same price?",
+   "options": [
+    "Pro-rata allocation",
+    "Price-time (FIFO)",
+    "Last-in-first-out at each level",
+    "Random allocation"
+   ],
+   "answer": 0,
+   "why": "Pro-rata splits a fill among resting orders at a price in proportion to their size. FIFO rewards being first, which is a speed race. LIFO and random are not used as standard matching rules."
+  }
+ ],
+ "recall": [
+  {
+   "q": "What is price-time priority?",
+   "a": "<p>Better price fills first; at the same price, the earlier order (by sequence number) fills first.</p>"
+  },
+  {
+   "q": "At what price does a trade print?",
+   "a": "<p>At the resting (maker) order's price, which gives the taker any price improvement.</p>"
+  },
+  {
+   "q": "What three structures make an order book fast?",
+   "a": "<p>Sorted price levels per side, a FIFO linked list per level, and a hash map from order id to node for O(1) cancel.</p>"
+  },
+  {
+   "q": "What does the sequencer do?",
+   "a": "<p>Stamps every input with a gap-free sequence number, journals and replicates it. That one order defines fairness and makes replay possible.</p>"
+  },
+  {
+   "q": "Why is matching single-threaded per book?",
+   "a": "<p>All work hits the same top of book, so threads add lock and cache costs, and nondeterminism. Scale by sharding symbols.</p>"
+  },
+  {
+   "q": "What does event sourcing give an exchange?",
+   "a": "<p>The input log is the state: durability, hot standby by replay, exact audit. Snapshots bound restart time.</p>"
+  },
+  {
+   "q": "Why multicast for market data?",
+   "a": "<p>One packet reaches every subscriber, instead of N unicast copies; sequence numbers let receivers detect and repair gaps.</p>"
+  },
+  {
+   "q": "How does LMAX keep durability without slowing logic?",
+   "a": "<p>A journaler and replicator consume the ring buffer ahead of the single-threaded logic processor, batching writes; logic only acts on persisted, replicated inputs.</p>"
+  }
+ ]
+}

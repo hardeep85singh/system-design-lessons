@@ -1,0 +1,477 @@
+{
+ "id": "sd-unique-id-generation-snowflake-v1",
+ "title": "Unique ID generation: UUIDs, ticket servers and Snowflake",
+ "kind": "system-design",
+ "level": "basic",
+ "category": "04-distributed-systems-core",
+ "minutes": 50,
+ "learner": "cloud engineer on a storage team, strong in distributed systems and file systems, codes Java; preparing for L5/SD3 and wanting the bit-level and storage-level reasons behind each ID scheme",
+ "why": "<p>Every tweet, order, message and file needs an ID. On one database, <code>AUTO_INCREMENT</code> does it. Once you shard writes across hundreds of nodes, a single counter becomes a bottleneck and a single point of failure, and two shards with their own counters hand out the same numbers.</p><p>Requirements usually pile up: unique across the whole system, generated without a network round trip, roughly <b>sortable by time</b> (so 'newest first' is an index range scan), compact (64 bits fits a <code>BIGINT</code> and is cheap in indexes), and not trivially guessable when exposed. This lesson compares random UUIDs, time-ordered UUIDv7, ticket servers and Twitter's <b>Snowflake</b>, and builds a Snowflake generator that survives sequence overflow and clocks that jump backwards.</p>",
+ "analogy": "<p>A Snowflake ID is like a file name built as <code>timestamp_hostname_counter</code>: every host can name files without asking anyone, and an <code>ls</code> sorted by name is roughly sorted by time. It breaks down when a host's clock jumps backwards (names could repeat), when two hosts are given the same hostname (collisions), and because the sort is only by time across hosts, not by the real order of events.</p>",
+ "steps": [
+  {
+   "title": "Options and what each costs",
+   "body": "<table><tr><th>Scheme</th><th>Bits</th><th>Coordination</th><th>Time-sortable</th></tr><tr><td>DB auto-increment, single node</td><td>64</td><td>every ID hits one DB</td><td>yes</td></tr><tr><td>Multi-master auto-increment (offset k, step N)</td><td>64</td><td>none after setup</td><td>roughly; adding nodes changes N</td></tr><tr><td>UUIDv4</td><td>128 (122 random)</td><td>none</td><td>no</td></tr><tr><td>UUIDv7</td><td>128 (48 ms + 74 random)</td><td>none</td><td>yes, to the ms</td></tr><tr><td>Ticket server (Flickr)</td><td>64</td><td>round trip per ID (or per batch)</td><td>yes</td></tr><tr><td>Snowflake</td><td>64</td><td>assign worker ids once</td><td>yes, to the ms</td></tr></table><p>The two forces: <b>coordination</b> (a central counter is simple but adds latency and a failure point) versus <b>size and order</b> (random IDs need no coordination but are 128 bits and scatter inserts across the index).</p>",
+   "check": {
+    "q": "You need IDs for a sharded MySQL table with InnoDB (clustered primary key), 50k inserts/s, and 'latest posts' queries. Which statements are true?",
+    "options": [
+     "UUIDv4 primary keys cause inserts to land on random B+-tree pages, raising page splits and buffer-pool misses",
+     "A 64-bit time-ordered ID makes inserts mostly append to the right edge of the index",
+     "UUIDv7 keeps 128-bit size but fixes the insert locality problem",
+     "A ticket server needs one network round trip per ID, so it cannot be used at 50k/s even with batching",
+     "Auto-increment per shard alone guarantees global uniqueness"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "Random keys scatter inserts over the whole tree; time-ordered keys append near the right edge, which is cache-friendly. UUIDv7 leads with the timestamp, so it has the same locality at 128 bits. Ticket servers can hand out ranges (batches) to avoid one round trip per ID. Per-shard counters collide across shards unless offset/step or a shard prefix is used."
+   }
+  },
+  {
+   "title": "Random UUIDs and the birthday bound",
+   "body": "<p>UUIDv4 has 122 random bits. Collision probability for n IDs is about <code>n² / 2^123</code>. For 1 billion IDs per second for 85 years (~2.7 × 10<sup>18</sup> IDs) you reach roughly a 50% chance of one collision. So collisions are not the practical problem; a bad random source is (VM clones with the same seed, weak PRNG).</p><p>The real costs: 16 bytes in every index and foreign key instead of 8, worse compression, and random insert positions. In a B+-tree with a clustered primary key (InnoDB), each insert touches a random leaf page; once the index exceeds memory, that is a random read per insert.</p><p><b>UUIDv7</b> (RFC 9562, 2024) puts a 48-bit Unix-ms timestamp first, then version 7, then 74 random bits (12 + 62), with the variant bits <code>10</code>. Sortable, no coordination, standard format.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n A[\"unix_ts_ms: 48 bits\"] --- B[\"ver = 0111: 4 bits\"] --- C[\"rand_a: 12 bits\"] --- D[\"var = 10: 2 bits\"] --- E[\"rand_b: 62 bits\"]"
+   },
+   "check": {
+    "q": "Which statements about UUIDv4 and UUIDv7 are true?",
+    "options": [
+     "UUIDv7 values generated in a later millisecond sort after those of an earlier millisecond",
+     "Two UUIDv7 values in the same millisecond are ordered by generation time",
+     "UUIDv4's main practical drawback in databases is index locality and size, not collision probability",
+     "UUIDv7 exposes the creation time to anyone who sees the ID",
+     "UUIDv7 needs a central service to avoid collisions"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "The timestamp leads, so a later ms sorts later. Inside one ms the remaining bits are random (unless the implementation uses the optional counter method), so order there is arbitrary. v4 collisions are negligible; size and random insert positions hurt. The timestamp is readable by anyone, a privacy consideration. v7 needs no coordination."
+   }
+  },
+  {
+   "title": "Ticket servers and range allocation",
+   "body": "<p>Flickr's ticket servers: a MySQL table with one row and an auto-increment column; <code>REPLACE INTO Tickets64 (stub) VALUES ('a'); SELECT LAST_INSERT_ID();</code>. Two servers for availability, one with <code>auto_increment_increment = 2, offset = 1</code> (odd), the other offset 2 (even). IDs are 64-bit and roughly ordered, but each ID costs a round trip and the two servers drift apart in value.</p><p><b>Range (segment) allocation</b> removes the per-ID round trip: a service grabs a block (<code>UPDATE seq SET max = max + 1000</code>) and hands out IDs from memory. Losing a node wastes the rest of its block (gaps), which is fine. Ordering across nodes becomes coarse.</p>",
+   "check": {
+    "q": "An ID service leases blocks of 10,000 IDs from a database. A node crashes after using 3,000 of its block. Which statements are true?",
+    "options": [
+     "The remaining 7,000 IDs are skipped, leaving a gap",
+     "Another node may reissue those 7,000 IDs after the crash",
+     "Database load is about 1/10,000 of the ID rate",
+     "IDs from different nodes are interleaved, so ID order does not match creation time across nodes",
+     "After restart the node leases a new block, and that causes duplicate IDs"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "The block was already reserved in the DB, so its unused IDs are simply never issued: a gap, not a duplicate. Reissuing them would risk duplicates and nothing does that. One DB update per 10k IDs. Node A may be handing out 10,000-range IDs while node B hands out 20,000-range ones at the same instant, so order across nodes is coarse. A restarted node leases a fresh block above everything reserved so far, so it cannot duplicate."
+   }
+  },
+  {
+   "title": "Snowflake: the 64-bit layout",
+   "body": "<p>Twitter's Snowflake (2010): <code>0 | 41-bit ms since a custom epoch | 10-bit worker id | 12-bit sequence</code>.</p><ul><li>41 bits of ms: 2<sup>41</sup> ms ≈ 69.7 years from the custom epoch (Twitter used 1288834974657, Nov 2010). A custom epoch buys decades compared with 1970.</li><li>10 bits of worker: 1,024 generators (Twitter split it 5 bits data center + 5 bits worker). Worker ids are assigned once, e.g. via ZooKeeper or config.</li><li>12 bits of sequence: 4,096 IDs per ms per worker = about 4.1 million/s per worker.</li><li>Sign bit 0 so IDs stay positive in signed 64-bit languages.</li></ul><p>Generation is local: read the clock, if same ms increment the sequence, if the sequence wraps wait for the next ms, if a new ms reset the sequence.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "ts=10",
+       "worker=1",
+       "seq=0"
+      ],
+      "hot": [
+       0,
+       2
+      ],
+      "pointers": {
+       "read": 0
+      },
+      "state": "lastTs=-1 → 10",
+      "note": "New millisecond: sequence resets to 0. id = 10<<22 | 1<<12 | 0."
+     },
+     {
+      "cells": [
+       "ts=10",
+       "worker=1",
+       "seq=1"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "read": 1
+      },
+      "state": "same ms",
+      "note": "Clock still reads 10: bump the sequence."
+     },
+     {
+      "cells": [
+       "ts=10",
+       "worker=1",
+       "seq=4095"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "read": 4095
+      },
+      "state": "4096th id in this ms",
+      "note": "Last sequence value that fits in 12 bits."
+     },
+     {
+      "cells": [
+       "ts=11",
+       "worker=1",
+       "seq=0"
+      ],
+      "hot": [
+       0,
+       2
+      ],
+      "pointers": {
+       "read": 4096
+      },
+      "state": "sequence wrapped → spin until clock reads 11",
+      "note": "Overflow never reuses (10, 0); it waits for the next ms."
+     }
+    ]
+   },
+   "check": {
+    "q": "A Snowflake id is 0x00000005_00403002 in hex. With the standard 41/10/12 layout, which statements are true?",
+    "options": [
+     "The sequence is 2",
+     "The worker id is 3",
+     "The timestamp is 0x5004 ms since the epoch",
+     "The worker id is 1",
+     "The timestamp field is the id shifted right by 22 bits"
+    ],
+    "answer": [
+     0,
+     1,
+     4
+    ],
+    "why": "Low 12 bits: 0x002 = 2. Next 10 bits: (0x500403002 >> 12) & 0x3FF = 0x500403 & 0x3FF = 0x003 = 3. Timestamp = id >> 22 = 0x500403002 >> 22 = 0x1401 (5121), not 0x5004. Worker is 3, not 1."
+   }
+  },
+  {
+   "title": "Clock problems and worker id assignment",
+   "body": "<p><b>Clock moves backwards</b> (NTP step, VM migration): the generator could reissue (ts, seq) pairs it already used. Twitter's original implementation refused to generate and raised an error until the clock caught up. Common refinements: wait out small steps (a few ms), fail on big ones, alert; run NTP in slew mode so it adjusts gradually; or keep generating from <code>lastTs</code> (a logical clock) if you can tolerate IDs running ahead of wall time.</p><p><b>Duplicate worker ids</b> are the other source of collisions: two processes configured with the same id produce identical IDs in the same ms. Assign ids from a coordination service (ZooKeeper ephemeral sequential nodes, etcd leases) or derive them from something unique (pod ordinal in a StatefulSet), and never reuse an id while its previous holder could still be running.</p><p><b>Ordering</b>: IDs are k-sorted (roughly ordered): within one worker strictly increasing, across workers ordered only to the precision of clock skew.</p>",
+   "check": {
+    "q": "A Snowflake worker generated an ID at ts = 1000. The next clock read says 997. Which choices avoid duplicate IDs?",
+    "options": [
+     "Throw an error and let the caller retry later",
+     "Wait until the clock reads at least 1000, then continue",
+     "Use ts = 997 and reset the sequence to 0",
+     "Keep using lastTs = 1000 as the timestamp and continue the sequence",
+     "Switch to a random worker id for this call"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Refusing, waiting, or pinning to lastTs all ensure no (ts, worker, seq) triple repeats. Using 997 with seq 0 may reproduce an ID already issued at 997. A random worker id could collide with a real worker that owns that id."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<ul><li><b>Twitter Snowflake</b>: Scala/Thrift service, 41/10/12, ZooKeeper for worker ids, custom epoch.</li><li><b>Discord</b>: Snowflake layout with epoch 2015-01-01, worker and process ids of 5 bits each; the timestamp is used to page messages by time.</li><li><b>Instagram</b>: generated inside PostgreSQL with PL/pgSQL per logical shard: 41 bits ms, 13 bits logical shard id, 10 bits of a per-shard sequence (mod 1024). The shard id inside the ID tells you where the row lives without a lookup.</li><li><b>Sonyflake</b>: 39 bits in 10 ms units (about 174 years), 8-bit sequence, 16-bit machine id: fewer IDs per second, more machines and longer life.</li><li><b>MongoDB ObjectId</b>: 12 bytes = 4-byte seconds timestamp, 5-byte per-process random value, 3-byte counter.</li><li><b>Flickr</b>: odd/even MySQL ticket servers.</li></ul><p>Pattern: every scheme spends bits on three things, <b>time</b> (order and life span), <b>who</b> (uniqueness without coordination) and <b>counter</b> (rate per tick). Interview move: size each field from requirements.</p>",
+   "check": {
+    "q": "You need 64-bit IDs for 50 years, 5,000 generator processes, and up to 100,000 IDs/s per process. Which layouts (each fits in the 63 bits after the sign bit) meet all three requirements?",
+    "options": [
+     "41 bits ms, 13 bits generator, 9 bits sequence",
+     "41 bits ms, 10 bits generator, 12 bits sequence",
+     "38 bits in 10 ms units, 13 bits generator, 8 bits sequence",
+     "41 bits ms, 13 bits generator, 6 bits sequence"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "5,000 generators need 13 bits (8,192). 100k/s = 100 per ms. (a) 2^41 ms ≈ 69.7 y; 9 bits = 512 per ms ≥ 100. Works. (b) 10 bits = 1,024 generators, too few. (c) 2^38 × 10 ms ≈ 87 years is enough, but 8 bits = 256 per 10 ms = 25.6 per ms, fewer than 100. (d) 6 bits = 64 per ms, fewer than the 100 needed."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements",
+   "prompt": "<p>Design an ID generation service for a social network: posts, comments and messages across hundreds of sharded databases. State the requirements.</p>",
+   "hints": [
+    "Size, ordering, rate, availability.",
+    "Must IDs be guessable or hide counts?"
+   ],
+   "reference": "<p>Functional: unique 64-bit IDs; roughly time-ordered (k-sorted) so 'newest first' is a range scan; extractable timestamp for debugging and TTL. Non-functional: 500k IDs/s peak across the fleet, ID generation under 1 ms (no network hop on the hot path), no single point of failure, 50+ years of life. Not required: strict global order, gapless sequences. Rejected: UUIDv4, because 128-bit random keys bloat indexes and scatter B-tree inserts; a central counter, because it adds a hop and a failure point.</p>",
+   "rubric": [
+    "states 64-bit and k-sorted requirements",
+    "states rate and latency numbers",
+    "explicitly says strict order and gaplessness are not required",
+    "rejects UUIDv4 and central counter with reasons"
+   ]
+  },
+  {
+   "title": "Capacity estimate and bit budget",
+   "prompt": "<p>Size the timestamp, worker and sequence fields from the requirements. Show the arithmetic.</p>",
+   "hints": [
+    "Years × ms per year → bits.",
+    "Peak per-worker rate → bits per ms."
+   ],
+   "reference": "<p>Life: 50 years × 3.156 × 10<sup>10</sup> ms/year ≈ 1.58 × 10<sup>12</sup> ms → 41 bits (2.2 × 10<sup>12</sup>, ~69.7 years). Workers: 300 app hosts × 2 processes = 600, plus growth → 10 bits (1,024). Rate: 500k/s fleet-wide spread over 600 workers ≈ 833/s per worker, but a hot worker may see 100× bursts = 83k/s = 83 per ms → 12 bits (4,096 per ms) leaves big headroom. Total 41 + 10 + 12 = 63, plus the sign bit = 64. Storage: 8 bytes per ID vs 16 for UUID; for 10<sup>11</sup> rows with 3 indexes containing the key, that saves ~2.4 TB.</p>",
+   "rubric": [
+    "computes timestamp bits from life span",
+    "sizes worker bits with growth",
+    "sizes sequence bits from burst rate per ms",
+    "totals 63 bits plus sign",
+    "quantifies saving vs 128-bit"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define how callers get IDs and how workers get their worker id.</p>",
+   "hints": [
+    "Library or service?",
+    "Where is the worker id stored and leased?"
+   ],
+   "reference": "<p>Embedded library (preferred): <code>long nextId()</code> inside each app process, no network hop. Optional service for languages without the library: <code>GET /ids?count=100</code> returning a batch. Worker id lease: etcd key <code>/idgen/workers/{id}</code> with a lease (TTL 30 s, kept alive); on startup a process claims the lowest free id with a create-if-absent transaction. Decode helper <code>decode(id) → (ts, worker, seq)</code> for debugging. Rejected: worker id from hashing the hostname, because hashes of 600 names into 1,024 slots collide (birthday problem: ~1 - e^(-600²/2048) ≈ 100%).</p>",
+   "rubric": [
+    "library on the hot path, no network hop",
+    "worker id leased from a coordination service",
+    "batch API for remote callers",
+    "rejects hashed worker ids with birthday arithmetic"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Sketch the components and startup sequence.</p>",
+   "hints": [
+    "What happens before the first ID is generated?",
+    "Persist anything locally?"
+   ],
+   "reference": "<p>Startup: (1) check NTP sync status and offset; refuse to start if offset is large. (2) Claim a worker id lease in etcd. (3) Optionally persist the last-used timestamp locally every few seconds and, after a restart, refuse to generate until the clock is past it (guards against a restart onto a clock that went backwards). Steady state: generator is a synchronized method (or a CAS loop on a packed (ts, seq) long) inside each process; lease keep-alive in the background; if the lease is lost, stop generating immediately. Monitoring: rate, sequence-overflow waits, backwards-clock events.</p>",
+   "rubric": [
+    "NTP check before serving",
+    "lease-based worker id with stop-on-loss",
+    "persisted last timestamp guard across restarts",
+    "thread-safe generation",
+    "metrics for overflow and clock events"
+   ]
+  },
+  {
+   "title": "Deep dive: thread safety and ordering",
+   "prompt": "<p>Many threads call nextId() at once. How do you make it correct and fast, and what ordering do callers actually get?</p>",
+   "hints": [
+    "Lock vs CAS on a packed state.",
+    "Within a worker vs across workers."
+   ],
+   "reference": "<p>Simplest: a synchronized method; uncontended locks cost tens of ns, so a worker reaches millions of IDs/s. Lock-free variant: pack (ts, seq) into one AtomicLong and CAS; on failure re-read. Ordering: strictly increasing per worker (because of lastTs and the sequence). Across workers, order follows each machine's clock, so two IDs from different workers can be out of real order by up to the clock skew (a few ms with NTP). Use IDs for 'roughly newest first', never as a causal order; if you need causality use a log position or HLC.</p>",
+   "rubric": [
+    "thread-safe generation via lock or CAS",
+    "states per-worker strict monotonicity",
+    "states cross-worker order bounded by skew",
+    "warns against using IDs as causal order"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>Walk through: clock jumps back 5 ms, clock jumps back 2 minutes, two processes get the same worker id, the etcd cluster is down, and the 41-bit timestamp runs out.</p>",
+   "hints": [
+    "Wait, fail, or pin to lastTs.",
+    "Leases and fencing."
+   ],
+   "reference": "<p>5 ms back: wait until the clock passes lastTs (adds at most 5 ms latency). 2 minutes back: refuse and alert; taking the host out of rotation is safer than waiting 2 minutes; or pin to lastTs if IDs may run ahead of wall time. Duplicate worker id: prevented by lease create-if-absent; if a paused process wakes with an expired lease, it must check the lease before generating (fencing). etcd down: existing workers keep generating (lease keep-alive fails, so set the TTL long enough to ride out short outages, and stop once it has truly expired); new processes cannot start. Timestamp exhaustion: in ~69 years from the custom epoch; plan a new epoch or layout version well before then, and note that IDs must stay comparable (a version bit or a jump to a larger type).</p>",
+   "rubric": [
+    "small backwards step waited out",
+    "large backwards step refused with alert",
+    "duplicate worker ids prevented and fenced",
+    "coordination outage does not stop existing workers",
+    "epoch exhaustion planned"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why does Snowflake use a custom epoch rather than the Unix epoch?",
+   "rubric": [
+    "41 bits hold about 69.7 years of ms",
+    "Unix epoch would already spend 40+ years",
+    "custom epoch starts the clock at launch",
+    "maximizes remaining life"
+   ],
+   "model": "<p>41 bits of milliseconds cover about 69.7 years. Counting from 1970 would leave only until about 2039. Starting at the service's launch date gives the full 69.7 years of future IDs.</p>"
+  },
+  {
+   "q": "What breaks if two Snowflake workers share a worker id?",
+   "rubric": [
+    "same ms and same sequence produce identical IDs",
+    "collisions silent until a unique constraint fails or overwrites",
+    "probability high under load",
+    "prevent with leases and fencing"
+   ],
+   "model": "<p>Both start each millisecond at sequence 0, so any ms in which both generate yields identical IDs. Under steady load that is nearly every ms. Depending on the store, you get unique-key errors or one row silently overwriting another. Worker ids must come from an authority with leases, and a process must stop when its lease lapses.</p>"
+  },
+  {
+   "q": "When would you choose UUIDv7 over Snowflake?",
+   "rubric": [
+    "no worker id coordination available or wanted",
+    "128-bit storage acceptable",
+    "clients generate IDs offline",
+    "standard format and library support"
+   ],
+   "model": "<p>When generators are numerous or uncontrolled (mobile clients, serverless functions, many teams), assigning worker ids is impractical, and you can afford 16 bytes. UUIDv7 gives time order with no coordination and is a standard type in many databases and libraries. Snowflake wins when 64-bit compactness and dense per-ms ordering matter and you control the generators.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Implement a Snowflake generator with an injected clock: validate the worker id (0 to 1023); pack <code>ts &lt;&lt; 22 | worker &lt;&lt; 12 | seq</code>; increment the sequence within a millisecond and wait for the next millisecond when it wraps after 4,096; wait out a backwards clock step up to <code>toleranceMs</code> and throw beyond it (or before the epoch). Also implement <code>decode</code>, and <code>uuidV7</code> that lays out the 48-bit timestamp, version 7 and variant bits. Needs Java 21.</p>",
+  "filename": "Snowflake.java",
+  "run": "java Snowflake.java",
+  "starter": "import java.util.*;\nimport java.util.function.*;\n\npublic class Snowflake {\n    public static void main(String[] args) {\n        int failed = 0;\n        final long EPOCH = 1_288_834_974_657L;   // Twitter's custom epoch (Nov 2010), in ms\n\n        // ---------- layout and decode ----------\n        Generator g = new Generator(new Scripted(EPOCH + 5), EPOCH, 3, 0);\n        long id = g.nextId();\n        failed += check(\"layout: ts<<22 | worker<<12 | seq\", id == ((5L << 22) | (3L << 12)));\n        long[] parts = decode(id);\n        failed += check(\"decode returns {ts, worker, seq}\", Arrays.equals(parts, new long[]{5, 3, 0}));\n        long maxId = (((1L << 41) - 1) << 22) | (1023L << 12) | 4095L;\n        failed += check(\"decode of the largest id\", Arrays.equals(decode(maxId), new long[]{(1L << 41) - 1, 1023, 4095}));\n        failed += check(\"largest id is still positive (sign bit unused)\", maxId > 0);\n\n        // ---------- validation ----------\n        failed += check(\"worker id 1024 rejected\", throwsIAE(() -> new Generator(new Scripted(EPOCH), EPOCH, 1024, 0)));\n        failed += check(\"negative worker id rejected\", throwsIAE(() -> new Generator(new Scripted(EPOCH), EPOCH, -1, 0)));\n        failed += check(\"worker id 0 and 1023 allowed\", !throwsIAE(() -> new Generator(new Scripted(EPOCH), EPOCH, 0, 0))\n                && !throwsIAE(() -> new Generator(new Scripted(EPOCH), EPOCH, 1023, 0)));\n\n        // ---------- sequence within a millisecond ----------\n        Generator s = new Generator(new Scripted(EPOCH + 10, EPOCH + 10, EPOCH + 10, EPOCH + 11), EPOCH, 1, 0);\n        long a = s.nextId(), b = s.nextId(), c = s.nextId(), d = s.nextId();\n        failed += check(\"same ms increments sequence\", decode(a)[2] == 0 && decode(b)[2] == 1 && decode(c)[2] == 2);\n        failed += check(\"new ms resets sequence to 0\", decode(d)[0] == 11 && decode(d)[2] == 0);\n        failed += check(\"ids strictly increase\", a < b && b < c && c < d);\n\n        // ---------- sequence overflow: 4096 ids in one ms, the 4097th waits for the next ms ----------\n        long[] calls = {0};\n        LongSupplier frozenThenTick = () -> { calls[0]++; return calls[0] <= 4097 ? EPOCH + 50 : EPOCH + 51; };\n        Generator o = new Generator(frozenThenTick, EPOCH, 2, 0);\n        long last = -1;\n        boolean inc = true;\n        for (int i = 0; i < 4096; i++) { long x = o.nextId(); if (x <= last) inc = false; last = x; }\n        long next = o.nextId();\n        failed += check(\"4096 ids fit in one ms\", inc && decode(last)[0] == 50 && decode(last)[2] == 4095);\n        failed += check(\"overflow waits for next ms\", decode(next)[0] == 51 && decode(next)[2] == 0 && next > last);\n\n        // ---------- clock moving backwards ----------\n        Generator back = new Generator(new Scripted(EPOCH + 100, EPOCH + 90), EPOCH, 1, 0);\n        back.nextId();\n        failed += check(\"clock 10 ms backwards with 0 tolerance throws\", throwsISE(back::nextId));\n        Generator tol = new Generator(new Scripted(EPOCH + 100, EPOCH + 97, EPOCH + 98, EPOCH + 100, EPOCH + 101), EPOCH, 1, 5);\n        long t1 = tol.nextId(), t2 = tol.nextId();\n        failed += check(\"small backward step within tolerance waits, stays increasing\",\n                t2 > t1 && decode(t2)[0] >= 100);\n        Generator big = new Generator(new Scripted(EPOCH + 100, EPOCH + 50), EPOCH, 1, 5);\n        big.nextId();\n        failed += check(\"backward step beyond tolerance throws\", throwsISE(big::nextId));\n        failed += check(\"clock before epoch throws\", throwsISE(() -> new Generator(new Scripted(EPOCH - 1), EPOCH, 1, 0).nextId()));\n\n        // ---------- two workers never collide ----------\n        Set<Long> seen = new HashSet<>();\n        boolean unique = true;\n        Generator w1 = new Generator(new Scripted(EPOCH + 7), EPOCH, 1, 0), w2 = new Generator(new Scripted(EPOCH + 7), EPOCH, 2, 0);\n        for (int i = 0; i < 1000; i++) { unique &= seen.add(w1.nextId()); unique &= seen.add(w2.nextId()); }\n        failed += check(\"two workers in the same ms produce distinct ids\", unique && seen.size() == 2000);\n\n        // ---------- large: 200k ids, monotonic and unique ----------\n        long[] wall = {EPOCH * 3};\n        LongSupplier steady = () -> wall[0]++ / 3;           // one ms per 3 reads\n        Generator L = new Generator(steady, EPOCH, 9, 0);\n        long prev = -1;\n        boolean mono = true;\n        for (int i = 0; i < 200_000; i++) { long x = L.nextId(); if (x <= prev) mono = false; prev = x; }\n        failed += check(\"large: 200k ids strictly increasing\", mono);\n\n        // ---------- UUIDv7 bit layout ----------\n        long[] u = uuidV7(0x0123456789ABL, 0xFFFF, -1L);\n        failed += check(\"uuidv7: top 48 bits are unix ms\", (u[0] >>> 16) == 0x0123456789ABL);\n        failed += check(\"uuidv7: version nibble is 7\", ((u[0] >>> 12) & 0xF) == 7);\n        failed += check(\"uuidv7: rand_a keeps only 12 bits\", (u[0] & 0xFFF) == 0xFFF);\n        failed += check(\"uuidv7: variant bits are 10\", (u[1] >>> 62) == 0b10);\n        failed += check(\"uuidv7: rand_b keeps 62 bits\", (u[1] & 0x3FFF_FFFF_FFFF_FFFFL) == 0x3FFF_FFFF_FFFF_FFFFL);\n        long[] earlier = uuidV7(1000, 0xFFF, -1L), later = uuidV7(1001, 0, 0);\n        failed += check(\"uuidv7: later ms sorts higher (unsigned compare of high word)\",\n                Long.compareUnsigned(earlier[0], later[0]) < 0);\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    static boolean throwsIAE(Runnable r) {\n        try { r.run(); return false; } catch (IllegalArgumentException e) { return true; }\n    }\n\n    static boolean throwsISE(Runnable r) {\n        try { r.run(); return false; } catch (IllegalStateException e) { return true; }\n    }\n\n    // Test clock: returns the scripted values in order, then keeps adding 1 ms per read after the last one.\n    static final class Scripted implements LongSupplier {\n        final long[] v;\n        int i = 0;\n        long after;\n        Scripted(long... v) { this.v = v; this.after = v[v.length - 1]; }\n        public long getAsLong() { return i < v.length ? v[i++] : ++after; }\n    }\n\n    static final int WORKER_BITS = 10, SEQ_BITS = 12;\n    static final long MAX_WORKER = (1L << WORKER_BITS) - 1;    // 1023\n    static final long MAX_SEQ = (1L << SEQ_BITS) - 1;          // 4095\n\n    // Snowflake: 1 sign bit (0) | 41 bits ms since custom epoch | 10 bits worker | 12 bits sequence.\n    static final class Generator {\n        final LongSupplier clock;     // wall clock in unix ms (injected)\n        final long epoch, workerId, toleranceMs;\n        long lastTs = -1, seq = 0;\n\n        // toleranceMs: how far the clock may step backwards before we refuse (we wait out smaller steps).\n        Generator(LongSupplier clock, long epoch, long workerId, long toleranceMs) {\n            // TODO: validate workerId\n            this.clock = clock;\n            this.epoch = epoch;\n            this.workerId = workerId;\n            this.toleranceMs = toleranceMs;\n        }\n\n        long nextId() {\n            // TODO: read clock, handle before-epoch, backwards clock, same-ms sequence and overflow, then pack bits\n            return 0;\n        }\n    }\n\n    // Split an id into {timestamp ms since epoch, worker id, sequence}.\n    static long[] decode(long id) {\n        // TODO\n        return new long[]{0, 0, 0};\n    }\n\n    // UUIDv7 (RFC 9562) as two longs {high, low}:\n    // high = 48-bit unix ms | 4-bit version (7) | 12-bit rand_a; low = 2-bit variant (10) | 62-bit rand_b.\n    static long[] uuidV7(long unixMs, long randA, long randB) {\n        // TODO\n        return new long[]{0, 0};\n    }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.*;\n\npublic class Snowflake {\n    public static void main(String[] args) {\n        int failed = 0;\n        final long EPOCH = 1_288_834_974_657L;   // Twitter's custom epoch (Nov 2010), in ms\n\n        // ---------- layout and decode ----------\n        Generator g = new Generator(new Scripted(EPOCH + 5), EPOCH, 3, 0);\n        long id = g.nextId();\n        failed += check(\"layout: ts<<22 | worker<<12 | seq\", id == ((5L << 22) | (3L << 12)));\n        long[] parts = decode(id);\n        failed += check(\"decode returns {ts, worker, seq}\", Arrays.equals(parts, new long[]{5, 3, 0}));\n        long maxId = (((1L << 41) - 1) << 22) | (1023L << 12) | 4095L;\n        failed += check(\"decode of the largest id\", Arrays.equals(decode(maxId), new long[]{(1L << 41) - 1, 1023, 4095}));\n        failed += check(\"largest id is still positive (sign bit unused)\", maxId > 0);\n\n        // ---------- validation ----------\n        failed += check(\"worker id 1024 rejected\", throwsIAE(() -> new Generator(new Scripted(EPOCH), EPOCH, 1024, 0)));\n        failed += check(\"negative worker id rejected\", throwsIAE(() -> new Generator(new Scripted(EPOCH), EPOCH, -1, 0)));\n        failed += check(\"worker id 0 and 1023 allowed\", !throwsIAE(() -> new Generator(new Scripted(EPOCH), EPOCH, 0, 0))\n                && !throwsIAE(() -> new Generator(new Scripted(EPOCH), EPOCH, 1023, 0)));\n\n        // ---------- sequence within a millisecond ----------\n        Generator s = new Generator(new Scripted(EPOCH + 10, EPOCH + 10, EPOCH + 10, EPOCH + 11), EPOCH, 1, 0);\n        long a = s.nextId(), b = s.nextId(), c = s.nextId(), d = s.nextId();\n        failed += check(\"same ms increments sequence\", decode(a)[2] == 0 && decode(b)[2] == 1 && decode(c)[2] == 2);\n        failed += check(\"new ms resets sequence to 0\", decode(d)[0] == 11 && decode(d)[2] == 0);\n        failed += check(\"ids strictly increase\", a < b && b < c && c < d);\n\n        // ---------- sequence overflow: 4096 ids in one ms, the 4097th waits for the next ms ----------\n        long[] calls = {0};\n        LongSupplier frozenThenTick = () -> { calls[0]++; return calls[0] <= 4097 ? EPOCH + 50 : EPOCH + 51; };\n        Generator o = new Generator(frozenThenTick, EPOCH, 2, 0);\n        long last = -1;\n        boolean inc = true;\n        for (int i = 0; i < 4096; i++) { long x = o.nextId(); if (x <= last) inc = false; last = x; }\n        long next = o.nextId();\n        failed += check(\"4096 ids fit in one ms\", inc && decode(last)[0] == 50 && decode(last)[2] == 4095);\n        failed += check(\"overflow waits for next ms\", decode(next)[0] == 51 && decode(next)[2] == 0 && next > last);\n\n        // ---------- clock moving backwards ----------\n        Generator back = new Generator(new Scripted(EPOCH + 100, EPOCH + 90), EPOCH, 1, 0);\n        back.nextId();\n        failed += check(\"clock 10 ms backwards with 0 tolerance throws\", throwsISE(back::nextId));\n        Generator tol = new Generator(new Scripted(EPOCH + 100, EPOCH + 97, EPOCH + 98, EPOCH + 100, EPOCH + 101), EPOCH, 1, 5);\n        long t1 = tol.nextId(), t2 = tol.nextId();\n        failed += check(\"small backward step within tolerance waits, stays increasing\",\n                t2 > t1 && decode(t2)[0] >= 100);\n        Generator big = new Generator(new Scripted(EPOCH + 100, EPOCH + 50), EPOCH, 1, 5);\n        big.nextId();\n        failed += check(\"backward step beyond tolerance throws\", throwsISE(big::nextId));\n        failed += check(\"clock before epoch throws\", throwsISE(() -> new Generator(new Scripted(EPOCH - 1), EPOCH, 1, 0).nextId()));\n\n        // ---------- two workers never collide ----------\n        Set<Long> seen = new HashSet<>();\n        boolean unique = true;\n        Generator w1 = new Generator(new Scripted(EPOCH + 7), EPOCH, 1, 0), w2 = new Generator(new Scripted(EPOCH + 7), EPOCH, 2, 0);\n        for (int i = 0; i < 1000; i++) { unique &= seen.add(w1.nextId()); unique &= seen.add(w2.nextId()); }\n        failed += check(\"two workers in the same ms produce distinct ids\", unique && seen.size() == 2000);\n\n        // ---------- large: 200k ids, monotonic and unique ----------\n        long[] wall = {EPOCH * 3};\n        LongSupplier steady = () -> wall[0]++ / 3;           // one ms per 3 reads\n        Generator L = new Generator(steady, EPOCH, 9, 0);\n        long prev = -1;\n        boolean mono = true;\n        for (int i = 0; i < 200_000; i++) { long x = L.nextId(); if (x <= prev) mono = false; prev = x; }\n        failed += check(\"large: 200k ids strictly increasing\", mono);\n\n        // ---------- UUIDv7 bit layout ----------\n        long[] u = uuidV7(0x0123456789ABL, 0xFFFF, -1L);\n        failed += check(\"uuidv7: top 48 bits are unix ms\", (u[0] >>> 16) == 0x0123456789ABL);\n        failed += check(\"uuidv7: version nibble is 7\", ((u[0] >>> 12) & 0xF) == 7);\n        failed += check(\"uuidv7: rand_a keeps only 12 bits\", (u[0] & 0xFFF) == 0xFFF);\n        failed += check(\"uuidv7: variant bits are 10\", (u[1] >>> 62) == 0b10);\n        failed += check(\"uuidv7: rand_b keeps 62 bits\", (u[1] & 0x3FFF_FFFF_FFFF_FFFFL) == 0x3FFF_FFFF_FFFF_FFFFL);\n        long[] earlier = uuidV7(1000, 0xFFF, -1L), later = uuidV7(1001, 0, 0);\n        failed += check(\"uuidv7: later ms sorts higher (unsigned compare of high word)\",\n                Long.compareUnsigned(earlier[0], later[0]) < 0);\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    static boolean throwsIAE(Runnable r) {\n        try { r.run(); return false; } catch (IllegalArgumentException e) { return true; }\n    }\n\n    static boolean throwsISE(Runnable r) {\n        try { r.run(); return false; } catch (IllegalStateException e) { return true; }\n    }\n\n    // Test clock: returns the scripted values in order, then keeps adding 1 ms per read after the last one.\n    static final class Scripted implements LongSupplier {\n        final long[] v;\n        int i = 0;\n        long after;\n        Scripted(long... v) { this.v = v; this.after = v[v.length - 1]; }\n        public long getAsLong() { return i < v.length ? v[i++] : ++after; }\n    }\n\n    static final int WORKER_BITS = 10, SEQ_BITS = 12;\n    static final long MAX_WORKER = (1L << WORKER_BITS) - 1;    // 1023\n    static final long MAX_SEQ = (1L << SEQ_BITS) - 1;          // 4095\n\n    // Snowflake: 1 sign bit (0) | 41 bits ms since custom epoch | 10 bits worker | 12 bits sequence.\n    static final class Generator {\n        final LongSupplier clock;     // wall clock in unix ms (injected)\n        final long epoch, workerId, toleranceMs;\n        long lastTs = -1, seq = 0;\n\n        // toleranceMs: how far the clock may step backwards before we refuse (we wait out smaller steps).\n        Generator(LongSupplier clock, long epoch, long workerId, long toleranceMs) {\n            if (workerId < 0 || workerId > MAX_WORKER) throw new IllegalArgumentException(\"worker id out of range: \" + workerId);\n            this.clock = clock;\n            this.epoch = epoch;\n            this.workerId = workerId;\n            this.toleranceMs = toleranceMs;\n        }\n\n        long nextId() {\n            long ts = clock.getAsLong() - epoch;\n            if (ts < 0) throw new IllegalStateException(\"clock is before the epoch\");\n            if (ts < lastTs) {\n                if (lastTs - ts > toleranceMs) throw new IllegalStateException(\"clock moved backwards by \" + (lastTs - ts) + \" ms\");\n                while (ts < lastTs) ts = clock.getAsLong() - epoch;      // wait out a small step back\n            }\n            if (ts == lastTs) {\n                seq = (seq + 1) & MAX_SEQ;\n                if (seq == 0) {                                          // 4096 ids used in this ms\n                    while (ts <= lastTs) ts = clock.getAsLong() - epoch;\n                }\n            } else {\n                seq = 0;\n            }\n            lastTs = ts;\n            return (ts << (WORKER_BITS + SEQ_BITS)) | (workerId << SEQ_BITS) | seq;\n        }\n    }\n\n    // Split an id into {timestamp ms since epoch, worker id, sequence}.\n    static long[] decode(long id) {\n        return new long[]{id >>> (WORKER_BITS + SEQ_BITS), (id >>> SEQ_BITS) & MAX_WORKER, id & MAX_SEQ};\n    }\n\n    // UUIDv7 (RFC 9562) as two longs {high, low}:\n    // high = 48-bit unix ms | 4-bit version (7) | 12-bit rand_a; low = 2-bit variant (10) | 62-bit rand_b.\n    static long[] uuidV7(long unixMs, long randA, long randB) {\n        long hi = ((unixMs & 0xFFFF_FFFF_FFFFL) << 16) | (0x7L << 12) | (randA & 0xFFF);\n        long lo = (0b10L << 62) | (randB & 0x3FFF_FFFF_FFFF_FFFFL);\n        return new long[]{hi, lo};\n    }\n}\n",
+  "rubric": [
+   "correct bit packing and decode",
+   "sequence resets on a new ms and increments within one",
+   "overflow waits for the next ms rather than reusing ids",
+   "backwards clock waited out within tolerance and refused beyond it",
+   "UUIDv7 version and variant bits correct"
+  ]
+ },
+ "test": [
+  {
+   "q": "How many IDs per millisecond can one Snowflake worker produce?",
+   "options": [
+    "4,096",
+    "1,024",
+    "65,536",
+    "Unlimited"
+   ],
+   "answer": 0,
+   "why": "12 sequence bits = 4,096 values."
+  },
+  {
+   "q": "About how many years does a 41-bit millisecond timestamp last?",
+   "options": [
+    "35",
+    "69",
+    "139",
+    "292"
+   ],
+   "answer": 1,
+   "why": "2^41 ms ≈ 2.2 × 10^12 ms ≈ 69.7 years."
+  },
+  {
+   "q": "Why are random UUIDv4 primary keys slow for large InnoDB tables?",
+   "options": [
+    "UUID comparison is slow",
+    "UUIDs cannot be indexed",
+    "They collide often",
+    "Inserts hit random leaf pages of the clustered index, causing page splits and cache misses"
+   ],
+   "answer": 3,
+   "why": "Random positions defeat the buffer pool once the index exceeds memory."
+  },
+  {
+   "q": "Flickr's two ticket servers avoid handing out the same ID because:",
+   "options": [
+    "They use Paxos",
+    "They share one table",
+    "One produces odd numbers and the other even (increment 2, offsets 1 and 2)",
+    "They hash the client IP"
+   ],
+   "answer": 2,
+   "why": "auto_increment_increment = 2 with different offsets."
+  },
+  {
+   "q": "Instagram embeds the logical shard id in each ID. What does that buy?",
+   "options": [
+    "Random distribution",
+    "The ID itself tells which shard holds the row, with no lookup",
+    "More IDs per ms",
+    "Global strict ordering"
+   ],
+   "answer": 1,
+   "why": "13 bits identify the logical shard, so routing is a bit mask."
+  },
+  {
+   "q": "A Snowflake worker's sequence wraps within the same ms. Correct behaviour?",
+   "options": [
+    "Spin until the clock moves to the next ms",
+    "Reset to 0 and reuse the same timestamp",
+    "Borrow another worker id",
+    "Throw away the request"
+   ],
+   "answer": 0,
+   "why": "Reusing (ts, 0) would duplicate the first ID of the ms."
+  },
+  {
+   "q": "Which are true about cross-worker ordering of Snowflake IDs? Select all that apply.",
+   "options": [
+    "IDs from one worker strictly increase",
+    "IDs from two workers are ordered only up to clock skew",
+    "A larger ID always means a later real event across workers",
+    "Snowflake IDs are k-sorted"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Per worker, lastTs and the sequence ensure strict increase. Across workers the order depends on each clock, so it is only approximately time-ordered (k-sorted)."
+  },
+  {
+   "q": "Which UUIDv7 field comes first (most significant)?",
+   "options": [
+    "Random bits",
+    "Version",
+    "48-bit Unix millisecond timestamp",
+    "Node MAC address"
+   ],
+   "answer": 2,
+   "why": "Leading with time makes byte order follow creation time."
+  },
+  {
+   "q": "A range-allocating ID service crashes mid-block. Result?",
+   "options": [
+    "Duplicate IDs",
+    "Database corruption",
+    "IDs go backwards",
+    "A gap of unused IDs"
+   ],
+   "answer": 3,
+   "why": "The block was reserved; unused IDs are never issued."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Snowflake bit layout?",
+   "a": "<p>1 sign bit (0), 41 bits ms since custom epoch, 10 bits worker, 12 bits sequence.</p>"
+  },
+  {
+   "q": "Three things every ID scheme spends bits on?",
+   "a": "<p>Time (ordering and life span), who (uniqueness without coordination), counter (rate per tick).</p>"
+  },
+  {
+   "q": "What did Twitter's Snowflake do when the clock went backwards?",
+   "a": "<p>Refused to generate IDs (error) until the clock passed the last timestamp.</p>"
+  },
+  {
+   "q": "UUIDv7 layout?",
+   "a": "<p>48-bit Unix ms, 4-bit version 7, 12 bits rand_a, 2-bit variant 10, 62 bits rand_b.</p>"
+  },
+  {
+   "q": "Why prefer 64-bit time-ordered keys in B-tree databases?",
+   "a": "<p>Half the size of UUIDs, and inserts append near the right edge of the index instead of hitting random pages.</p>"
+  },
+  {
+   "q": "How should worker ids be assigned?",
+   "a": "<p>From a coordination service with leases (ZooKeeper, etcd) or a unique ordinal, never reused while the old holder may run.</p>"
+  },
+  {
+   "q": "Ticket server trade-off?",
+   "a": "<p>Simple, 64-bit and ordered, but a round trip per ID (or per range) and a central dependency.</p>"
+  }
+ ]
+}

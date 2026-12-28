@@ -1,0 +1,529 @@
+{
+ "id": "sd-distributed-message-queue-v1",
+ "title": "Design a distributed message queue (Kafka): segments, index, replication, offsets",
+ "kind": "system-design",
+ "level": "hard",
+ "category": "07-design-problems",
+ "minutes": 75,
+ "learner": "cloud engineer on a MapR team, strong in distributed storage and OS internals, codes Java; preparing for L5/SD3 and wants the on-disk and replication internals of Kafka, not just the boxes",
+ "why": "<p>Producers and consumers run at different speeds, fail at different times and number in the hundreds. Without a durable buffer between them, a slow consumer slows the producer, a crashed consumer loses data, and a new consumer cannot replay history. A classic queue deletes a message once it is acknowledged, which makes replay impossible and turns every ack into a random write.</p><p>The design question is: <b>how do you keep millions of messages per second durable, ordered where it matters, replayable, and readable by many independent consumers, on commodity disks?</b></p>",
+ "analogy": "<p>A filesystem journal (ext4 jbd2, or the write-ahead log under a database). Writes only ever go to the tail; readers remember how far they got; old journal files are dropped whole. It breaks down in two places: a journal is replayed once by one reader and then discarded, while a Kafka partition is read many times by many readers at different positions; and a journal lives on one machine, while a partition must survive the loss of the machine.</p>",
+ "steps": [
+  {
+   "title": "Queue or log? Move the cursor to the consumer",
+   "body": "<p>The naive broker keeps a queue per consumer and deletes a message once acked. The broker then holds per-message, per-consumer state, every ack mutates that state, and a consumer that wants yesterday's data is out of luck.</p><p>The log design flips it: the broker stores an <b>append-only, ordered sequence</b> of records, each with a monotonically increasing <b>offset</b>. It deletes nothing on ack. Each consumer group keeps a single number per partition, its <b>committed offset</b> (the next offset it will read). Retention is by time or size, not by consumption.</p><p>A topic is split into <b>partitions</b>; each partition is one log, ordered only within itself. Partitions are the unit of parallelism, ordering, replication and placement.</p>",
+   "check": {
+    "q": "A topic has 1 partition and three consumer groups (billing, search, audit). The audit group is 6 hours behind. Predict which statements are true in the log design.",
+    "options": [
+     "The broker keeps one integer of progress per group for this partition, not a per-message ack bitmap",
+     "Audit being behind forces the broker to keep extra copies of the messages it has not read",
+     "If audit falls behind the retention window, its oldest unread messages can be deleted before it reads them",
+     "Billing and search can each re-read the last hour by resetting their own offset without affecting the others",
+     "Adding a fourth group requires the producer to write every message a fourth time"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "Progress is one offset per group per partition, so (0) holds and resetting one group's offset is independent of the others (3). Retention is by time or size, not by who has read what, so a lagging group can lose data off the tail (2), which is why consumer lag is a key alert. The broker stores each record once no matter how many groups read it, so there are no extra copies for laggards (1 is wrong) and new groups cost the producer nothing (4 is wrong)."
+   }
+  },
+  {
+   "title": "A partition on disk: a directory of segments",
+   "body": "<p>One huge file per partition would make retention painful (you cannot cheaply cut the front off a file) and would make any index grow forever. So Kafka splits each partition into <b>segments</b>. A segment is a set of files named after the <b>base offset</b> (the first offset it contains), zero-padded to 20 digits:</p><ul><li><code>.log</code>: the record batches, appended in order.</li><li><code>.index</code>: a <b>sparse</b> offset index. Each entry is 8 bytes: a 4-byte offset relative to the base and a 4-byte byte position in the <code>.log</code>. An entry is added roughly every <code>index.interval.bytes</code> (default 4096) bytes of log.</li><li><code>.timeindex</code>: 12-byte entries (8-byte timestamp, 4-byte relative offset) for <i>seek-to-time</i>.</li></ul><p>Only the last segment, the <b>active</b> segment, takes writes. It rolls when it reaches <code>segment.bytes</code> (default 1 GiB) or <code>segment.ms</code>. Retention deletes whole closed segments; compaction rewrites closed segments.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  subgraph P[\"orders-3 (partition directory)\"]\n    S0[\"00000000000000000000.log / .index / .timeindex\"]\n    S1[\"00000000000000368769.log / .index / .timeindex\"]\n    S2[\"00000000000000737337.log (active)\"]\n  end\n  PR[\"producer append\"] --> S2\n  RET[\"retention: delete whole file\"] -.-> S0\n  C[\"consumer fetch(offset)\"] --> S1"
+   },
+   "check": {
+    "q": "Why does Kafka store a relative 4-byte offset in the index instead of the absolute 8-byte offset? Pick all that are true.",
+    "options": [
+     "It halves the offset field, so more entries fit in the memory-mapped index file",
+     "The absolute offset is recovered by adding the segment's base offset, which is in the file name",
+     "It works because one segment never spans more than about 2^31 offsets",
+     "It lets two different segments share one index file",
+     "It is required because Java cannot store 8-byte integers in a memory-mapped file"
+    ],
+    "answer": [
+     0,
+     1,
+     2
+    ],
+    "why": "Relative offsets cut the entry from 12 to 8 bytes, so the mmapped index is denser and more of it stays in page cache (0). Base + relative gives the absolute offset (1). This only works because a segment's offset span fits in an int, which the broker enforces by rolling the segment early if needed (2). Each segment has its own index (3 is wrong), and Java writes longs to a MappedByteBuffer without trouble (4 is wrong)."
+   }
+  },
+  {
+   "title": "Trace: finding offset 368,800",
+   "body": "<p>A fetch names a partition and a start offset. The broker does three cheap steps instead of scanning gigabytes:</p><ol><li>Find the segment: the greatest base offset &lt;= target (Kafka keeps segments in a skip-list map keyed by base offset, so this is a floor lookup).</li><li>Binary-search that segment's sparse index for the greatest entry &lt;= the relative target. This gives a byte position.</li><li>Scan forward in the <code>.log</code> from that position, at most about <code>index.interval.bytes</code> of data, until the target offset.</li></ol><p>Because the index is sparse, it stays small: a 1 GiB segment with an entry every 4 KiB has about 262,144 entries, which is about 2 MiB of index.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       0,
+       368769,
+       737337
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "floor": 1
+      },
+      "state": "target = 368800\nsegments by base offset",
+      "note": "Floor lookup over base offsets: 368769 <= 368800 < 737337, so the target lives in segment 00000000000000368769."
+     },
+     {
+      "cells": [
+       "0 @0",
+       "17 @4096",
+       "29 @8192",
+       "52 @12288"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "lo": 0,
+       "hi": 3,
+       "mid": 2
+      },
+      "state": "relative target = 368800 - 368769 = 31\nindex entries: relOffset @ bytePos",
+      "note": "Binary search for the greatest relative offset <= 31. Entry 29 at byte 8192 wins; entry 52 is too far."
+     },
+     {
+      "cells": [
+       368798,
+       368799,
+       368800,
+       368801
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "pos": 0
+      },
+      "state": "scan .log from byte 8192",
+      "note": "Read the record at byte 8192: offset 368798 (29 + base). Not yet the target, skip it."
+     },
+     {
+      "cells": [
+       368798,
+       368799,
+       368800,
+       368801
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "pos": 2
+      },
+      "state": "found after 3 records",
+      "note": "Offset 368800 reached after scanning 3 records. From here the broker streams batches to the consumer, usually with sendfile."
+     }
+    ]
+   },
+   "check": {
+    "q": "The broker is configured with index.interval.bytes = 1 (an index entry for every record). Which single statement is true?",
+    "options": [
+     "Fetches get much faster, because the scan step disappears and nothing else changes",
+     "The index grows roughly in proportion to the record count, so more index pages compete for page cache and each append also writes an index entry",
+     "Lookups become O(1) instead of O(log n)",
+     "Retention stops working because segments can no longer be deleted whole"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "A dense index costs an index write per record and a much larger mmapped file, which crowds the page cache that the log data also needs (1). The scan it saves was already bounded to about 4 KiB, which is cheap, so fetches barely improve (0 is wrong). The lookup is still a binary search, so O(log n) in index entries (2 is wrong). Index density has nothing to do with deleting whole segments (3 is wrong)."
+   }
+  },
+  {
+   "title": "Why it is fast: page cache, sequential I/O, zero-copy, batching",
+   "body": "<p>Kafka does not keep its own record cache in the JVM heap. It writes to the OS <b>page cache</b> and lets the kernel flush. By default it does not <code>fsync</code> per message; durability comes from <b>replication</b> to other brokers, not from forcing each write to disk.</p><ul><li><b>Sequential I/O:</b> appends go to the tail of one file per partition, and consumers that keep up read data that is still in page cache.</li><li><b>Zero-copy:</b> for plaintext connections the broker hands file bytes to the socket with <code>sendfile</code> (Java <code>FileChannel.transferTo</code>), so data never enters user space.</li><li><b>Batching and compression:</b> producers group records into batches per partition (<code>linger.ms</code>, <code>batch.size</code>) and compress the whole batch; the broker stores the batch as is and consumers decompress.</li></ul><p>Where it breaks: with TLS the bytes must be encrypted in user space, so zero-copy is lost; and with very many partitions per broker the writes spread over many files and look less sequential.</p>",
+   "check": {
+    "q": "A consumer group that was down for a day restarts and reads 24 hours of data from one broker while other groups read the tail. Predict what happens. Pick all that are true.",
+    "options": [
+     "The old data is probably no longer in page cache, so the broker reads it from disk",
+     "Those disk reads can evict tail data from page cache and slow the up-to-date consumers",
+     "The broker refuses the fetch because the data is older than the active segment",
+     "Zero-copy is lost for this read, because sendfile only works on pages already in the page cache",
+     "Kafka serves this catch-up from a separate on-heap cache, so other consumers are not affected"
+    ],
+    "answer": [
+     0,
+     1
+    ],
+    "why": "Cold data is read from disk (0), and because Kafka relies on the shared page cache, the catch-up read can push hot tail pages out and hurt other readers (1); this is one motivation for tiered storage. sendfile pulls pages into the cache as needed and still avoids user-space copies, so zero-copy applies on plaintext listeners (3 is wrong). Any offset within retention can be fetched (2 is wrong), and there is no separate on-heap record cache (4 is wrong)."
+   }
+  },
+  {
+   "title": "Replication: leader, ISR, high watermark, leader epoch",
+   "body": "<p>Each partition has a <b>leader</b> replica and followers on other brokers. Followers <b>pull</b> from the leader with the same fetch request consumers use. Three numbers matter:</p><ul><li><b>LEO</b> (log end offset): the next offset a replica will write.</li><li><b>ISR</b> (in-sync replicas): replicas that have caught up to the leader within <code>replica.lag.time.max.ms</code> (default 30 s). A follower that falls behind is removed; when it catches up it is added back.</li><li><b>HW</b> (high watermark): the highest offset known to be on every ISR member, i.e. the minimum LEO across the ISR. Consumers can only read below the HW, so they never see a record that a leader failover could erase.</li></ul><p>A producer with <code>acks=all</code> gets its ack when every current ISR member has the record. <code>min.insync.replicas</code> (often 2 with RF 3) makes the leader refuse <code>acks=all</code> writes when the ISR shrinks below it, which turns a silent durability loss into a visible error.</p><p>After a failover a follower may hold records the new leader never got. Early Kafka truncated to the HW, which could lose or diverge data. KIP-101 added the <b>leader epoch</b>: each leader term has a number and a start offset, and a returning replica asks the leader where its epoch ended and truncates exactly there. This is the same idea as Raft's log matching on (term, index).</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n  participant P as Producer (acks=all)\n  participant L as Leader b1\n  participant F1 as Follower b2\n  participant F2 as Follower b3\n  P->>L: produce batch, offsets 100-109\n  L->>L: append, LEO = 110\n  F1->>L: fetch from 100\n  L-->>F1: records 100-109, HW = 100\n  F2->>L: fetch from 100\n  L-->>F2: records 100-109, HW = 100\n  F1->>L: fetch from 110 (proves LEO 110)\n  F2->>L: fetch from 110 (proves LEO 110)\n  L->>L: HW = min LEO over ISR = 110\n  L-->>P: ack\n  L-->>F1: next fetch response carries HW = 110"
+   },
+   "check": {
+    "q": "RF = 3, min.insync.replicas = 2, acks = all. Broker b3 dies. Then b2 also dies. Which statements are true?",
+    "options": [
+     "After b3 dies the ISR is {b1, b2} and acks=all writes still succeed",
+     "After both die the leader keeps accepting acks=all writes, since the ISR is just {b1}",
+     "After both die acks=all writes fail with a not-enough-replicas error, while reads below the HW still work",
+     "With unclean leader election disabled (the default), a replica that is out of sync and may lack committed records is never chosen as leader",
+     "Once b3 leaves the ISR, the HW can advance past offsets b3 never received"
+    ],
+    "answer": [
+     0,
+     2,
+     3,
+     4
+    ],
+    "why": "With two ISR members min.insync.replicas = 2 is met (0). With one it is not, so the leader rejects acks=all produce requests, but consumers can still read committed data (2), so (1) is wrong. With unclean election off, Kafka will not elect an out-of-sync replica that may be missing committed data, preferring unavailability to data loss (3). The HW is the minimum LEO over the ISR, so once b3 is out its lag no longer holds the HW back (4)."
+   }
+  },
+  {
+   "title": "How real systems do it: offsets, coordinators, metadata, exactly-once",
+   "body": "<ul><li><b>Consumer offsets</b> are records in an internal compacted topic, <code>__consumer_offsets</code> (50 partitions by default). Key = (group, topic, partition), value = committed offset. Compaction keeps only the latest commit per key. The group's <b>coordinator</b> is the broker leading partition <code>hash(group.id) mod 50</code>, so commits for a group are ordered and replicated like any other data.</li><li><b>Rebalancing</b>: classic groups do a join/sync dance in which one consumer computes the assignment; cooperative-sticky assignment avoids stopping the world. The newer protocol (KIP-848, GA in Kafka 4.0) moves assignment to the broker-side coordinator and makes rebalances incremental.</li><li><b>Cluster metadata</b>: ZooKeeper held it until KRaft (KIP-500). Now a small Raft quorum of controllers keeps metadata as a replicated log, and brokers tail that log. Kafka 4.0 removed ZooKeeper mode entirely.</li><li><b>Idempotent producer</b>: the broker gives each producer an id, and the producer numbers its batches per partition. The leader drops a batch whose sequence it has already written, so retries do not create duplicates. <b>Transactions</b> add a coordinator, a transaction log and commit markers, so read-process-write including the offset commit is atomic; consumers use <code>isolation.level=read_committed</code> and read only up to the last stable offset.</li><li><b>Contrast:</b> Apache Pulsar separates serving brokers from storage. A topic's data is stored as ledgers in Apache BookKeeper, with entries spread across storage nodes (bookies), so brokers are stateless and a partition is not bound to one disk. Kafka keeps leader and data together for simplicity and sequential locality, and added tiered storage (KIP-405) to move closed segments to object storage.</li></ul>",
+   "check": {
+    "q": "A consumer processes records 500-599 and then crashes before committing. On restart it resumes from the last committed offset, 500. Which statements are true?",
+    "options": [
+     "Records 500-599 are processed twice, which is at-least-once delivery",
+     "Committing before processing would instead risk skipping records, which is at-most-once",
+     "Kafka's idempotent producer alone removes this duplicate processing",
+     "Making the downstream write idempotent, or committing offsets in the same Kafka transaction as the output, removes the visible duplicates"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "Commit-after-processing replays the uncommitted range, so at-least-once (0). Commit-before-processing loses the range on a crash, so at-most-once (1). The idempotent producer deduplicates producer retries into the log; it knows nothing about a consumer re-processing (2 is wrong). Idempotent sinks, or Kafka transactions with sendOffsetsToTransaction for Kafka-to-Kafka pipelines, give effectively-once results (3)."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "1. Requirements",
+   "prompt": "<p>The interviewer says: <i>design a distributed message queue like Kafka.</i> Write the functional and non-functional requirements you would agree on before drawing anything. Say what is out of scope.</p>",
+   "hints": [
+    "Who writes, who reads, and how many independent readers are there?",
+    "Is ordering global, per key, or not needed? Can consumers replay?",
+    "Pin durability (what is lost when one machine dies), throughput, latency, retention."
+   ],
+   "reference": "<p><b>Functional:</b> producers publish to named topics, optionally with a key; records with the same key keep their order; many independent consumer groups each read every record; within a group each record goes to one consumer; consumers can rewind to an offset or timestamp; retention by time or size, and optional compaction (keep the last value per key).</p><p><b>Non-functional:</b> 1 M msgs/s in at about 1 KB each; p99 publish latency in tens of ms with acks=all; no acked write lost when one broker or one rack fails; horizontal scale by adding brokers; 7-day retention.</p><p><b>Out of scope:</b> per-message routing rules (AMQP exchanges), per-message TTL and priorities, delayed delivery, global total order across a topic.</p>",
+   "rubric": [
+    "states ordering is per partition (per key), not global",
+    "distinguishes consumer groups (fan-out) from consumers within a group (work sharing)",
+    "includes replay / rewind by offset or time",
+    "gives a durability target in terms of machine or rack loss",
+    "names explicit throughput, latency and retention numbers",
+    "lists something out of scope (priorities, per-message TTL, global order)"
+   ]
+  },
+  {
+   "title": "2. Capacity estimate",
+   "prompt": "<p>Using 1 M msgs/s, 1 KB average, replication factor 3, 7-day retention, and 3 consumer groups, estimate: ingress bandwidth, disk write bandwidth, storage, broker count and a minimum partition count. Show the arithmetic.</p>",
+   "hints": [
+    "Ingress = rate x size. Replication multiplies disk writes and adds network.",
+    "Storage = ingress x seconds in 7 days x RF.",
+    "Pick a per-broker disk size and a per-partition throughput you trust and divide."
+   ],
+   "reference": "<p><b>Ingress:</b> 1 M x 1 KB = 1 GB/s.</p><p><b>Disk writes:</b> RF 3 means 3 GB/s across the cluster. Replication network adds 2 GB/s (two follower copies).</p><p><b>Egress:</b> 3 groups x 1 GB/s = 3 GB/s, plus the 2 GB/s follower fetches.</p><p><b>Storage:</b> 1 GB/s x 86,400 s = 86.4 TB/day; x 7 = 604.8 TB; x 3 = about 1.8 PB.</p><p><b>Brokers:</b> with about 24 TB usable each, 1.8 PB / 24 TB = 75, so about 80 brokers with headroom. Per broker: 3 GB/s / 80 is about 38 MB/s of writes and about 60 MB/s out, well within a 10-25 Gbit NIC, so storage, not bandwidth, sets the count.</p><p><b>Partitions:</b> if one partition comfortably handles about 10 MB/s, 1 GB/s / 10 MB/s = 100 partitions minimum; choose more (for example 300) so each group can run more consumers and so load spreads over 80 brokers.</p><p><b>Index check:</b> a 1 GiB segment with one entry per 4 KiB has 262,144 entries x 8 B = 2 MiB of offset index.</p>",
+   "rubric": [
+    "computes 1 GB/s ingress from 1 M x 1 KB",
+    "multiplies storage by retention seconds and by RF (about 1.8 PB)",
+    "accounts for replication traffic and consumer fan-out in network",
+    "derives a broker count from storage and checks per-broker bandwidth",
+    "derives a partition count from per-partition throughput and consumer parallelism"
+   ]
+  },
+  {
+   "title": "3. API and data model",
+   "prompt": "<p>Define the producer, consumer and admin API, and the on-disk data model for one partition. Say what a record contains and where consumer progress lives.</p>",
+   "hints": [
+    "Producer: which partition does a keyed record go to?",
+    "Consumer: pull or push? What does fetch take and return?",
+    "Disk: what files exist per partition, and what does each index entry hold?"
+   ],
+   "reference": "<p><b>Produce</b>(topic, [partition], key, value, headers) -&gt; (partition, offset). Partition = hash(key) mod N when keyed, otherwise a sticky batch-filling choice. Producer batches per partition.</p><p><b>Fetch</b>(topic, partition, offset, maxBytes) -&gt; batches. <b>Pull</b>, not push: the consumer controls its rate, and the broker can return big batches (long-poll with min bytes / max wait). <b>Commit</b>(group, partition, offset) where offset = next to read. <b>Admin:</b> create topic (partitions, RF, retention, cleanup policy).</p><p><b>Record batch:</b> base offset, count, producer id / epoch / base sequence, timestamps, compression codec, CRC, then records with key, value, headers.</p><p><b>Per partition directory:</b> segments named by base offset: <code>.log</code>, <code>.index</code> (4-byte relative offset, 4-byte position, sparse), <code>.timeindex</code> (8-byte timestamp, 4-byte relative offset). <b>Offsets</b> live in the compacted topic <code>__consumer_offsets</code>, not in a separate database.</p><p><b>Rejected:</b> push delivery (overruns slow consumers, needs per-consumer flow control on the broker); storing offsets in ZooKeeper (old Kafka did; writes did not scale).</p>",
+   "rubric": [
+    "uses pull-based fetch with an explicit offset and explains why not push",
+    "maps keys to partitions by hash so per-key order holds",
+    "defines committed offset as the next offset to read",
+    "describes segment files with a sparse offset index and its entry layout",
+    "stores consumer offsets in a replicated, compacted log (or justifies an alternative)",
+    "includes producer id and sequence in the batch for idempotence"
+   ]
+  },
+  {
+   "title": "4. High-level design",
+   "prompt": "<p>Draw the components and trace one produce and one fetch end to end. Include metadata, placement of partition replicas, and how a client finds the leader.</p>",
+   "hints": [
+    "Something must decide partition leaders and keep cluster metadata consistent.",
+    "Clients cache metadata and talk directly to partition leaders.",
+    "Place replicas on different racks."
+   ],
+   "reference": "<p><b>Components:</b> brokers (store partitions, serve produce and fetch), a <b>controller quorum</b> (KRaft: 3 or 5 nodes running Raft over a metadata log; it assigns leaders, tracks ISR changes, handles broker registration), clients with a metadata cache.</p><p><b>Produce path:</b> client asks any broker for metadata, gets the leader of partition p, sends the batch there. The leader appends to the active segment (page cache), followers fetch it, the HW advances, the leader acks (acks=all).</p><p><b>Fetch path:</b> consumer finds its group coordinator, gets an assignment, fetches from each assigned partition's leader starting at its committed offset; the broker finds segment, index entry, position, and sends with sendfile up to the HW. Consumers can also fetch from the closest follower (KIP-392) to save cross-zone traffic.</p><p><b>Placement:</b> replicas of one partition on different racks or zones (rack-aware assignment); leaders spread evenly so each broker leads about the same number of partitions.</p><p><b>Rejected:</b> a central router proxy in the data path (adds a hop and becomes the bottleneck); ZooKeeper for metadata (separate system to run, slow failover with many partitions).</p>",
+   "rubric": [
+    "has a consensus-backed controller or metadata service separate from data serving",
+    "clients route directly to partition leaders using cached metadata",
+    "traces produce through append, follower fetch, HW and ack",
+    "traces fetch through segment lookup and HW limit",
+    "places replicas across racks or zones",
+    "names a rejected alternative with a reason"
+   ]
+  },
+  {
+   "title": "5. Deep dive: when is a write committed?",
+   "prompt": "<p>The interviewer pushes: <i>exactly when is a record safe, what can a consumer see, and what happens to an uncommitted tail on failover?</i> Explain with LEO, ISR, HW, acks and leader epoch, and compare with a majority quorum.</p>",
+   "hints": [
+    "The HW is the minimum LEO over the ISR.",
+    "Why not a majority quorum like Raft?",
+    "A follower that was ahead of the new leader must cut its log. Where exactly?"
+   ],
+   "reference": "<p>A record is <b>committed</b> once every ISR member has it, which is when the HW passes it. Consumers read only below the HW, so they never see data a failover could remove. <code>acks=all</code> acks at that point; <code>acks=1</code> acks after the leader's own append and can lose the record if the leader dies before followers copy it.</p><p><b>ISR vs majority:</b> a majority quorum with 2f+1 replicas tolerates f failures and ignores the slowest; Kafka's ISR tolerates RF-1 failures for committed data because every ISR member has it, at the cost that a slow ISR member adds latency until it is dropped after <code>replica.lag.time.max.ms</code>. <code>min.insync.replicas</code> stops the ISR shrinking to one silently.</p><p><b>Failover:</b> the controller picks a new leader from the ISR and bumps the leader epoch. Other replicas ask the new leader for the end offset of their last epoch (OffsetsForLeaderEpoch) and truncate to it, then fetch. This fixed cases where truncating to a stale local HW lost committed data or left replicas diverged.</p><p><b>Unclean election</b> (off by default) would let an out-of-sync replica lead: availability over durability.</p>",
+   "rubric": [
+    "defines committed as replicated to all ISR members (HW passes it)",
+    "explains consumers read only below the HW and why",
+    "contrasts acks=1 and acks=all loss windows",
+    "contrasts ISR with majority quorum (latency vs failures tolerated)",
+    "explains leader-epoch-based truncation on failover",
+    "mentions unclean leader election as an availability vs durability switch"
+   ]
+  },
+  {
+   "title": "6. Failure handling and hot spots",
+   "prompt": "<p>Walk through: a broker crash, a whole rack loss, a slow disk on one follower, a consumer crash mid-batch, a hot key, and a controller failure. For each, what happens and what you monitor.</p>",
+   "hints": [
+    "Leader movement, ISR shrink, re-replication (Kafka does not re-replicate automatically to new brokers).",
+    "A hot key is stuck on one partition by design.",
+    "What does the consumer see after a rebalance?"
+   ],
+   "reference": "<ul><li><b>Broker crash:</b> the controller notices the missed heartbeats (registration lease in KRaft), elects new leaders from the ISR for its partitions; clients refresh metadata on NOT_LEADER errors. Partitions are under-replicated until the broker returns; Kafka does not copy replicas elsewhere on its own, so an operator or tool (Cruise Control) reassigns if the broker is gone for good.</li><li><b>Rack loss:</b> rack-aware placement means each partition still has replicas elsewhere; with RF 3 over 3 racks and min.insync.replicas 2, writes continue.</li><li><b>Slow follower:</b> it falls out of the ISR after 30 s lag, so acks=all latency recovers; alert on ISR shrink rate and under-replicated partitions.</li><li><b>Consumer crash:</b> its session times out, the group rebalances, another consumer resumes from the committed offset: at-least-once replay of the uncommitted range.</li><li><b>Hot key:</b> one partition takes the load. Options: salt the key (key + suffix) and merge downstream, accepting lost per-key order; or split that entity's stream.</li><li><b>Controller failure:</b> the KRaft quorum elects a new active controller from the metadata log; data paths keep running for partitions whose leaders are alive.</li></ul><p><b>Monitor:</b> consumer lag per group, under-replicated and under-min-ISR partitions, request latency percentiles, disk usage versus retention.</p>",
+   "rubric": [
+    "leader re-election from ISR on broker crash and client metadata refresh",
+    "notes Kafka does not automatically re-replicate to new brokers",
+    "rack-aware placement plus min.insync.replicas for rack loss",
+    "slow follower removed from ISR so acks=all latency recovers",
+    "consumer crash leads to rebalance and replay from committed offset",
+    "hot key mitigation with its ordering cost",
+    "lists concrete metrics: consumer lag, under-replicated partitions"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why does Kafka rely on replication instead of fsync for durability, and when would you turn on per-message fsync anyway?",
+   "rubric": [
+    "fsync per write costs a disk flush and kills batching throughput",
+    "a record is safe once on several machines' page caches, since correlated power loss of all replicas is rare",
+    "names the risk: simultaneous loss of all ISR members, e.g. a whole-site power cut",
+    "names a case to fsync: single replica, single datacenter without independent power, regulatory need"
+   ],
+   "model": "<p>Flushing every write to disk forces a synchronous device round trip and breaks batching, so throughput collapses. Kafka bets that a record in the page cache of three brokers on three racks is safer than a record fsynced on one, because independent failures are unlikely to hit all three before the kernel flushes. The bet fails when failures are correlated: a whole-datacenter power cut can lose the unflushed tail on every replica. If you run RF 1, run in one site without independent power, or have a regulator demanding it, set flush.messages or flush.ms and pay the latency. Raft-based systems such as etcd fsync before acknowledging, which is why their write rates are far lower.</p>"
+  },
+  {
+   "q": "What breaks if you give a topic too many partitions, say 100,000 on a 10-broker cluster?",
+   "rubric": [
+    "many open files and mmapped indexes per broker",
+    "writes spread over many files so I/O is less sequential and batches are smaller",
+    "failover has to move many leaders, so recovery takes longer",
+    "more metadata and more replica fetch overhead",
+    "end-to-end latency grows as per-partition batches fill slowly"
+   ],
+   "model": "<p>Each partition replica has its own segment files and memory-mapped indexes, so 30,000 replicas per broker means many file handles and mmaps. Producer batches are per partition, so traffic spread thin fills batches slowly, raising latency or shrinking batches. The disk sees writes scattered across many files instead of a few sequential streams. A broker failure forces the controller to elect leaders for thousands of partitions; KRaft made this much faster than ZooKeeper, but it is still work. Size partitions by throughput and consumer parallelism, not by guesswork.</p>"
+  },
+  {
+   "q": "When would you not use a Kafka-style log and pick a classic queue (SQS, RabbitMQ) instead?",
+   "rubric": [
+    "per-message acknowledgment, redelivery and dead-lettering of individual messages",
+    "work queues where order does not matter and consumers scale beyond partition count",
+    "per-message delay, TTL or priority",
+    "low volume where running a log cluster is not worth it"
+   ],
+   "model": "<p>A log gives each partition to one consumer in a group, and acknowledgment is a single offset, so one poison message blocks everything after it in that partition. If the workload is a task queue (resize this image, send this email) where each message is independent, you want per-message ack, visibility timeouts, retries and dead-letter queues, and you want to scale workers beyond the partition count: SQS or RabbitMQ fit better. The same goes for delayed delivery and priorities. Share groups (KIP-932, the queues-for-Kafka work, first shipped as a preview in Kafka 4.0) narrow the gap, but the core trade-off stays.</p>"
+  },
+  {
+   "q": "Log compaction keeps only the latest value per key. Why can't compaction run on the active segment, and what does a tombstone do?",
+   "rubric": [
+    "active segment is still being appended; rewriting it would race with writers",
+    "compaction copies closed segments into new ones and swaps them",
+    "offsets are preserved, so gaps appear",
+    "a null-value record (tombstone) marks deletion and is itself removed after delete.retention.ms"
+   ],
+   "model": "<p>The cleaner rewrites closed segments: it builds a map of key to latest offset from the dirty part of the log, copies only records that are still the latest for their key into new segments, and swaps them in. The active segment is still receiving appends, so it is left alone. Offsets never change, so a compacted log has gaps, and consumers simply skip to the next offset. A record with a null value is a tombstone: it tells readers the key is deleted, and is kept for delete.retention.ms so slow consumers can see it before it too is removed.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build the storage core of one Kafka partition: an append-only log split into <b>segments</b>, each with a <b>sparse offset index</b>, plus retention and the <b>high-watermark</b> rule.</p><ul><li><code>append(payload)</code>: writes <code>[8-byte offset][4-byte length][payload]</code> to the active segment; rolls a new segment (base offset = next offset) if the record would push it past <code>segmentBytes</code> (a non-empty segment only); adds an index entry (relative offset, byte position) for the first record in a segment and then whenever at least <code>indexIntervalBytes</code> have been written since the last entry.</li><li><code>read(offset, max)</code>: floor lookup over segments, binary search in the index, scan forward, continue into later segments. Throws <code>IndexOutOfBoundsException</code> below <code>logStartOffset</code>. Counts scanned records in <code>lastScan</code>.</li><li><code>deleteSegmentsBefore(offset)</code>: removes whole non-active segments whose records are all below the offset.</li><li><code>highWatermark(leo, isr)</code>: min LEO across the ISR.</li></ul><p>Needs Java 21. The large test checks that your index is sparse and that it actually bounds the scan.</p>",
+  "filename": "PartitionLog.java",
+  "run": "java PartitionLog.java",
+  "starter": "import java.nio.ByteBuffer;\nimport java.nio.charset.StandardCharsets;\nimport java.util.*;\n\npublic class PartitionLog {\n    public static void main(String[] args) {\n        int failed = 0;\n        failed += test(\"empty log: nothing to read, nextOffset 0, one segment at base 0\", () -> {\n            PartitionLog log = new PartitionLog(1024, 64);\n            return log.read(0, 10).isEmpty() && log.nextOffset() == 0 && log.segmentBaseOffsets().equals(List.of(0L));\n        });\n        failed += test(\"minimal: first append gets offset 0 and reads back\", () -> {\n            PartitionLog log = new PartitionLog(1024, 64);\n            long o = log.append(bytes(\"a\"));\n            return o == 0 && strs(log.read(0, 10)).equals(List.of(\"a\")) && log.read(1, 10).isEmpty();\n        });\n        failed += test(\"duplicates: equal payloads keep distinct offsets; maxRecords limits batch\", () -> {\n            PartitionLog log = new PartitionLog(1024, 64);\n            log.append(bytes(\"x\")); log.append(bytes(\"y\")); log.append(bytes(\"x\"));\n            return strs(log.read(1, 10)).equals(List.of(\"y\", \"x\")) && strs(log.read(0, 2)).equals(List.of(\"x\", \"y\"));\n        });\n        // each record below is 12 + 10 = 22 bytes; a 100-byte segment holds 4 (88 bytes), the 5th would make 110\n        failed += test(\"roll: segments start at offsets 0, 4, 8\", () -> {\n            PartitionLog log = filled(100, 30, 12);\n            return log.segmentBaseOffsets().equals(List.of(0L, 4L, 8L));\n        });\n        failed += test(\"read across a segment boundary\", () -> {\n            PartitionLog log = filled(100, 30, 12);\n            return strs(log.read(2, 4)).equals(List.of(\"rec-000002\", \"rec-000003\", \"rec-000004\", \"rec-000005\"));\n        });\n        failed += test(\"read from a segment base offset to the end\", () -> {\n            PartitionLog log = filled(100, 30, 12);\n            return strs(log.read(8, 10)).equals(List.of(\"rec-000008\", \"rec-000009\", \"rec-000010\", \"rec-000011\"));\n        });\n        failed += test(\"retention: deletes whole segments only, moves logStartOffset\", () -> {\n            PartitionLog log = filled(100, 30, 12);\n            int removed = log.deleteSegmentsBefore(6);          // segment [0..3] all < 6; segment [4..7] is not\n            return removed == 1 && log.segmentBaseOffsets().equals(List.of(4L, 8L)) && log.logStartOffset() == 4\n                && strs(log.read(5, 1)).equals(List.of(\"rec-000005\"));\n        });\n        failed += test(\"retention: reading below logStartOffset throws IndexOutOfBounds\", () -> {\n            PartitionLog log = filled(100, 30, 12);\n            log.deleteSegmentsBefore(6);\n            try { log.read(1, 1); return false; } catch (IndexOutOfBoundsException e) { return true; }\n        });\n        failed += test(\"retention: the active segment is never deleted\", () -> {\n            PartitionLog log = filled(100, 30, 12);\n            int removed = log.deleteSegmentsBefore(1_000);\n            return removed == 2 && log.segmentBaseOffsets().equals(List.of(8L)) && log.logStartOffset() == 8\n                && log.append(bytes(\"rec-000012\")) == 12;\n        });\n        failed += test(\"HW: min LEO over the ISR; a replica outside the ISR does not count\", () -> {\n            Map<String, Long> leo = Map.of(\"b1\", 120L, \"b2\", 100L, \"b3\", 40L);\n            return highWatermark(leo, Set.of(\"b1\", \"b2\")) == 100\n                && highWatermark(leo, Set.of(\"b1\")) == 120\n                && highWatermark(leo, Set.of(\"b1\", \"b2\", \"b3\")) == 40;\n        });\n        failed += test(\"large: 200k records, correct read, sparse index bounds the scan\", () -> {\n            PartitionLog log = new PartitionLog(64 * 1024, 4096);\n            for (int i = 0; i < 200_000; i++) log.append(bytes(\"m\" + i));\n            List<byte[]> got = log.read(123_456, 3);\n            return strs(got).equals(List.of(\"m123456\", \"m123457\", \"m123458\"))\n                && log.segmentBaseOffsets().size() > 50\n                && log.lastScanCount() <= 600\n                && log.totalIndexEntries() < 200_000 / 50;\n        });\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static PartitionLog filled(int segBytes, int idxBytes, int n) {\n        PartitionLog log = new PartitionLog(segBytes, idxBytes);\n        for (int i = 0; i < n; i++) log.append(bytes(String.format(\"rec-%06d\", i)));\n        return log;\n    }\n\n    // ---------------------------------------------------------------------\n    // Record layout on \"disk\": [8-byte offset][4-byte length][payload]\n    static final int HEADER = 12;\n\n    static final class Segment {\n        final long baseOffset;\n        byte[] data = new byte[256];\n        int size = 0;                                  // bytes used\n        long nextOffset;                               // offset the next record will get\n        // sparse index: parallel arrays, relative offset -> byte position\n        int[] idxRel = new int[16];\n        int[] idxPos = new int[16];\n        int idxCount = 0;\n        int bytesSinceIndex = 0;\n\n        Segment(long baseOffset) { this.baseOffset = baseOffset; this.nextOffset = baseOffset; }\n    }\n\n    final int segmentBytes;\n    final int indexIntervalBytes;\n    final TreeMap<Long, Segment> segments = new TreeMap<>();\n    long logStartOffset = 0;\n    int lastScan = 0;\n\n    PartitionLog(int segmentBytes, int indexIntervalBytes) {\n        this.segmentBytes = segmentBytes;\n        this.indexIntervalBytes = indexIntervalBytes;\n        segments.put(0L, new Segment(0));\n    }\n\n    long nextOffset() { return segments.lastEntry().getValue().nextOffset; }\n    long logStartOffset() { return logStartOffset; }\n    List<Long> segmentBaseOffsets() { return new ArrayList<>(segments.keySet()); }\n    int lastScanCount() { return lastScan; }\n    int totalIndexEntries() { int n = 0; for (Segment s : segments.values()) n += s.idxCount; return n; }\n\n    // Append one record, roll first if the active segment would exceed segmentBytes. Return its offset.\n    long append(byte[] payload) {\n        // TODO: roll if the active segment would overflow; add a sparse index entry for the first record and then every ~indexIntervalBytes; write [offset][len][payload]\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    // Return up to maxRecords payloads starting at offset. Empty if offset >= nextOffset.\n    // Throw IndexOutOfBoundsException if offset < logStartOffset.\n    List<byte[]> read(long offset, int maxRecords) {\n        // TODO: floorEntry for the segment, binary-search the sparse index, scan forward; continue into later segments; count scanned records in lastScan\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    // Retention: delete every non-active segment whose records are all < offset.\n    // Return how many segments were removed and advance logStartOffset.\n    int deleteSegmentsBefore(long offset) {\n        // TODO: drop whole non-active segments whose nextOffset <= offset; advance logStartOffset\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    // High watermark: the smallest log-end-offset among in-sync replicas.\n    static long highWatermark(Map<String, Long> logEndOffsets, Set<String> isr) {\n        // TODO: min log-end-offset over the replicas in the ISR\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    // ---------------------------------------------------------------------\n    static void addIndexEntry(Segment s, int rel, int pos) {\n        if (s.idxCount == s.idxRel.length) {\n            s.idxRel = Arrays.copyOf(s.idxRel, s.idxCount * 2);\n            s.idxPos = Arrays.copyOf(s.idxPos, s.idxCount * 2);\n        }\n        s.idxRel[s.idxCount] = rel;\n        s.idxPos[s.idxCount] = pos;\n        s.idxCount++;\n    }\n\n    static void ensure(Segment s, int extra) {\n        if (s.size + extra > s.data.length) s.data = Arrays.copyOf(s.data, Math.max(s.data.length * 2, s.size + extra));\n    }\n\n    static byte[] bytes(String s) { return s.getBytes(StandardCharsets.UTF_8); }\n\n    static List<String> strs(List<byte[]> l) {\n        List<String> out = new ArrayList<>();\n        for (byte[] b : l) out.add(new String(b, StandardCharsets.UTF_8));\n        return out;\n    }\n\n    static int test(String name, java.util.function.BooleanSupplier t) {\n        boolean ok;\n        String extra = \"\";\n        try { ok = t.getAsBoolean(); } catch (RuntimeException e) { ok = false; extra = \" (\" + e + \")\"; }\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name + extra);\n        return ok ? 0 : 1;\n    }\n}\n",
+  "solution": "import java.nio.ByteBuffer;\nimport java.nio.charset.StandardCharsets;\nimport java.util.*;\n\npublic class PartitionLog {\n    public static void main(String[] args) {\n        int failed = 0;\n        failed += test(\"empty log: nothing to read, nextOffset 0, one segment at base 0\", () -> {\n            PartitionLog log = new PartitionLog(1024, 64);\n            return log.read(0, 10).isEmpty() && log.nextOffset() == 0 && log.segmentBaseOffsets().equals(List.of(0L));\n        });\n        failed += test(\"minimal: first append gets offset 0 and reads back\", () -> {\n            PartitionLog log = new PartitionLog(1024, 64);\n            long o = log.append(bytes(\"a\"));\n            return o == 0 && strs(log.read(0, 10)).equals(List.of(\"a\")) && log.read(1, 10).isEmpty();\n        });\n        failed += test(\"duplicates: equal payloads keep distinct offsets; maxRecords limits batch\", () -> {\n            PartitionLog log = new PartitionLog(1024, 64);\n            log.append(bytes(\"x\")); log.append(bytes(\"y\")); log.append(bytes(\"x\"));\n            return strs(log.read(1, 10)).equals(List.of(\"y\", \"x\")) && strs(log.read(0, 2)).equals(List.of(\"x\", \"y\"));\n        });\n        // each record below is 12 + 10 = 22 bytes; a 100-byte segment holds 4 (88 bytes), the 5th would make 110\n        failed += test(\"roll: segments start at offsets 0, 4, 8\", () -> {\n            PartitionLog log = filled(100, 30, 12);\n            return log.segmentBaseOffsets().equals(List.of(0L, 4L, 8L));\n        });\n        failed += test(\"read across a segment boundary\", () -> {\n            PartitionLog log = filled(100, 30, 12);\n            return strs(log.read(2, 4)).equals(List.of(\"rec-000002\", \"rec-000003\", \"rec-000004\", \"rec-000005\"));\n        });\n        failed += test(\"read from a segment base offset to the end\", () -> {\n            PartitionLog log = filled(100, 30, 12);\n            return strs(log.read(8, 10)).equals(List.of(\"rec-000008\", \"rec-000009\", \"rec-000010\", \"rec-000011\"));\n        });\n        failed += test(\"retention: deletes whole segments only, moves logStartOffset\", () -> {\n            PartitionLog log = filled(100, 30, 12);\n            int removed = log.deleteSegmentsBefore(6);          // segment [0..3] all < 6; segment [4..7] is not\n            return removed == 1 && log.segmentBaseOffsets().equals(List.of(4L, 8L)) && log.logStartOffset() == 4\n                && strs(log.read(5, 1)).equals(List.of(\"rec-000005\"));\n        });\n        failed += test(\"retention: reading below logStartOffset throws IndexOutOfBounds\", () -> {\n            PartitionLog log = filled(100, 30, 12);\n            log.deleteSegmentsBefore(6);\n            try { log.read(1, 1); return false; } catch (IndexOutOfBoundsException e) { return true; }\n        });\n        failed += test(\"retention: the active segment is never deleted\", () -> {\n            PartitionLog log = filled(100, 30, 12);\n            int removed = log.deleteSegmentsBefore(1_000);\n            return removed == 2 && log.segmentBaseOffsets().equals(List.of(8L)) && log.logStartOffset() == 8\n                && log.append(bytes(\"rec-000012\")) == 12;\n        });\n        failed += test(\"HW: min LEO over the ISR; a replica outside the ISR does not count\", () -> {\n            Map<String, Long> leo = Map.of(\"b1\", 120L, \"b2\", 100L, \"b3\", 40L);\n            return highWatermark(leo, Set.of(\"b1\", \"b2\")) == 100\n                && highWatermark(leo, Set.of(\"b1\")) == 120\n                && highWatermark(leo, Set.of(\"b1\", \"b2\", \"b3\")) == 40;\n        });\n        failed += test(\"large: 200k records, correct read, sparse index bounds the scan\", () -> {\n            PartitionLog log = new PartitionLog(64 * 1024, 4096);\n            for (int i = 0; i < 200_000; i++) log.append(bytes(\"m\" + i));\n            List<byte[]> got = log.read(123_456, 3);\n            return strs(got).equals(List.of(\"m123456\", \"m123457\", \"m123458\"))\n                && log.segmentBaseOffsets().size() > 50\n                && log.lastScanCount() <= 600\n                && log.totalIndexEntries() < 200_000 / 50;\n        });\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static PartitionLog filled(int segBytes, int idxBytes, int n) {\n        PartitionLog log = new PartitionLog(segBytes, idxBytes);\n        for (int i = 0; i < n; i++) log.append(bytes(String.format(\"rec-%06d\", i)));\n        return log;\n    }\n\n    // ---------------------------------------------------------------------\n    // Record layout on \"disk\": [8-byte offset][4-byte length][payload]\n    static final int HEADER = 12;\n\n    static final class Segment {\n        final long baseOffset;\n        byte[] data = new byte[256];\n        int size = 0;                                  // bytes used\n        long nextOffset;                               // offset the next record will get\n        // sparse index: parallel arrays, relative offset -> byte position\n        int[] idxRel = new int[16];\n        int[] idxPos = new int[16];\n        int idxCount = 0;\n        int bytesSinceIndex = 0;\n\n        Segment(long baseOffset) { this.baseOffset = baseOffset; this.nextOffset = baseOffset; }\n    }\n\n    final int segmentBytes;\n    final int indexIntervalBytes;\n    final TreeMap<Long, Segment> segments = new TreeMap<>();\n    long logStartOffset = 0;\n    int lastScan = 0;\n\n    PartitionLog(int segmentBytes, int indexIntervalBytes) {\n        this.segmentBytes = segmentBytes;\n        this.indexIntervalBytes = indexIntervalBytes;\n        segments.put(0L, new Segment(0));\n    }\n\n    long nextOffset() { return segments.lastEntry().getValue().nextOffset; }\n    long logStartOffset() { return logStartOffset; }\n    List<Long> segmentBaseOffsets() { return new ArrayList<>(segments.keySet()); }\n    int lastScanCount() { return lastScan; }\n    int totalIndexEntries() { int n = 0; for (Segment s : segments.values()) n += s.idxCount; return n; }\n\n    // Append one record, roll first if the active segment would exceed segmentBytes. Return its offset.\n    long append(byte[] payload) {\n        Segment active = segments.lastEntry().getValue();\n        int recLen = HEADER + payload.length;\n        if (active.size > 0 && active.size + recLen > segmentBytes) {\n            active = new Segment(active.nextOffset);\n            segments.put(active.baseOffset, active);\n        }\n        long offset = active.nextOffset;\n        // sparse index: first record of a segment, then roughly every indexIntervalBytes\n        if (active.size == 0 || active.bytesSinceIndex >= indexIntervalBytes) {\n            addIndexEntry(active, (int) (offset - active.baseOffset), active.size);\n            active.bytesSinceIndex = 0;\n        }\n        ensure(active, recLen);\n        ByteBuffer.wrap(active.data, active.size, recLen).putLong(offset).putInt(payload.length).put(payload);\n        active.size += recLen;\n        active.bytesSinceIndex += recLen;\n        active.nextOffset = offset + 1;\n        return offset;\n    }\n\n    // Return up to maxRecords payloads starting at offset. Empty if offset >= nextOffset.\n    // Throw IndexOutOfBoundsException if offset < logStartOffset.\n    List<byte[]> read(long offset, int maxRecords) {\n        if (offset < logStartOffset) throw new IndexOutOfBoundsException(\"offset \" + offset + \" < logStart \" + logStartOffset);\n        List<byte[]> out = new ArrayList<>();\n        lastScan = 0;\n        if (offset >= nextOffset()) return out;\n        Map.Entry<Long, Segment> e = segments.floorEntry(offset);\n        while (e != null && out.size() < maxRecords) {\n            Segment s = e.getValue();\n            int pos = 0;\n            if (out.isEmpty()) {\n                int rel = (int) (offset - s.baseOffset);\n                int lo = 0, hi = s.idxCount - 1, best = -1;     // largest index entry with rel <= target\n                while (lo <= hi) {\n                    int mid = (lo + hi) >>> 1;\n                    if (s.idxRel[mid] <= rel) { best = mid; lo = mid + 1; } else hi = mid - 1;\n                }\n                pos = best < 0 ? 0 : s.idxPos[best];\n            }\n            ByteBuffer buf = ByteBuffer.wrap(s.data, 0, s.size);\n            while (pos < s.size && out.size() < maxRecords) {\n                long recOffset = buf.getLong(pos);\n                int len = buf.getInt(pos + 8);\n                lastScan++;\n                if (recOffset >= offset) out.add(Arrays.copyOfRange(s.data, pos + HEADER, pos + HEADER + len));\n                pos += HEADER + len;\n            }\n            e = segments.higherEntry(e.getKey());\n        }\n        return out;\n    }\n\n    // Retention: delete every non-active segment whose records are all < offset.\n    // Return how many segments were removed and advance logStartOffset.\n    int deleteSegmentsBefore(long offset) {\n        int removed = 0;\n        while (segments.size() > 1) {\n            Map.Entry<Long, Segment> first = segments.firstEntry();\n            if (first.getValue().nextOffset <= offset) {\n                segments.pollFirstEntry();\n                removed++;\n            } else break;\n        }\n        logStartOffset = Math.max(logStartOffset, segments.firstKey());\n        return removed;\n    }\n\n    // High watermark: the smallest log-end-offset among in-sync replicas.\n    static long highWatermark(Map<String, Long> logEndOffsets, Set<String> isr) {\n        long hw = Long.MAX_VALUE;\n        for (String r : isr) hw = Math.min(hw, logEndOffsets.get(r));\n        return hw;\n    }\n\n    // ---------------------------------------------------------------------\n    static void addIndexEntry(Segment s, int rel, int pos) {\n        if (s.idxCount == s.idxRel.length) {\n            s.idxRel = Arrays.copyOf(s.idxRel, s.idxCount * 2);\n            s.idxPos = Arrays.copyOf(s.idxPos, s.idxCount * 2);\n        }\n        s.idxRel[s.idxCount] = rel;\n        s.idxPos[s.idxCount] = pos;\n        s.idxCount++;\n    }\n\n    static void ensure(Segment s, int extra) {\n        if (s.size + extra > s.data.length) s.data = Arrays.copyOf(s.data, Math.max(s.data.length * 2, s.size + extra));\n    }\n\n    static byte[] bytes(String s) { return s.getBytes(StandardCharsets.UTF_8); }\n\n    static List<String> strs(List<byte[]> l) {\n        List<String> out = new ArrayList<>();\n        for (byte[] b : l) out.add(new String(b, StandardCharsets.UTF_8));\n        return out;\n    }\n\n    static int test(String name, java.util.function.BooleanSupplier t) {\n        boolean ok;\n        String extra = \"\";\n        try { ok = t.getAsBoolean(); } catch (RuntimeException e) { ok = false; extra = \" (\" + e + \")\"; }\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name + extra);\n        return ok ? 0 : 1;\n    }\n}\n",
+  "rubric": [
+   "segment roll happens before writing a record that would overflow, never on an empty segment",
+   "index entries store relative offset and byte position, sparse by indexIntervalBytes",
+   "read uses floor lookup plus binary search, not a scan from the start of the segment",
+   "read continues across segment boundaries and respects maxRecords",
+   "retention deletes whole segments only and never the active one",
+   "high watermark is the minimum LEO over ISR members only"
+  ]
+ },
+ "test": [
+  {
+   "q": "A consumer group commits offset 42 for partition 3. What does that mean?",
+   "options": [
+    "It has processed offset 42 and will next read 43",
+    "The next record it will read is offset 42",
+    "The broker deleted offsets below 42",
+    "42 records are in flight to the group"
+   ],
+   "answer": 1,
+   "why": "By convention the committed offset is the next offset to consume. Nothing is deleted on commit; retention is independent of consumption."
+  },
+  {
+   "q": "Segment files in a partition directory are 00000000000000000000, 00000000000000512000 and 00000000000001024000. Which segment holds offset 1,023,999?",
+   "options": [
+    "00000000000000000000",
+    "00000000000000512000",
+    "00000000000001024000",
+    "It depends on the time index"
+   ],
+   "answer": 1,
+   "why": "Take the greatest base offset at or below the target: 512000 <= 1,023,999 < 1,024,000."
+  },
+  {
+   "q": "ISR = {b1, b2, b3} with LEOs 900, 870, 860. b3 is then dropped from the ISR. What is the high watermark before and after?",
+   "options": [
+    "900, then 900",
+    "860, then 860",
+    "870, then 900",
+    "860, then 870"
+   ],
+   "answer": 3,
+   "why": "HW is the minimum LEO across the ISR: min(900, 870, 860) = 860. Without b3 it is min(900, 870) = 870. Removing a slow member lets the HW advance."
+  },
+  {
+   "q": "Which settings, together, make an acked write survive any single broker failure with RF 3? Select all that apply.",
+   "options": [
+    "acks=all",
+    "min.insync.replicas=2",
+    "unclean.leader.election.enable=false",
+    "linger.ms=0"
+   ],
+   "answer": [
+    0,
+    1,
+    2
+   ],
+   "why": "acks=all waits for the ISR; min.insync.replicas=2 ensures the ISR has at least two members, so the write is on two brokers; unclean election off ensures a replica missing the write cannot become leader. linger.ms only affects batching latency."
+  },
+  {
+   "q": "Why does a TLS listener cost the broker more CPU than a plaintext one?",
+   "options": [
+    "The broker must encrypt bytes in user space, so sendfile zero-copy cannot be used",
+    "TLS forces fsync on every write",
+    "TLS disables batching on the producer",
+    "TLS records must be re-indexed"
+   ],
+   "answer": 0,
+   "why": "sendfile moves file pages straight to the socket in the kernel; with TLS the data must pass through user space to be encrypted, losing zero-copy (kernel TLS can recover some of this)."
+  },
+  {
+   "q": "Producer retries after a timeout, but the first attempt had actually been written. With enable.idempotence=true, what does the leader do?",
+   "options": [
+    "Writes it again with a new offset",
+    "Rejects all later batches from that producer",
+    "Asks the controller to resolve it",
+    "Detects the repeated (producer id, partition, sequence) and does not write it a second time"
+   ],
+   "answer": 3,
+   "why": "The leader tracks the last sequence numbers per producer id and partition, so a duplicate batch is recognised and acknowledged without a second append."
+  },
+  {
+   "q": "You need per-customer ordering and 50,000 msgs/s for a topic, where one partition handles about 5,000 msgs/s and you want room to grow 4x. What is a sensible choice?",
+   "options": [
+    "1 partition, to keep global order",
+    "10 partitions keyed by customer id",
+    "about 40-50 partitions keyed by customer id",
+    "50,000 partitions, one per expected message per second"
+   ],
+   "answer": 2,
+   "why": "50,000 / 5,000 = 10 partitions for today; 4x growth means about 40, plus headroom. Repartitioning later changes hash(key) mod N and breaks per-key order across the change, so over-provision up front. Global order is not needed, and 50,000 partitions is absurd overhead."
+  },
+  {
+   "q": "Which statements about Kafka log segments are true? Select all that apply.",
+   "options": [
+    "Only the active segment receives appends",
+    "Time-based retention deletes individual records as they expire",
+    "The offset index is memory-mapped and sparse",
+    "A segment rolls when it reaches segment.bytes or segment.ms"
+   ],
+   "answer": [
+    0,
+    2,
+    3
+   ],
+   "why": "Appends go to the active segment only; indexes are sparse and mmapped; rolling is by size or age. Retention deletes whole segments once their newest record is past the limit, not individual records."
+  },
+  {
+   "q": "In KRaft mode, where does Kafka keep cluster metadata such as partition leaders and ISR?",
+   "options": [
+    "In a Raft-replicated metadata log on a controller quorum that brokers replicate",
+    "In ZooKeeper znodes",
+    "In each broker's local config file",
+    "In __consumer_offsets"
+   ],
+   "answer": 0,
+   "why": "KRaft replaced ZooKeeper with a Raft quorum of controllers; the metadata is an event log brokers tail. __consumer_offsets holds group offsets, not cluster metadata."
+  },
+  {
+   "q": "A replica comes back after a failover and has offsets 1000-1004 that the new leader (epoch 7) never received. How does it decide what to cut?",
+   "options": [
+    "It keeps them; the leader will merge them",
+    "It truncates to its own stale high watermark",
+    "It asks the leader for the end offset of its last leader epoch and truncates to that",
+    "The controller deletes the whole partition copy and re-copies it"
+   ],
+   "answer": 2,
+   "why": "With leader epochs (KIP-101) the follower sends OffsetsForLeaderEpoch and truncates to the offset where its last epoch ends on the leader. Truncating to a local HW was the older behaviour that could lose or diverge data."
+  }
+ ],
+ "recall": [
+  {
+   "q": "What is a partition, physically?",
+   "a": "<p>A directory of segments named by base offset, each with a .log, a sparse .index and a .timeindex; only the last segment is written.</p>"
+  },
+  {
+   "q": "Offset index entry layout?",
+   "a": "<p>8 bytes: 4-byte offset relative to the segment base plus 4-byte byte position in the .log, added about every index.interval.bytes (4 KiB).</p>"
+  },
+  {
+   "q": "How does a broker find offset X?",
+   "a": "<p>Floor lookup on segment base offsets, binary search in that segment's sparse index, then a short forward scan in the .log.</p>"
+  },
+  {
+   "q": "High watermark?",
+   "a": "<p>The minimum log end offset across ISR members; consumers read only below it, and acks=all acknowledges once it passes the write.</p>"
+  },
+  {
+   "q": "What does min.insync.replicas do?",
+   "a": "<p>Rejects acks=all writes when the ISR is smaller than the setting, so durability loss becomes an error instead of a silent risk.</p>"
+  },
+  {
+   "q": "Why leader epochs?",
+   "a": "<p>So a returning replica truncates exactly where its last epoch ended on the new leader, rather than at a stale high watermark that can lose or diverge data.</p>"
+  },
+  {
+   "q": "Where are consumer offsets stored?",
+   "a": "<p>In the compacted internal topic __consumer_offsets; the group coordinator leads partition hash(group.id) mod 50.</p>"
+  },
+  {
+   "q": "Why is Kafka fast on commodity disks?",
+   "a": "<p>Sequential appends into the page cache, batching and compression per batch, and sendfile zero-copy to sockets; durability from replication instead of per-write fsync.</p>"
+  }
+ ]
+}

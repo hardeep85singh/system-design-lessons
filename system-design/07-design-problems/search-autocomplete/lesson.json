@@ -1,0 +1,524 @@
+{
+ "id": "sd-search-autocomplete-v1",
+ "title": "Design Search Autocomplete (typeahead)",
+ "kind": "system-design",
+ "level": "medium",
+ "category": "07-design-problems",
+ "minutes": 55,
+ "learner": "cloud engineer on a MapR team, strong in distributed systems, storage, OS and file systems; codes Java/Go/C++; preparing for L5/SD3 at MANGO and building deep internal knowledge; angle: trading memory for per-keystroke latency with top-k cached in a trie, and the offline pipeline that builds and ships it",
+ "why": "<p>Autocomplete runs on every keystroke, so it gets several times the traffic of search itself and must answer inside the gap between two keystrokes (roughly 100 ms end to end, so a few milliseconds on the server). The question it answers, <b>the k most popular queries starting with this prefix</b>, is easy to state and expensive to compute on the fly: the prefix \"a\" matches a huge share of all queries.</p><p>The design splits into two halves that run at very different speeds: an <b>online</b> path that must be a lookup, not a search, and an <b>offline</b> pipeline that turns billions of logged queries into the structure that makes the lookup possible.</p>",
+ "analogy": "<p>Think of directory-entry caching in a file system: instead of scanning a directory on every path lookup, the kernel keeps the answer ready (the dcache). Here each trie node keeps its answer ready: the top-k completions of its subtree, so a lookup is just walking the prefix.</p><p>Where it breaks: a dcache is invalidated precisely on every change. Autocomplete data changes billions of times a day, so you do not update the served structure per query. You rebuild it in batches offline, accept some staleness, and swap it in whole.</p>",
+ "steps": [
+  {
+   "title": "The naive query and why it is slow",
+   "body": "<p>Put every query and its count in a table and run <code>SELECT q FROM queries WHERE q LIKE 'ca%' ORDER BY count DESC LIMIT 5</code>. A B-tree index on <code>q</code> finds the matching <i>range</i> quickly, but the rows inside that range are sorted by text, not by count. To find the top 5 by count the database reads every match. For the prefix \"c\" that could be tens of millions of rows, on every keystroke.</p><p>The core problem: the index is ordered by one key (text) and the question asks for the best by another (count). You need a structure where \"best by count within a prefix\" is precomputed.</p>",
+   "check": {
+    "q": "The suggestions table has a B-tree index on the query text. Which statements are true for the prefix \"c\"?",
+    "options": [
+     "The index finds where the \"c\" range starts in O(log n)",
+     "The top 5 by count are at the start of the range, so reading 5 rows is enough",
+     "Finding the top 5 by count needs reading every row in the range, or a separate structure",
+     "Cost grows with the number of queries that share the prefix, which is worst for short prefixes",
+     "An index on count alone would answer the prefix query efficiently"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "The B-tree locates the range in O(log n), but within it rows are in text order, so getting the top by count means reading them all; short prefixes have the most matches and are typed first. An index on count alone ignores the prefix and would scan from the most popular query downward, filtering out most rows."
+   }
+  },
+  {
+   "title": "A trie with the top-k cached at every node",
+   "body": "<p>In a trie each node is a prefix, and its subtree holds every query with that prefix. Walking to the node for \"ca\" costs O(length of prefix). Gathering the best completions still needs a subtree scan, unless each node <b>stores its own top-k list</b>. Then a lookup is: walk the prefix, return the cached list. O(p) with no dependence on how many queries share the prefix.</p><p>The price is memory and write cost: every term appears in the cached list of up to every node on its path, so a term of length L can be referenced L times. With k = 10 and term ids instead of strings (4 bytes each), that is 40 bytes per node, which is why production systems keep the k small, store ids, and compress chains of single-child nodes.</p><p>Watch what happens to the cached lists on the path when <code>cart</code> gains 35 (K = 3). Before: cat 50, car 40, cap 30, cart 10.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "root",
+       "c",
+       "ca",
+       "car",
+       "cart"
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "\"ca\".top = [cat, car, cap]\n\"car\".top = [car, cart]\ncart = 10",
+      "note": "cart is below the cut at \"ca\" (only 3 slots)."
+     },
+     {
+      "cells": [
+       "root",
+       "c",
+       "ca",
+       "car",
+       "cart"
+      ],
+      "hot": [
+       4
+      ],
+      "pointers": {
+       "node": 4
+      },
+      "state": "cart = 45\n\"cart\".top = [cart]",
+      "note": "Increment the count, then walk the path: every node on it may need to admit or reorder cart."
+     },
+     {
+      "cells": [
+       "root",
+       "c",
+       "ca",
+       "car",
+       "cart"
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "node": 3
+      },
+      "state": "\"car\".top = [cart, car]",
+      "note": "cart 45 now beats car 40 in the \"car\" subtree."
+     },
+     {
+      "cells": [
+       "root",
+       "c",
+       "ca",
+       "car",
+       "cart"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "node": 2
+      },
+      "state": "\"ca\".top = [cat, cart, car]",
+      "note": "cart enters and cap (30) falls out. Nothing else in the subtree needs a look: only cart's count changed."
+     },
+     {
+      "cells": [
+       "root",
+       "c",
+       "ca",
+       "car",
+       "cart"
+      ],
+      "hot": [
+       0,
+       1
+      ],
+      "pointers": {
+       "node": 1
+      },
+      "state": "\"c\".top and root.top updated the same way",
+      "note": "Cost: O(L) nodes, each touching a K-sized list. A lookup for \"ca\" is still just a walk plus a copy."
+     }
+    ]
+   },
+   "check": {
+    "q": "With top-k cached at every node, what does a lookup for a prefix of length p cost?",
+    "options": [
+     "O(p) to walk the prefix, plus O(k) to copy the list",
+     "O(number of queries with that prefix)",
+     "O(n log n) for n queries, because the list must be sorted on read",
+     "O(k log k) only, independent of p"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "The walk is one step per character and the answer is already sorted and stored at the node, so the cost is O(p + k). The point of caching is to avoid the subtree-size cost. Nothing is sorted at read time. The walk still depends on p."
+   }
+  },
+  {
+   "title": "Updates: why increments are easy and deletes are not",
+   "body": "<p>If counts only <b>increase</b>, the update in the trace is complete: the only term whose rank can change is the one that grew, and it can only move up, so each node on its path needs at most one insertion and a trim. Terms elsewhere are unaffected.</p><p>A <b>delete</b> (a blocklisted query, a legal takedown) or a <b>decrease</b> (time decay) is different. If <code>cat</code> leaves the \"ca\" list, its replacement might be a term that was <i>below</i> the cut, which no node on the path remembers. The node must rebuild its list from its own term plus its children's cached lists, bottom-up along the path. That is still bounded (children x k per node), but it is the reason production systems do not apply decays in place: they rebuild the whole structure offline and swap it in.</p>",
+   "check": {
+    "q": "K = 2. The \"ca\" node caches [cat 50, car 40]; cap 30 is also under \"ca\". cat is blocklisted. Which statements are true?",
+    "options": [
+     "The correct new list at \"ca\" is [car, cap]",
+     "Removing cat and leaving [car] is correct, because a list may hold fewer than K entries",
+     "Rebuilding \"ca\" from its own term plus its children's cached lists is enough to find cap",
+     "If counts only ever increased, a rebuild from children would never be needed",
+     "cap can only be found by scanning every term in the whole trie"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "With cat gone, the best two under \"ca\" are car 40 and cap 30. The child for \"cap\" has cap in its own cached list, so merging the children's lists recovers it without scanning the trie; children off the deleted term's path are unchanged and still correct. Leaving [car] silently shows fewer suggestions than exist. With increments only, a term can only rise, so insert-and-trim is always enough."
+   }
+  },
+  {
+   "title": "The offline pipeline: from query logs to a served trie",
+   "body": "<p>The served structure is <b>built, not maintained</b>. The pipeline:</p><ol><li><b>Collect:</b> search frontends log (query, timestamp, locale) to a log bus such as Kafka. Sampling (say 1 in 10) keeps volume down without changing rankings much for popular queries.</li><li><b>Aggregate:</b> a batch job (hourly or daily) counts queries per locale, with time decay so last week counts more than last year (for example weight = count x 0.9^age_in_days).</li><li><b>Filter:</b> drop queries below a minimum count (removes typos and also personal data such as someone's phone number), apply blocklists for abusive or unsafe suggestions.</li><li><b>Build:</b> construct the trie (or FST) with top-k per node, serialize to an immutable snapshot file.</li><li><b>Ship:</b> distribute the snapshot to serving nodes, load it next to the old one, and swap a pointer atomically. Rollback is swapping back.</li></ol><p>For trending queries (breaking news) a small <b>real-time layer</b> counts the last few minutes in a stream processor and is merged with the batch result at query time.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  FE[\"search frontends\"] --> K[(\"Kafka: query log\")]\n  K --> S[\"sample / dedupe per session\"]\n  S --> AGG[\"batch aggregate + time decay\"]\n  AGG --> F[\"filter: min count, blocklist, PII\"]\n  F --> B[\"build trie / FST with top-k\"]\n  B --> SNAP[(\"snapshot v42 in blob store\")]\n  SNAP --> N1[\"serving node: load, swap pointer\"]\n  SNAP --> N2[\"serving node\"]\n  K --> RT[\"stream: last 15 min counts\"]\n  RT --> N1\n  RT --> N2"
+   },
+   "check": {
+    "q": "Why build an immutable snapshot offline and swap it in, rather than updating the served trie on every query?",
+    "options": [
+     "Read paths need no locks when the structure never changes after loading",
+     "Time decay and blocklists change many counts at once, which is a rebuild anyway",
+     "A minimum-count filter can only be applied to aggregated counts, not single events",
+     "Rollback to a previous version becomes a pointer swap",
+     "Offline building makes trending queries appear instantly"
+    ],
+    "answer": [
+     0,
+     1,
+     2,
+     3
+    ],
+    "why": "Immutable structures give lock-free reads, batch decay and filtering are whole-dataset operations, the min-count rule needs totals, and versions make rollback trivial. Offline building adds latency for new queries, which is exactly why a separate real-time layer handles trends."
+   }
+  },
+  {
+   "title": "Serving: replicate, shard, cache, debounce",
+   "body": "<ul><li><b>Fit first:</b> after filtering, the suggestible set is usually millions to tens of millions of queries. If the compressed structure fits in a few GB, <b>replicate the whole thing</b> to every serving node: no scatter-gather, any node answers any prefix. Shard only when it does not fit (many languages, huge vocabularies), and then by locale before by prefix.</li><li><b>Sharding by first letter is skewed:</b> far more English queries start with \"s\" than with \"x\". If you must shard by prefix, split ranges by measured traffic, not by alphabet.</li><li><b>Cache at the edge:</b> responses for short prefixes are identical for everyone (before personalization), so browsers and CDNs can cache them for minutes. Most traffic is short prefixes.</li><li><b>Client side:</b> debounce (wait ~50-100 ms of no typing), cancel stale requests, and reuse results: suggestions for \"cat\" can be filtered from the response for \"ca\" if the client asked for enough.</li><li><b>Personalization</b> (your own history, location) is a small second lookup merged on top, keeping the big shared structure cacheable.</li></ul>",
+   "check": {
+    "q": "Which serving decisions are sound?",
+    "options": [
+     "Replicate the full structure to every node when it fits in memory",
+     "Shard by first letter, with 26 equal shards",
+     "Let CDNs cache non-personalized responses for short prefixes for a few minutes",
+     "Mix personal history into the shared structure so one lookup serves everything",
+     "Debounce keystrokes and cancel in-flight requests that are superseded"
+    ],
+    "answer": [
+     0,
+     2,
+     4
+    ],
+    "why": "Replication avoids scatter-gather, edge caching absorbs the hottest short prefixes, and debouncing removes requests no one will see. First-letter sharding is badly skewed. Baking personal data into the shared structure makes it user-specific, so it can no longer be shared, cached or replicated cheaply."
+   }
+  },
+  {
+   "title": "How real systems do it: Lucene FSTs, Facebook typeahead",
+   "body": "<p><b>Lucene / Elasticsearch completion suggester.</b> Instead of a pointer-heavy trie, Lucene builds a <b>finite state transducer (FST)</b>: an automaton that shares prefixes like a trie and also shares common suffixes, encoded compactly in a byte array. Each indexed suggestion carries a weight, and the lookup walks the prefix then searches for the best-weighted completions. The FST is built at index time per segment, is immutable, and lives in memory; new data arrives in new segments that are merged later. That is the same \"build offline, serve immutable\" idea, applied at segment granularity, and the same reason the completion suggester is fast but does not support arbitrary per-request scoring.</p><p><b>Facebook typeahead (2010 engineering write-up).</b> For people and pages, the browser prefetches the user's first-degree connections and other likely targets when the page loads, so the first keystrokes are answered locally with zero network latency, while a backend handles global results and merges them. The split is \"small personal set on the client, big shared set on the server\". Later Facebook search infrastructure (Unicorn) took over the backend; current details are not public.</p><p><b>Google and other web search engines</b> publish policies for which predictions they remove (for example violent, hateful or sexually explicit predictions), which is the blocklist stage of the pipeline as a product requirement. How the models rank predictions is not public.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart TB\n  subgraph Trie\n    r1((\"root\")) --> c1((\"c\")) --> a1((\"a\")) --> t1((\"t: cat\"))\n    a1 --> r2((\"r: car\"))\n    r1 --> b1((\"b\")) --> a2((\"a\")) --> t2((\"t: bat\"))\n  end\n  subgraph FST\n    s0((\"start\")) -->|c| s1((\" \"))\n    s0 -->|b| s1\n    s1 -->|a| s2((\" \"))\n    s2 -->|t| s3((\"final\"))\n    s2 -->|r| s3\n  end"
+   },
+   "check": {
+    "q": "Compared with a plain trie, what does an FST like Lucene's buy and cost?",
+    "options": [
+     "Shared suffixes as well as prefixes, so much less memory",
+     "It can be updated in place cheaply on every new query",
+     "It is built once and is immutable, so updates mean building a new one",
+     "Lookups by prefix no longer need to walk the prefix"
+    ],
+    "answer": [
+     0,
+     2
+    ],
+    "why": "An FST merges common suffixes too (\"cat\", \"bat\" share \"at\"), which shrinks memory a lot, and it is immutable after building, so new data means a new FST (per segment, merged later). It is not cheap to update in place, and a prefix lookup still walks the prefix's arcs."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "1. Requirements",
+   "prompt": "<p>\"Design Google-style search autocomplete.\" Pin down functional and non-functional requirements.</p>",
+   "hints": [
+    "How many suggestions, ranked by what?",
+    "Latency budget per keystroke? Freshness of new trends?",
+    "Languages, personalization, safety filtering, typos?"
+   ],
+   "reference": "<p><b>Functional:</b> return the top 5-10 completions for a prefix, ranked by popularity (with time decay); per locale; filter unsafe or private suggestions; optional personalization and trending; prefix match only (fuzzy matching is a stretch goal).</p><p><b>Non-functional:</b> server latency of a few ms, end-to-end under ~100 ms; very high QPS (several requests per search); highly available (degrade to no suggestions, never break search); freshness of hours for general queries and minutes for trending.</p><p><b>Questions:</b> searches per day, average keystrokes per search, number of locales, how many distinct queries to suggest, any personalization.</p>",
+   "rubric": [
+    "top-k by popularity with time decay",
+    "per-keystroke latency budget",
+    "freshness requirement split: batch vs trending",
+    "safety and privacy filtering",
+    "availability: degrade gracefully"
+   ]
+  },
+  {
+   "title": "2. Capacity estimate",
+   "prompt": "<p>Assume 5B searches/day, 20 characters typed per search, debouncing sends a request every ~3 characters, 10M suggestible queries of 20 characters on average, k = 10. Estimate QPS and the in-memory size of a trie with cached top-k.</p>",
+   "hints": [
+    "Requests per search = 20 / 3.",
+    "Trie nodes are at most total characters; shared prefixes reduce that.",
+    "Store term ids (4 bytes), not strings, in top-k lists."
+   ],
+   "reference": "<p><b>QPS:</b> about 7 requests per search x 5B = 35B/day, about 400K/s average, about 1M/s at peak. Edge caching of short prefixes removes a large share of it.</p><p><b>Raw strings:</b> 10M x 20 B = 200 MB.</p><p><b>Nodes:</b> at most 200M (one per character), far fewer with shared prefixes; assume about 50M.</p><p><b>Top-k cache:</b> 50M nodes x 10 ids x 4 B = 2 GB, plus node overhead (children pointers, say 40-60 B) about 2-3 GB more. Roughly 5 GB per locale-sized structure: it fits in memory, so replicate it to every serving node rather than shard it.</p><p><b>Per node QPS:</b> a lookup is a few microseconds, so one server can do tens of thousands of QPS; 1M/s after caching needs tens to low hundreds of servers across regions.</p><p><b>Pipeline input:</b> 5B queries/day x ~50 B log line = 250 GB/day of logs (less with sampling).</p>",
+   "rubric": [
+    "about 35B requests/day, hundreds of thousands per second",
+    "memory estimate with ids not strings",
+    "concludes the structure fits and can be replicated",
+    "edge caching mentioned",
+    "pipeline input volume"
+   ]
+  },
+  {
+   "title": "3. API and data model",
+   "prompt": "<p>Define the API and the data each stage stores.</p>",
+   "hints": [
+    "GET with prefix and locale; what about caching headers?",
+    "What is the unit of shipping to serving nodes?",
+    "What does the aggregation table look like?"
+   ],
+   "reference": "<pre>GET /v1/suggest?q=ca&amp;locale=en-US&amp;k=8\n  -> {\"suggestions\": [\"cat food\", \"car rental\", ...], \"version\": 42}\n  Cache-Control: public, max-age=300   (non-personalized)</pre><p><b>Data:</b></p><ul><li><code>query_log</code> (Kafka topic, then files in object storage): query, ts, locale, session id (hashed).</li><li><code>query_counts(locale, query) -&gt; decayed_count</code>: output of the batch job, a columnar table.</li><li><code>blocklist(pattern, reason)</code>: curated plus classifier output.</li><li><code>snapshot v42</code>: serialized trie/FST per locale plus a term table (id to string), in blob storage, with a manifest pointing to the current version.</li></ul><p><b>Rejected:</b> serving directly from a database (the ORDER BY count problem); a mutable shared trie updated from the stream (locks on the read path, no easy rollback).</p>",
+   "rubric": [
+    "GET with prefix, locale, k",
+    "caching headers for non-personalized responses",
+    "counts table from batch aggregation",
+    "versioned snapshot plus manifest",
+    "rejects DB-on-read and mutable trie"
+   ]
+  },
+  {
+   "title": "4. High-level design",
+   "prompt": "<p>Draw the online path and the offline pipeline, and show where trending queries join.</p>",
+   "hints": [
+    "Online: client, CDN, suggest service, in-memory structure.",
+    "Offline: log, aggregate, filter, build, ship.",
+    "Real-time: stream counts merged at query time."
+   ],
+   "reference": "<p><b>Online:</b> client debounces, then CDN (cache hit for popular short prefixes), then suggest service. The service walks its in-memory structure (current snapshot pointer), merges a small trending list for the prefix and optional personal history, filters again against a fast blocklist (for emergency takedowns that cannot wait for a rebuild), and returns k results.</p><p><b>Offline:</b> logs to Kafka to object storage; hourly/daily batch aggregation with decay; filtering; build per locale; upload snapshot; serving nodes poll the manifest, load the new version in the background, then swap atomically.</p><p><b>Trending:</b> a stream job counts queries over the last N minutes and flags those whose rate jumped versus their baseline; serving nodes pull this small list every minute.</p><p><b>Rejected:</b> one global sharded-by-letter cluster (skewed, scatter for short prefixes).</p>",
+   "rubric": [
+    "CDN and client debounce on online path",
+    "in-memory structure with atomic snapshot swap",
+    "offline batch with decay and filtering",
+    "real-time trending merged at query time",
+    "fast emergency blocklist on read"
+   ]
+  },
+  {
+   "title": "5. Deep dive: the top-k trie",
+   "prompt": "<p>Specify the node layout, the update rule for increments and deletes, and the read path. Then implement the lab.</p>",
+   "hints": [
+    "Why is insert-and-trim enough when counts only increase?",
+    "Where does the replacement come from after a delete?",
+    "How do you break ties deterministically?"
+   ],
+   "reference": "<p><b>Node:</b> children map, optional term, cached list of up to K term ids sorted by (count desc, term asc).</p><p><b>Increment:</b> update the count, then for each node on the path: remove the term if present, insert it, sort, trim to K. Correct because only this term's rank changed and it can only move up.</p><p><b>Delete / decrease:</b> after updating the count, rebuild lists bottom-up along the path: each node's list = best K of (its own term, plus all children's cached lists). Children off the path are unchanged and their lists are still correct, so this is O(path length x children x K).</p><p><b>Read:</b> walk the lowercased prefix; return the first k of the node's list; empty if the prefix is absent.</p><p>In production the build is offline, so the update logic mostly runs in the builder; the incremental rules matter for the real-time layer and for emergency deletes.</p>",
+   "rubric": [
+    "cached top-K per node",
+    "insert-and-trim for increments with reason",
+    "bottom-up rebuild from children for deletes",
+    "deterministic tie-break",
+    "O(p + k) read"
+   ]
+  },
+  {
+   "title": "6. Failure handling",
+   "prompt": "<p>Cover: a bad snapshot ships (offensive suggestions or a corrupt file); the batch pipeline is late by a day; a celebrity's name trends with an unsafe suggestion; a serving node runs out of memory loading a new snapshot.</p>",
+   "hints": [
+    "Validate before swap; canary.",
+    "Serving keeps the last good version.",
+    "Read-path blocklist.",
+    "Two versions in memory at once."
+   ],
+   "reference": "<p><b>Bad snapshot:</b> validate in the pipeline (checksums, size within bounds, golden prefixes return expected results, blocklist scan); canary to a few nodes; automatic rollback by swapping the pointer back.</p><p><b>Late pipeline:</b> serving continues with the last good snapshot; suggestions are a little stale, which is acceptable; alert on snapshot age.</p><p><b>Unsafe trending suggestion:</b> an emergency blocklist pushed to serving nodes within seconds and applied on the read path, independent of the rebuild; the trending layer also runs through the same filters before publishing.</p><p><b>Memory on swap:</b> loading the new version while the old serves needs about 2x memory; budget for it, or use memory-mapped snapshot files so the OS pages them in and drops the old version's pages after the swap.</p><p><b>Suggest service down:</b> the search box still works without suggestions; clients time out quickly and show nothing.</p>",
+   "rubric": [
+    "validation and canary before swap",
+    "serving keeps last good snapshot",
+    "read-path emergency blocklist",
+    "2x memory or mmap for swap",
+    "graceful degradation to no suggestions"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why is updating cached top-k lists in place safe for increments but not for deletes or decays?",
+   "rubric": [
+    "increment changes one term and it can only move up",
+    "other cached entries remain valid",
+    "delete or decay can promote a term below the cut that no list remembers",
+    "requires rebuild from children or offline rebuild"
+   ],
+   "model": "<p>An increment changes one term's count upward, so at each node on its path the only possible change is that term entering or moving up the list; inserting and trimming keeps the list exact. A delete or decay can push a term out, and its replacement may be a term that was just below the cut at that node, which the list does not store. The node then has to recompute from its children's lists (or the whole structure is rebuilt offline, which is what decay usually forces anyway).</p>"
+  },
+  {
+   "q": "When would you shard the suggestion structure instead of replicating it?",
+   "rubric": [
+    "structure exceeds memory of one node",
+    "many locales: shard by locale first",
+    "prefix ranges balanced by traffic, not alphabet",
+    "cost: scatter-gather or routing layer"
+   ],
+   "model": "<p>Only when it does not fit: many locales, very large vocabularies, or rich per-entry data. Shard by locale first, since a request always has one locale and needs one shard. If a single locale is still too large, split by prefix ranges sized by measured traffic (\"s\" alone may need several shards), with a routing layer that maps prefix to shard. Short prefixes then map to the shards with the biggest subtrees, which is why they are also the most cached.</p>"
+  },
+  {
+   "q": "What breaks if you skip the minimum-count filter in the pipeline?",
+   "rubric": [
+    "typos and junk become suggestions",
+    "private data (emails, phone numbers, names) can be suggested to others",
+    "memory grows with the long tail",
+    "easier to manipulate suggestions with a few queries"
+   ],
+   "model": "<p>The long tail of queries enters the structure: typos, gibberish, and private things one person typed, such as an address or phone number, which could then be suggested to strangers. Memory grows with every rare query, and a handful of fake queries is enough to plant a suggestion. A minimum count (often per distinct user, not per query) is a privacy, quality and abuse control.</p>"
+  },
+  {
+   "q": "Why can a CDN cache autocomplete responses, and what stops it working?",
+   "rubric": [
+    "non-personalized responses are identical for everyone per prefix and locale",
+    "short prefixes are the hottest and most cacheable",
+    "personalization makes responses user-specific",
+    "TTL bounds staleness, conflicts with fast takedowns"
+   ],
+   "model": "<p>Without personalization the answer depends only on (prefix, locale, snapshot version), so a response for \"ca\" is the same for millions of users, and short prefixes carry most traffic. Personalization breaks this unless it is applied as a separate small call or on the client. Caching also delays takedowns by up to the TTL, so TTLs stay short (minutes) and emergency removals may need a CDN purge.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build <code>TopKTrie</code>: a trie where every node caches the best K terms of its subtree, ordered by count descending, then term ascending. Lowercase all terms and prefixes.</p><ul><li><code>add(term, delta)</code>: add to the term's count and refresh the cached lists along its path (insert and trim is enough because counts only grow).</li><li><code>remove(term)</code>: delete the term (blocklist). Rebuild the cached lists along its path bottom-up from each node's own term plus its children's lists, so terms that were below the cut can return. Unknown terms are a no-op.</li><li><code>suggest(prefix, k)</code>: the first k (k &lt;= K) of the cached list at the prefix's node; empty if absent. The empty prefix is the root.</li><li><code>count(term)</code>: current count, 0 if absent.</li></ul><p>The large test compares against brute force on 20,000 random adds. Needs Java 17 or later. Run with <code>java AutocompleteLab.java</code>.</p>",
+  "filename": "AutocompleteLab.java",
+  "run": "java AutocompleteLab.java",
+  "starter": "import java.util.*;\n\npublic class AutocompleteLab {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        TopKTrie t = new TopKTrie(3);\n        failed += check(\"empty trie\", t.suggest(\"a\", 3), List.of());\n\n        t.add(\"car\", 40); t.add(\"cat\", 50); t.add(\"cap\", 30); t.add(\"dog\", 45);\n        failed += check(\"top by count\", t.suggest(\"ca\", 3), List.of(\"cat\", \"car\", \"cap\"));\n        failed += check(\"k below K\", t.suggest(\"ca\", 2), List.of(\"cat\", \"car\"));\n        failed += check(\"empty prefix is global top\", t.suggest(\"\", 3), List.of(\"cat\", \"dog\", \"car\"));\n        failed += check(\"unknown prefix\", t.suggest(\"x\", 3), List.of());\n        failed += check(\"full word as prefix\", t.suggest(\"dog\", 3), List.of(\"dog\"));\n\n        t.add(\"cart\", 10);\n        failed += check(\"word that prefixes another\", t.suggest(\"car\", 3), List.of(\"car\", \"cart\"));\n        t.add(\"cart\", 35);\n        failed += check(\"repeated adds accumulate\", t.count(\"cart\"), 45L);\n        failed += check(\"increment moves term up\", t.suggest(\"car\", 3), List.of(\"cart\", \"car\"));\n        failed += check(\"increment enters cached top\", t.suggest(\"ca\", 3), List.of(\"cat\", \"cart\", \"car\"));\n\n        t.add(\"cab\", 45);\n        failed += check(\"tie broken alphabetically\", t.suggest(\"ca\", 3), List.of(\"cat\", \"cab\", \"cart\"));\n\n        t.remove(\"cat\");\n        failed += check(\"remove refills from below the cut\", t.suggest(\"ca\", 3), List.of(\"cab\", \"cart\", \"car\"));\n        failed += check(\"removed term count is 0\", t.count(\"cat\"), 0L);\n        t.remove(\"zebra\");\n        failed += check(\"remove unknown is a no-op\", t.suggest(\"\", 3), List.of(\"cab\", \"cart\", \"dog\"));\n\n        t.add(\"Cup\", 100);\n        failed += check(\"case-insensitive\", t.suggest(\"CU\", 3), List.of(\"cup\"));\n\n        TopKTrie big = new TopKTrie(10);\n        Map<String, Long> truth = new HashMap<>();\n        Random r = new Random(7);\n        for (int i = 0; i < 20_000; i++) {\n            StringBuilder sb = new StringBuilder();\n            int len = 1 + r.nextInt(6);\n            for (int j = 0; j < len; j++) sb.append((char) ('a' + r.nextInt(4)));\n            long c = 1 + r.nextInt(1000);\n            big.add(sb.toString(), c);\n            truth.merge(sb.toString(), c, Long::sum);\n        }\n        big.remove(\"ab\"); truth.remove(\"ab\");\n        big.remove(\"cd\"); truth.remove(\"cd\");\n        boolean allOk = true;\n        for (String p : List.of(\"\", \"a\", \"ab\", \"abc\", \"dd\", \"cdc\", \"bbbb\")) {\n            List<String> want = truth.entrySet().stream().filter(e -> e.getKey().startsWith(p))\n                .sorted((x, y) -> x.getValue().equals(y.getValue()) ? x.getKey().compareTo(y.getKey()) : Long.compare(y.getValue(), x.getValue()))\n                .limit(10).map(Map.Entry::getKey).toList();\n            if (!want.equals(big.suggest(p, 10))) { allOk = false; System.out.println(\"  mismatch for prefix '\" + p + \"'\"); }\n        }\n        failed += check(\"large: matches brute force\", allOk, true);\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, Object got, Object want) {\n        boolean ok = Objects.equals(String.valueOf(got), String.valueOf(want));\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name + (ok ? \"\" : \" got \" + got + \" want \" + want));\n        return ok ? 0 : 1;\n    }\n}\n\nclass TopKTrie {\n    // Suggested: a trie node with children, the term ending here (if any), and a cached list of the\n    // best K terms in its subtree; plus a global term -> count map. Order: count desc, then term asc.\n    // Lowercase every term and prefix.\n\n    TopKTrie(int K) {\n        // TODO\n    }\n\n    long count(String term) {\n        // TODO\n        return -1;\n    }\n\n    // Add delta to the term's count, then refresh the cached top-K of every node on its path.\n    void add(String term, long delta) {\n        // TODO\n    }\n\n    // Delete the term (blocklist). The cached lists on its path must be rebuilt, because a term that\n    // was below the cut may now belong in a top-K.\n    void remove(String term) {\n        // TODO\n    }\n\n    // First k (k <= K) entries of the cached list at the prefix node; empty if the prefix is absent.\n    List<String> suggest(String prefix, int k) {\n        // TODO\n        return new ArrayList<>();\n    }\n}\n",
+  "solution": "import java.util.*;\n\npublic class AutocompleteLab {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        TopKTrie t = new TopKTrie(3);\n        failed += check(\"empty trie\", t.suggest(\"a\", 3), List.of());\n\n        t.add(\"car\", 40); t.add(\"cat\", 50); t.add(\"cap\", 30); t.add(\"dog\", 45);\n        failed += check(\"top by count\", t.suggest(\"ca\", 3), List.of(\"cat\", \"car\", \"cap\"));\n        failed += check(\"k below K\", t.suggest(\"ca\", 2), List.of(\"cat\", \"car\"));\n        failed += check(\"empty prefix is global top\", t.suggest(\"\", 3), List.of(\"cat\", \"dog\", \"car\"));\n        failed += check(\"unknown prefix\", t.suggest(\"x\", 3), List.of());\n        failed += check(\"full word as prefix\", t.suggest(\"dog\", 3), List.of(\"dog\"));\n\n        t.add(\"cart\", 10);\n        failed += check(\"word that prefixes another\", t.suggest(\"car\", 3), List.of(\"car\", \"cart\"));\n        t.add(\"cart\", 35);\n        failed += check(\"repeated adds accumulate\", t.count(\"cart\"), 45L);\n        failed += check(\"increment moves term up\", t.suggest(\"car\", 3), List.of(\"cart\", \"car\"));\n        failed += check(\"increment enters cached top\", t.suggest(\"ca\", 3), List.of(\"cat\", \"cart\", \"car\"));\n\n        t.add(\"cab\", 45);\n        failed += check(\"tie broken alphabetically\", t.suggest(\"ca\", 3), List.of(\"cat\", \"cab\", \"cart\"));\n\n        t.remove(\"cat\");\n        failed += check(\"remove refills from below the cut\", t.suggest(\"ca\", 3), List.of(\"cab\", \"cart\", \"car\"));\n        failed += check(\"removed term count is 0\", t.count(\"cat\"), 0L);\n        t.remove(\"zebra\");\n        failed += check(\"remove unknown is a no-op\", t.suggest(\"\", 3), List.of(\"cab\", \"cart\", \"dog\"));\n\n        t.add(\"Cup\", 100);\n        failed += check(\"case-insensitive\", t.suggest(\"CU\", 3), List.of(\"cup\"));\n\n        TopKTrie big = new TopKTrie(10);\n        Map<String, Long> truth = new HashMap<>();\n        Random r = new Random(7);\n        for (int i = 0; i < 20_000; i++) {\n            StringBuilder sb = new StringBuilder();\n            int len = 1 + r.nextInt(6);\n            for (int j = 0; j < len; j++) sb.append((char) ('a' + r.nextInt(4)));\n            long c = 1 + r.nextInt(1000);\n            big.add(sb.toString(), c);\n            truth.merge(sb.toString(), c, Long::sum);\n        }\n        big.remove(\"ab\"); truth.remove(\"ab\");\n        big.remove(\"cd\"); truth.remove(\"cd\");\n        boolean allOk = true;\n        for (String p : List.of(\"\", \"a\", \"ab\", \"abc\", \"dd\", \"cdc\", \"bbbb\")) {\n            List<String> want = truth.entrySet().stream().filter(e -> e.getKey().startsWith(p))\n                .sorted((x, y) -> x.getValue().equals(y.getValue()) ? x.getKey().compareTo(y.getKey()) : Long.compare(y.getValue(), x.getValue()))\n                .limit(10).map(Map.Entry::getKey).toList();\n            if (!want.equals(big.suggest(p, 10))) { allOk = false; System.out.println(\"  mismatch for prefix '\" + p + \"'\"); }\n        }\n        failed += check(\"large: matches brute force\", allOk, true);\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, Object got, Object want) {\n        boolean ok = Objects.equals(String.valueOf(got), String.valueOf(want));\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name + (ok ? \"\" : \" got \" + got + \" want \" + want));\n        return ok ? 0 : 1;\n    }\n}\n\nclass TopKTrie {\n    private static final class Node {\n        final Map<Character, Node> kids = new HashMap<>();\n        String word;                       // set if a term ends here\n        List<String> top = new ArrayList<>(); // cached best K terms in this subtree\n    }\n\n    private final int K;\n    private final Node root = new Node();\n    private final Map<String, Long> counts = new HashMap<>();\n    private final Comparator<String> BEST = (a, b) -> {\n        int c = Long.compare(counts.getOrDefault(b, 0L), counts.getOrDefault(a, 0L));\n        return c != 0 ? c : a.compareTo(b);\n    };\n\n    TopKTrie(int K) { this.K = K; }\n\n    long count(String term) { return counts.getOrDefault(term.toLowerCase(), 0L); }\n\n    void add(String term, long delta) {\n        String w = term.toLowerCase();\n        counts.merge(w, delta, Long::sum);\n        List<Node> path = path(w, true);\n        path.get(path.size() - 1).word = w;\n        // Counts only grow, so a term can only enter or move up; other cached entries stay valid.\n        for (Node n : path) {\n            n.top.remove(w);\n            n.top.add(w);\n            n.top.sort(BEST);\n            if (n.top.size() > K) n.top.remove(n.top.size() - 1);\n        }\n    }\n\n    void remove(String term) {\n        String w = term.toLowerCase();\n        if (!counts.containsKey(w)) return;\n        List<Node> path = path(w, false);\n        if (path == null) return;\n        counts.remove(w);\n        path.get(path.size() - 1).word = null;\n        // A term left the top lists, so the replacement may come from below the cut: rebuild bottom-up.\n        for (int i = path.size() - 1; i >= 0; i--) {\n            Node n = path.get(i);\n            List<String> cand = new ArrayList<>();\n            if (n.word != null) cand.add(n.word);\n            for (Node k : n.kids.values()) cand.addAll(k.top);\n            cand.sort(BEST);\n            n.top = new ArrayList<>(cand.subList(0, Math.min(K, cand.size())));\n        }\n    }\n\n    List<String> suggest(String prefix, int k) {\n        Node n = root;\n        for (char ch : prefix.toLowerCase().toCharArray()) {\n            n = n.kids.get(ch);\n            if (n == null) return List.of();\n        }\n        return new ArrayList<>(n.top.subList(0, Math.min(k, n.top.size())));\n    }\n\n    private List<Node> path(String w, boolean create) {\n        List<Node> path = new ArrayList<>();\n        Node n = root;\n        path.add(n);\n        for (char ch : w.toCharArray()) {\n            Node next = n.kids.get(ch);\n            if (next == null) {\n                if (!create) return null;\n                next = new Node();\n                n.kids.put(ch, next);\n            }\n            n = next;\n            path.add(n);\n        }\n        return path;\n    }\n}\n",
+  "rubric": [
+   "cached top-K per node, O(p + k) read",
+   "increment updates path with insert and trim",
+   "remove rebuilds from children so lower terms return",
+   "deterministic tie-break by term",
+   "case-insensitive",
+   "matches brute force on large input"
+  ]
+ },
+ "test": [
+  {
+   "q": "Why does a B-tree index on query text not make \"top 5 by count for prefix ca\" cheap?",
+   "options": [
+    "B-trees cannot do prefix ranges",
+    "Rows in the prefix range are ordered by text, so finding the top by count reads the whole range",
+    "Counts are not stored in the table",
+    "LIKE queries never use indexes"
+   ],
+   "answer": 1,
+   "why": "A prefix LIKE can use the index to find the range, but the ranking key (count) differs from the index order."
+  },
+  {
+   "q": "K = 3. \"ca\" caches [cat 50, car 40, cap 30]. cab is added with count 45. New list?",
+   "options": [
+    "[cat, car, cab]",
+    "[cab, cat, car]",
+    "[cat, cab, car]",
+    "[cat, car, cap]"
+   ],
+   "answer": 2,
+   "why": "45 sits between 50 and 40, and cap (30) falls out."
+  },
+  {
+   "q": "5B searches/day with about 7 suggest requests each. Average QPS?",
+   "options": [
+    "About 40K/s",
+    "About 4M/s",
+    "About 400K/s",
+    "About 4K/s"
+   ],
+   "answer": 2,
+   "why": "35B / 86,400 is about 405K per second."
+  },
+  {
+   "q": "Which of these changes require rebuilding cached lists (or the whole structure), not just insert-and-trim? Select all that apply.",
+   "options": [
+    "Blocklisting a popular query",
+    "Applying daily time decay to all counts",
+    "One more search for an existing query",
+    "Adding a brand-new query with count 1"
+   ],
+   "answer": [
+    0,
+    1
+   ],
+   "why": "Removals and decreases can promote terms that were below the cut. Increments and new terms only move one term up, so insert-and-trim suffices."
+  },
+  {
+   "q": "What does a Lucene FST share that a plain trie does not?",
+   "options": [
+    "Common prefixes",
+    "Term counts across segments",
+    "Network connections",
+    "Common suffixes"
+   ],
+   "answer": 3,
+   "why": "A trie already shares prefixes; an FST is a minimal automaton that also merges common suffixes, so it is much smaller."
+  },
+  {
+   "q": "The compressed suggestion structure is 5 GB per locale. Best serving layout?",
+   "options": [
+    "Replicate the whole structure to each serving node in the locale's regions",
+    "Shard by first letter across 26 nodes",
+    "Keep it on disk and read per request",
+    "One central node behind a load balancer"
+   ],
+   "answer": 0,
+   "why": "It fits in memory, so replication avoids routing and scatter-gather and lets any node answer any prefix."
+  },
+  {
+   "q": "Why apply a minimum-count (or minimum distinct users) threshold before building?",
+   "options": [
+    "To keep private or junk queries typed by very few people out of suggestions",
+    "To make the trie sortable",
+    "To speed up Kafka",
+    "Because tries cannot store rare words"
+   ],
+   "answer": 0,
+   "why": "It is a privacy, quality and anti-manipulation filter, and it also trims memory."
+  },
+  {
+   "q": "A new snapshot is loading while the old one serves. What resource risk must you plan for?",
+   "options": [
+    "Disk IOPS on the CDN",
+    "About 2x memory during the swap, unless snapshots are memory-mapped",
+    "Kafka partition count",
+    "Lock contention on reads"
+   ],
+   "answer": 1,
+   "why": "Both versions are resident until the swap; mmap lets the OS page in and drop versions without double heap allocation."
+  },
+  {
+   "q": "Breaking news makes a new query explode in popularity. How does it reach suggestions quickly?",
+   "options": [
+    "Wait for the daily batch",
+    "Clients add it locally",
+    "A stream job counts recent queries and serving merges a small trending list at query time",
+    "Increase the CDN TTL"
+   ],
+   "answer": 2,
+   "why": "The batch path is hours behind; a real-time layer covers the gap and is merged on read."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Read cost with top-k cached per node?",
+   "a": "<p>O(p + k): walk the prefix, copy the cached list.</p>"
+  },
+  {
+   "q": "Why is insert-and-trim enough for increments?",
+   "a": "<p>Only the incremented term's rank changes, and it can only move up.</p>"
+  },
+  {
+   "q": "How do you repair lists after a delete?",
+   "a": "<p>Bottom-up along the path: best K of the node's own term plus its children's cached lists.</p>"
+  },
+  {
+   "q": "Five pipeline stages?",
+   "a": "<p>Collect logs, aggregate with decay, filter (min count, blocklist), build snapshot, ship and swap atomically.</p>"
+  },
+  {
+   "q": "Replicate or shard the structure?",
+   "a": "<p>Replicate if it fits in memory; otherwise shard by locale, then by traffic-balanced prefix ranges.</p>"
+  },
+  {
+   "q": "What is an FST?",
+   "a": "<p>A compact immutable automaton sharing prefixes and suffixes; Lucene's completion suggester builds one per segment.</p>"
+  },
+  {
+   "q": "How do trends get in fast?",
+   "a": "<p>A stream job counts recent queries; serving merges a small trending list at query time.</p>"
+  },
+  {
+   "q": "Why short CDN TTLs?",
+   "a": "<p>Caching is great for short prefixes, but takedowns wait up to the TTL.</p>"
+  }
+ ]
+}

@@ -1,0 +1,530 @@
+{
+ "id": "sd-collaborative-editor-gdocs-v1",
+ "title": "Design a collaborative editor (Google Docs): OT vs CRDT, server ordering, presence",
+ "kind": "system-design",
+ "level": "hard",
+ "category": "07-design-problems",
+ "minutes": 80,
+ "learner": "cloud engineer on a MapR team, strong in replication and consistency, codes Java; preparing for L5/SD3 and wants to see real-time co-editing as a replication problem with intention-preserving merges",
+ "why": "<p>Two people edit the same paragraph at the same moment, each on a laptop with a 100 ms round trip. If either waits for a lock, typing feels broken. If both edit locally and the server keeps the last write, one person's work vanishes. If each side simply replays the other's keystrokes by index, the indexes are stale and the documents silently diverge.</p><p>The design question: <b>how do you let everyone edit a local copy instantly, then merge concurrent edits so all copies converge and each edit still means what its author intended, while showing everyone's cursors live?</b></p>",
+ "analogy": "<p>Two people patching the same source file from the same base commit, then rebasing one patch onto the other: line numbers in the second patch must shift by what the first patch inserted or deleted. OT is an automatic, per-keystroke rebase. It breaks down because <code>git rebase</code> may stop and ask a human about a conflict; an editor must always produce a result instantly, so every conflict needs a deterministic rule (for example: at the same position, the lower site id goes left).</p>",
+ "steps": [
+  {
+   "title": "Why the obvious answers fail",
+   "body": "<p>Three tempting designs, and the failure of each:</p><ul><li><b>Lock the document (or paragraph)</b> while someone types: correct, but every keystroke waits a network round trip for the lock, and an offline user blocks everyone.</li><li><b>Send the whole document, last write wins</b>: simple, but concurrent edits are lost, and each save ships the whole document.</li><li><b>Send operations by index</b> (<code>insert 'X' at 1</code>, <code>delete at 2</code>) and apply them as received: cheap and instant, but an index is only meaningful in the document state where it was created. Apply it to a different state and it hits the wrong character.</li></ul><p>The goal is a replicated data type with three properties (the CCI model from the OT literature): <b>convergence</b> (all replicas end equal), <b>causality</b> (an op is applied after the ops it depended on), and <b>intention preservation</b> (an op's effect matches what its author saw and meant).</p>",
+   "check": {
+    "q": "Doc is \"abc\". Alice inserts 'X' at index 1 (\"aXbc\"); concurrently Bob deletes index 2 (the 'c', giving \"ab\"). Each applies the other's op unchanged. Predict the results.",
+    "options": [
+     "Alice ends with \"aXc\": Bob's delete at 2 now removes 'b'",
+     "Bob ends with \"aXb\"",
+     "Both end with \"aXb\" and nothing is wrong",
+     "The replicas diverge, and Alice's copy has also lost the wrong character"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "On Alice's \"aXbc\", index 2 is 'b', so she gets \"aXc\" (0). On Bob's \"ab\", inserting X at 1 gives \"aXb\" (1). So the copies differ, and Alice's copy deleted 'b' instead of the 'c' Bob meant (3). Only Bob happens to be right, so (2) is wrong."
+   }
+  },
+  {
+   "title": "Operational transformation: rewrite the op for the new state",
+   "body": "<p>OT keeps index-based ops but, before applying a remote op, <b>transforms</b> it past the concurrent ops already applied locally. <code>transform(a, b)</code> returns a version of <code>a</code> that has the same intended effect on a document where <code>b</code> already happened. For single-character ops:</p><ul><li>insert vs insert: shift right by one if the other insert is earlier, or at the same index with a winning tie-break (site id).</li><li>insert vs delete: shift left if the deleted char was before it.</li><li>delete vs insert: shift right if the insert was at or before it.</li><li>delete vs delete of the <b>same</b> char: becomes a no-op (it is already gone).</li></ul><p>The correctness condition for two concurrent ops is <b>TP1</b>: <code>apply(apply(d, a), transform(b, a)) == apply(apply(d, b), transform(a, b))</code>. Real editors transform richer ops (retain / insert-string / delete-n, plus formatting), but the idea is the same.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "a",
+       "b",
+       "c"
+      ],
+      "hot": [],
+      "pointers": {},
+      "state": "Alice: ins(1,'X', s1)\nBob:   del(2, s2)",
+      "note": "Both start from \"abc\" and edit concurrently."
+     },
+     {
+      "cells": [
+       "a",
+       "X",
+       "b",
+       "c"
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "ins": 1
+      },
+      "state": "Alice applied her own op\nincoming: del(2) from Bob",
+      "note": "Alice's copy is \"aXbc\". Bob's del(2) was made against \"abc\"."
+     },
+     {
+      "cells": [
+       "a",
+       "X",
+       "b",
+       "c"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "naive": 2
+      },
+      "state": "naive: del(2) hits 'b'",
+      "note": "Applied unchanged, index 2 is now 'b': the wrong character."
+     },
+     {
+      "cells": [
+       "a",
+       "X",
+       "b",
+       "c"
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "del": 3
+      },
+      "state": "transform(del(2), ins(1)) = del(3)",
+      "note": "The insert at 1 is before 2, so the delete shifts right to 3 and removes 'c'. Alice: \"aXb\"."
+     },
+     {
+      "cells": [
+       "a",
+       "X",
+       "b"
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "ins": 1
+      },
+      "state": "Bob: transform(ins(1), del(2)) = ins(1)",
+      "note": "On Bob's \"ab\", the delete was after index 1, so the insert is unchanged: \"aXb\". Both converge, and both intents hold."
+     }
+    ]
+   },
+   "check": {
+    "q": "Doc \"ab\". Site 1 inserts 'X' at 1 and site 2 inserts 'Y' at 1, concurrently. Rule: at equal positions the lower site id goes left. Which statements are true?",
+    "options": [
+     "Both replicas end with \"aXYb\"",
+     "transform(ins(1,'Y',s2), ins(1,'X',s1)) = ins(2,'Y',s2)",
+     "transform(ins(1,'X',s1), ins(1,'Y',s2)) = ins(2,'X',s1)",
+     "Without a tie-break, one replica could produce \"aXYb\" and the other \"aYXb\""
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "X (site 1) goes left, so the result is \"aXYb\" everywhere (0). Y must shift past X: ins(2) (1). X wins the tie so it stays at 1; shifting it would put it after Y (2 is wrong). If each side just shifted the remote op, or neither did, the order would depend on who applied first and the copies would diverge (3)."
+   }
+  },
+  {
+   "title": "Server ordering: why Google Docs needs only TP1",
+   "body": "<p>Peer-to-peer OT, where any replica can receive concurrent ops in any order, needs a second property, <b>TP2</b>: transforming an op against two concurrent ops must give the same result in either order. Many published transform functions were later shown to violate TP2.</p><p>The Jupiter system (Xerox PARC, 1995) sidesteps it: a <b>central server</b> per document is the single point that orders ops. Each op gets a <b>revision number</b>. A client sends an op with the revision it was based on; the server transforms it past every op committed since that revision, applies it, appends it to the log, acks the sender and broadcasts it to the others. Each client talks only to the server, so every transform is between exactly two histories and TP1 suffices.</p><p>The client state machine (as in Google Wave's open-source OT): at most <b>one op in flight</b>; local edits typed meanwhile go into a <b>buffer</b>. An incoming server op is transformed past the in-flight op and the buffer (and they past it); an ack releases the next buffered op. Google Docs is publicly described as using OT with this kind of server-ordered revision log.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n  participant A as Alice (site 1)\n  participant S as Doc server (rev 7)\n  participant B as Bob (site 2)\n  A->>A: type X: apply ins(1,X) locally\n  B->>B: delete c: apply del(2) locally\n  A->>S: op ins(1,X) based on rev 7\n  B->>S: op del(2) based on rev 7\n  S->>S: rev 8 = ins(1,X), no newer ops\n  S-->>A: ack rev 8\n  S-->>B: broadcast rev 8 = ins(1,X)\n  B->>B: transform against in-flight del(2): ins(1,X) stays\n  S->>S: del(2) based on 7, transform past rev 8 = del(3), commit rev 9\n  S-->>B: ack rev 9\n  S-->>A: broadcast rev 9 = del(3)\n  A->>A: no pending ops, apply del(3)"
+   },
+   "check": {
+    "q": "Which statements about the server-ordered (Jupiter-style) design are true?",
+    "options": [
+     "The server's log gives every op a single total order, so every replica's history is a prefix of it",
+     "It needs only TP1 because each transform is between the server's history and one client's pending ops",
+     "Clients must wait for the server's ack before showing their own keystrokes",
+     "Allowing only one op in flight per client keeps the server from needing to know about ops the client typed after the one it sent",
+     "It works without the server, peer to peer, with the same transform functions"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "The server log is the total order (0), and the two-party structure is why TP1 is enough (1). With one op in flight, each op the client sends is based on a revision the server knows, plus nothing else unacknowledged (3). Local edits apply immediately; only the next send waits (2 is wrong). Peer to peer needs TP2 or a different algorithm (4 is wrong)."
+   }
+  },
+  {
+   "title": "CRDTs: make positions stable instead of transforming them",
+   "body": "<p>A sequence <b>CRDT</b> removes the index problem at the source: each character gets a globally unique, immutable <b>id</b> (for example (site, counter)), and an insert says <i>put this after id p</i>, not <i>at index 3</i>. Deletes mark the char with a <b>tombstone</b> rather than removing it, so later ops that refer to it still resolve. Concurrent inserts after the same id are ordered by a deterministic rule (RGA: newer timestamp first, ties by site). Because ops <b>commute</b>, replicas converge in any delivery order: no central server is needed, which suits offline and peer-to-peer editing.</p><p>Costs and pitfalls:</p><ul><li><b>Metadata:</b> an id per character and tombstones that are hard to garbage-collect (you need to know every replica has seen the delete). Modern libraries (Yjs, Automerge) merge runs of consecutive chars into blocks to keep this small.</li><li><b>Interleaving:</b> some sequence CRDTs can interleave two users' concurrently typed words character by character. Researchers documented this anomaly, and newer algorithms (for example Fugue) were designed to avoid it.</li><li><b>Rich text and moves</b> (formatting spans, moving a list item) need extra design in both OT and CRDTs.</li></ul>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n  H[\"head\"] --> A[\"a (1,1)\"] --> X[\"X (s1,7)\"] --> B[\"b (1,2)\"] --> C[\"c (1,3) tombstone\"]\n  I1[\"Alice: insert X after (1,1)\"] -.-> X\n  D1[\"Bob: delete id (1,3)\"] -.-> C"
+   },
+   "check": {
+    "q": "Compared with server-ordered OT, which single statement about a sequence CRDT is true?",
+    "options": [
+     "It converges even if replicas exchange ops directly in different orders, with no central sequencer",
+     "It needs less metadata, because ids replace the revision log",
+     "It cannot represent deletes, so documents only grow",
+     "It guarantees no interleaving of concurrent words in every algorithm"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "Commutative ops let replicas converge without a sequencer (0). They carry more metadata, an id per char plus tombstones (1 is wrong). Deletes are tombstones, which hide text even though the entries stay (2 is wrong). Interleaving depends on the algorithm; some do interleave (3 is wrong)."
+   }
+  },
+  {
+   "title": "Presence, sessions and routing",
+   "body": "<p><b>Presence</b> (who is here, cursor and selection, colour) is <b>ephemeral</b>: it is not part of the document and is not stored in the op log. Clients send it on change, throttled (for example every 50-100 ms), and the server fans it out to the other sessions of the same document. A cursor is an index, so it has the same staleness problem as ops: clients transform remote cursors through incoming ops (OT), or anchor them to character ids (CRDT). If a client goes silent past a heartbeat timeout, its presence is dropped.</p><p><b>Routing:</b> all sessions for one document must reach the same ordering point. Clients hold a WebSocket to a gateway, and the gateway routes by document id to the <b>document server</b> that owns it (consistent hashing, or a lease in a coordination service so exactly one owner exists). The owner holds the document in memory, assigns revisions, appends ops to a durable log, and snapshots periodically.</p><p><b>Persistence:</b> op log (revision, op, author, time) + snapshots every N ops. Loading a doc = latest snapshot + replay of later ops. The log also powers revision history and \"see who changed this\".</p>",
+   "check": {
+    "q": "Which statements about presence and document routing are true?",
+    "options": [
+     "Cursor updates should go through the same durable op log as edits, so they are never lost",
+     "Two servers that both believe they own a document can assign the same revision number to different ops, so ownership needs a lease or fencing",
+     "A remote cursor at index 10 must be adjusted when an insert lands before index 10",
+     "Presence messages can be dropped or coalesced under load without corrupting the document",
+     "Routing by document id means the sequencing of one very popular document cannot be spread across many servers"
+    ],
+    "answer": [
+     1,
+     2,
+     3,
+     4
+    ],
+    "why": "Presence is ephemeral; logging it would bloat the log for no value (0 is wrong). Two owners would fork the revision sequence, so ownership needs a lease with fencing tokens (1). Cursors are indexes and must be transformed (2). Losing a presence update only makes a cursor briefly stale (3). One document = one sequencer, so a hot document is bounded by one server; you scale it by fanning out broadcasts through relays, capping editors, or switching viewers to read-only streams (4)."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<ul><li><b>Google Docs:</b> Google's own 2010 engineering posts describe OT with a server that keeps the revision log and transforms incoming changes, in the Jupiter / Google Wave lineage. Public sources do not describe Docs' storage or sharding internals in detail.</li><li><b>Google Wave:</b> its open-sourced OT used the one-in-flight-op client protocol and op composition to send fewer, larger ops.</li><li><b>Figma:</b> its engineering blog says its multiplayer system is not OT; it is inspired by CRDTs but uses a central server as the authority, with last-writer-wins on individual object properties, because a design file is a tree of objects with properties, not one long string.</li><li><b>Yjs and Automerge:</b> open-source CRDT libraries used by many editors for offline and peer-to-peer collaboration. They still often run a server, but as a relay and store, not as the sequencer.</li><li><b>Choosing:</b> OT with a server is simple to reason about, keeps metadata small, and fits an always-online product with a natural central owner per document. CRDTs fit offline-first, peer-to-peer, or multi-region active-active editing where no single sequencer is acceptable, at the cost of metadata and harder garbage collection.</li></ul><p>For a storage engineer: the server-ordered OT log is a replicated state machine with a single leader per document. Making that leader fault-tolerant is the same job as in Kafka or Raft: durable log append before ack, a lease-based owner, and catch-up replay for followers.</p>",
+   "check": {
+    "q": "An interviewer asks you to support editing on planes (hours offline) and active-active editing in two regions without a single owner per document. Which statements are true?",
+    "options": [
+     "A sequence CRDT is the more natural fit, because merges do not need a central sequencer",
+     "Server-ordered OT still works offline, but the client must transform hours of buffered ops against everything committed meanwhile when it reconnects",
+     "Tombstones from the offline period can be purged as soon as the user reconnects",
+     "Presence for the offline user should be shown as stale or absent, not replayed"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "No single sequencer across regions points to a CRDT (0). OT can handle offline work, but the catch-up transform is long and the result may surprise the author (1). A tombstone can only be collected once every replica that might still refer to it has seen the delete, which you cannot know when one replica just reconnected (2 is wrong). Presence is ephemeral, so old cursor positions are not replayed (3)."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "1. Requirements",
+   "prompt": "<p>The interviewer: <i>design Google Docs.</i> Scope it. List functional and non-functional requirements, with the latency targets that matter for typing.</p>",
+   "hints": [
+    "What must feel instant, and what may lag?",
+    "How many simultaneous editors per document, and how many viewers?",
+    "Is offline editing in scope? Rich text? Comments? Revision history?"
+   ],
+   "reference": "<p><b>Functional:</b> create, open and share documents; many users edit the same document at once; see others' edits and cursors live; revision history and restore; offline editing with sync on reconnect (state whether it is in scope); comments (often scoped out).</p><p><b>Non-functional:</b> local keystrokes appear instantly (no network in the typing path); remote edits visible within about 100-300 ms; all replicas converge; no acknowledged edit is ever lost; documents up to a few MB; up to about 100 simultaneous editors, more viewers; high availability per document.</p><p><b>Out of scope:</b> spreadsheets and drawings, full-text search, access-control design beyond share lists.</p>",
+   "rubric": [
+    "requires optimistic local apply (no round trip in the typing path)",
+    "states convergence and intention preservation as goals",
+    "gives a remote-latency target and editors-per-doc limits",
+    "decides whether offline editing is in scope",
+    "includes revision history and durability of acknowledged edits"
+   ]
+  },
+  {
+   "title": "2. Capacity estimate",
+   "prompt": "<p>Assume 2 M people actively typing at peak, clients batch keystrokes every 200 ms, each op message about 100 bytes, and each open document has on average 2 other viewers. Estimate inbound and outbound message rates and bandwidth, op-log growth, and the number of document servers if one server can own 20 k active documents.</p>",
+   "hints": [
+    "Messages per typist per second = 1 / 0.2 s.",
+    "Fan-out multiplies outbound.",
+    "Log bytes per hour per typist, then compare with snapshots."
+   ],
+   "reference": "<p><b>Inbound:</b> 2 M x 5 msgs/s = 10 M msgs/s x 100 B = 1 GB/s.</p><p><b>Outbound:</b> each op goes to about 2 other sessions plus an ack: about 3 x 10 M = 30 M msgs/s, about 3 GB/s. Presence adds similar volume but is throttled and never stored.</p><p><b>Op log:</b> 5 msgs/s x 3,600 s = 18,000 ops per typing hour x 100 B = 1.8 MB per typist-hour. With 2 M typists at peak, roughly 3.6 TB/hour of raw log at the peak hour; compaction into snapshots (a doc of a few hundred KB) and op composition shrink stored history a lot.</p><p><b>Doc servers:</b> active documents at most about 2 M (fewer, as several typists share a doc); 2 M / 20 k = 100 servers, so plan for about 150-200 with headroom and failover. Per server: 10 M / 150, about 67 k msgs/s.</p>",
+   "rubric": [
+    "derives 10 M msgs/s from 2 M typists at 5 msgs/s",
+    "applies fan-out to outbound messages",
+    "computes op-log growth per typist-hour and mentions snapshots/compaction",
+    "derives a doc-server count from documents per server",
+    "keeps presence out of the storage estimate"
+   ]
+  },
+  {
+   "title": "3. API and data model",
+   "prompt": "<p>Define the client-server protocol (over WebSocket) and what you store. Include how a client recovers after a disconnect without duplicating its ops.</p>",
+   "hints": [
+    "Each submitted op needs a base revision and a client-generated id.",
+    "What does the server send back to the author versus to others?",
+    "Snapshots plus log."
+   ],
+   "reference": "<p><b>Client to server:</b> <code>open(docId, lastKnownRev?)</code>; <code>submit(docId, baseRev, clientId, seq, ops[])</code>; <code>presence(docId, cursor, selection)</code>. <b>Server to client:</b> <code>snapshot(rev, content)</code> or <code>ops(fromRev, [...])</code> to catch up; <code>ack(seq, rev)</code> to the author; <code>remoteOp(rev, op, author)</code> to others; <code>presence(user, ...)</code>.</p><p><b>Idempotence:</b> (clientId, seq) is stored with each committed op; on reconnect the client resends its in-flight op, and the server returns the existing ack if that (clientId, seq) is already committed.</p><p><b>Storage:</b> <code>doc_meta(docId, owner, acl, latestRev, latestSnapshotRev)</code>; <code>op_log(docId, rev, clientId, seq, op, author, ts)</code> keyed by (docId, rev), append-only; <code>snapshot(docId, rev, content)</code> every N ops or M minutes. Presence lives only in memory on the doc server.</p><p><b>Rejected:</b> sending whole documents (bandwidth, lost updates); storing only snapshots (no fine-grained history, no catch-up from a revision).</p>",
+   "rubric": [
+    "submit carries base revision and a client op id/sequence",
+    "author receives an ack with the assigned revision; others receive the transformed op",
+    "dedupes resent ops by (clientId, seq)",
+    "op log keyed by (docId, rev) plus periodic snapshots",
+    "presence kept out of durable storage"
+   ]
+  },
+  {
+   "title": "4. High-level design",
+   "prompt": "<p>Draw the components and trace one keystroke from Alice's browser to Bob's screen, including durability. Say where the ordering decision is made.</p>",
+   "hints": [
+    "Gateways hold sockets; something owns each document.",
+    "Ack only after the op is durable.",
+    "How does a gateway find the owner?"
+   ],
+   "reference": "<p><b>Components:</b> clients (editor + OT client state machine); WebSocket gateways (stateless, hold connections); a <b>document-ownership</b> service (leases in a coordination store such as ZooKeeper/etcd, or consistent hashing with fencing); <b>document servers</b> (own a doc in memory, transform and sequence ops, fan out); an <b>op log</b> store (durable, append per doc, e.g. a replicated log or a key-value store keyed by (docId, rev)); a <b>snapshot</b> store (object or blob storage); metadata DB (docs, ACLs).</p><p><b>Keystroke path:</b> Alice applies the op locally -&gt; sends submit(baseRev) to her gateway -&gt; routed to the doc owner -&gt; owner transforms past newer revisions, assigns rev N, appends to the op log (durable, replicated) -&gt; acks Alice and broadcasts rev N via gateways to Bob -&gt; Bob's client transforms against his pending ops and applies.</p><p><b>Ordering point:</b> the single document owner. <b>Rejected:</b> any-server-can-accept with peer OT (needs TP2, hard to get right); a database transaction per keystroke with row locks (latency and contention).</p>",
+   "rubric": [
+    "single owner per document is the sequencer",
+    "gateways are separate from document servers and route by doc id",
+    "op is made durable before the ack",
+    "receivers transform incoming ops against their pending ops",
+    "rejects a design with no ordering point or with locks per keystroke"
+   ]
+  },
+  {
+   "title": "5. Deep dive: OT or CRDT, and the transform pipeline",
+   "prompt": "<p>Justify OT or CRDT for this product. Then walk the server's handling of an op based on an old revision, and the client's handling of a remote op while it has one op in flight and two buffered.</p>",
+   "hints": [
+    "What does the product need: offline hours, peer to peer, or always-online with a server?",
+    "Server: transform past history[baseRev..head].",
+    "Client: transform remote op past inflight then each buffered op, updating them too."
+   ],
+   "reference": "<p><b>Choice:</b> for an always-online, server-backed editor with a natural owner per document, server-ordered OT: small metadata (no per-char ids or tombstones), well understood, only TP1 needed. Pick a CRDT (Yjs, Automerge) if offline-first, peer-to-peer or multi-region active-active editing is a hard requirement.</p><p><b>Server:</b> receive (baseRev = 40, op). Head is 43. op = T(T(T(op, h41), h42), h43); assign rev 44; append; ack; broadcast. Reject baseRev &gt; head or older than the retained log (then the client must resync from a snapshot).</p><p><b>Client:</b> state = (rev 43, inflight I, buffer [B1, B2]). Remote op R at rev 44: R1 = T(R, I), I = T(I, R); R2 = T(R1, B1), B1 = T(B1, R1); R3 = T(R2, B2), B2 = T(B2, R2); apply R3; rev = 44. On ack: rev++, send B1 based on the new rev.</p><p><b>Tie-breaks</b> must be deterministic and identical on server and clients (site id).</p>",
+   "rubric": [
+    "chooses OT or CRDT with a product-driven reason and names the alternative",
+    "server transforms against every op since the base revision before assigning a new revision",
+    "client transforms the remote op through inflight and buffer, updating both sides",
+    "handles base revision too old (resync) or invalid",
+    "tie-breaks are deterministic and shared"
+   ]
+  },
+  {
+   "title": "6. Failure handling",
+   "prompt": "<p>Walk through: a client disconnects with unacked ops; a document server crashes; two servers both think they own a document; a hot document with 500 editors; a bug that makes replicas diverge.</p>",
+   "hints": [
+    "Resend is safe only if the server can dedupe.",
+    "What does the new owner need to rebuild state?",
+    "How do you detect divergence?"
+   ],
+   "reference": "<ul><li><b>Client disconnect:</b> keeps editing locally into the buffer; on reconnect sends open(lastRev), receives ops since then, transforms its pending ops past them, resends the in-flight op with the same (clientId, seq); the server dedupes.</li><li><b>Doc server crash:</b> its lease expires; another server takes ownership, loads the latest snapshot and replays the op log to head, then accepts submits. Only ops that were durably appended were acked, so nothing acked is lost; unacked ops are resent by clients.</li><li><b>Two owners:</b> the ownership lease carries a fencing token (epoch); the op-log append is conditional on (docId, rev) not existing and on the current epoch, so the stale owner's appends fail.</li><li><b>Hot document:</b> one sequencer is the limit. Batch and compose ops, fan out through a relay tree, throttle presence, and cap editors (Google Docs, for example, documents a cap on how many people can work in one file at the same time).</li><li><b>Divergence:</b> clients periodically send a checksum of their text at a revision; on mismatch, the client discards local state and reloads from a snapshot plus log, and the event is logged for debugging transform bugs.</li></ul>",
+   "rubric": [
+    "client resend with idempotent (clientId, seq) dedupe",
+    "new owner rebuilds from snapshot plus log replay; ack only after durable append",
+    "fencing token or conditional append prevents two owners forking revisions",
+    "hot document strategies: batching, fan-out relays, editor caps",
+    "divergence detection with checksums and resync"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why does adding a central server make OT dramatically easier to get right?",
+   "rubric": [
+    "server log gives a total order",
+    "each transform involves only two histories (server and one client)",
+    "only TP1 is required; TP2 is avoided",
+    "many peer-to-peer OT algorithms were found to violate TP2"
+   ],
+   "model": "<p>Without a server, three replicas can each receive two concurrent ops in different orders, so the transform functions must give the same result whichever order the transforms happen in (TP2). That property is notoriously hard to satisfy, and several published algorithms turned out to violate it. With a server, there is one total order, and each client only reconciles its own pending ops against the server's stream. Every transform is a two-way problem, which needs only TP1, a property you can check exhaustively for small op types, as the lab's fuzz test does.</p>"
+  },
+  {
+   "q": "What breaks if the server acks an op before it is durably written to the op log?",
+   "rubric": [
+    "server crash loses an op the client believes is committed",
+    "client drops it from its pending state, so it will not resend",
+    "other clients may already have applied it, so replicas diverge from the recovered log",
+    "fix: durable (replicated) append before ack and broadcast"
+   ],
+   "model": "<p>The ack tells the client the op is committed at revision N, so the client drops it from its in-flight slot and will never resend it. If the server crashes before the append, the new owner rebuilds from a log that lacks revision N. Worse, if the op was broadcast, other clients applied it, and their documents now contain text the server does not have, so the next op at revision N means something different on each side: silent divergence. Append durably (replicated) first, then ack and broadcast, exactly like a database's commit.</p>"
+  },
+  {
+   "q": "When would you not use OT, and when would you not use a CRDT?",
+   "rubric": [
+    "avoid OT for peer-to-peer, offline-first, or multi-leader setups",
+    "avoid CRDT when metadata and tombstone growth or interleaving risks outweigh the benefits",
+    "for structured data (design tools) neither text algorithm may fit; LWW per property can be enough",
+    "mention a real example (Figma, Yjs, Google Docs)"
+   ],
+   "model": "<p>Skip OT when there is no natural single sequencer: local-first apps, peer-to-peer, or several regions each accepting writes. Skip a sequence CRDT when you have an always-online server anyway and care about payload size, memory per document, and tombstone garbage collection, or when your library's algorithm interleaves concurrent words. And for structured documents such as a design canvas, plain text algorithms may be overkill: Figma uses a server-authoritative model with last-writer-wins per property, because conflicts on the same property of the same object are rare and easy to understand.</p>"
+  },
+  {
+   "q": "A document has 10 years of history and 50 M ops. How do you keep load time and storage reasonable without losing revision history?",
+   "rubric": [
+    "periodic snapshots so loading replays only a short tail",
+    "compose consecutive ops by the same author into coarser history entries for old revisions",
+    "tier old log segments to cheap storage",
+    "keep named versions or checkpoints users care about"
+   ],
+   "model": "<p>Load from the latest snapshot and replay only the ops after it, so open time depends on edits since the snapshot, not on the document's age. For history, keep full detail for recent revisions and compose older consecutive ops by the same author into larger edits (what users see as \"edited by Alice, 3 pm\"); keep snapshots at those boundaries. Move old log segments and snapshots to cheaper object storage. It is the same pattern as Kafka log compaction plus tiered storage, or a database checkpoint plus WAL.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build the heart of a server-ordered OT editor for single-character ops:</p><ul><li><code>apply(doc, op)</code>: insert at 0..len, delete at 0..len-1, noop; throw <code>IllegalArgumentException</code> when out of range.</li><li><code>transform(a, b)</code>: return a version of <code>a</code> to apply after <code>b</code>. At equal insert positions the lower site id goes left. Deleting the same character twice yields <code>NOOP</code>.</li><li><code>Server.receive(baseRev, op)</code>: reject a bad base revision, transform over history since <code>baseRev</code>, apply, append, return the transformed op.</li></ul><p>The provided client (one op in flight plus a buffer, as in Jupiter and Google Wave) and a seeded random network then check that 3 and 10 clients converge. A 20,000-case fuzz test checks TP1 directly. Needs Java 21 (uses a record).</p>",
+  "filename": "OtEditor.java",
+  "run": "java OtEditor.java",
+  "starter": "import java.util.*;\nimport java.util.function.BooleanSupplier;\n\npublic class OtEditor {\n    public static void main(String[] args) {\n        int failed = 0;\n        failed += test(\"apply: insert into empty doc, delete, noop\", () ->\n            apply(\"\", ins(0, 'a', 1)).equals(\"a\")\n            && apply(\"abc\", del(1, 1)).equals(\"ac\")\n            && apply(\"abc\", NOOP).equals(\"abc\")\n            && apply(\"abc\", ins(3, 'd', 1)).equals(\"abcd\"));\n        failed += test(\"apply: out-of-range positions throw IllegalArgumentException\", () ->\n            throwsIAE(() -> apply(\"ab\", ins(3, 'x', 1))) && throwsIAE(() -> apply(\"ab\", del(2, 1)))\n            && throwsIAE(() -> apply(\"\", del(0, 1))) && throwsIAE(() -> apply(\"ab\", ins(-1, 'x', 1))));\n        failed += test(\"insert vs insert at different positions\", () ->\n            transform(ins(1, 'x', 1), ins(3, 'y', 2)).equals(ins(1, 'x', 1))\n            && transform(ins(3, 'y', 2), ins(1, 'x', 1)).equals(ins(4, 'y', 2)));\n        failed += test(\"insert vs insert at the same position: lower site id goes left\", () ->\n            transform(ins(2, 'x', 1), ins(2, 'y', 2)).equals(ins(2, 'x', 1))\n            && transform(ins(2, 'y', 2), ins(2, 'x', 1)).equals(ins(3, 'y', 2)));\n        failed += test(\"insert vs delete, both orders\", () ->\n            transform(ins(5, 'x', 1), del(2, 2)).equals(ins(4, 'x', 1))      // delete before: shift left\n            && transform(ins(2, 'x', 1), del(2, 2)).equals(ins(2, 'x', 1))   // same spot: insert stays\n            && transform(del(2, 2), ins(2, 'x', 1)).equals(del(3, 2))        // insert at/before: shift right\n            && transform(del(1, 2), ins(4, 'x', 1)).equals(del(1, 2)));\n        failed += test(\"delete vs delete: same char twice becomes a noop (duplicate)\", () ->\n            transform(del(3, 1), del(3, 2)).equals(NOOP)\n            && transform(del(4, 1), del(1, 2)).equals(del(3, 1))\n            && transform(del(1, 1), del(4, 2)).equals(del(1, 1))\n            && transform(NOOP, del(0, 2)).equals(NOOP)\n            && transform(ins(0, 'z', 1), NOOP).equals(ins(0, 'z', 1)));\n        failed += test(\"TP1 fuzz: both orders converge for 20,000 random concurrent pairs\", () -> {\n            Random r = new Random(7);\n            for (int i = 0; i < 20_000; i++) {\n                String d = randomDoc(r, r.nextInt(6));\n                Op a = randomOp(r, d, 1), b = randomOp(r, d, 2);\n                String x = apply(apply(d, a), transform(b, a));\n                String y = apply(apply(d, b), transform(a, b));\n                if (!x.equals(y)) { System.out.println(\"  diverged on \" + d + \" \" + a + \" \" + b); return false; }\n            }\n            return true;\n        });\n        failed += test(\"server: op based on an old revision is transformed over newer history\", () -> {\n            Server s = new Server(\"abc\");\n            s.receive(0, ins(0, 'X', 1));        // Xabc   rev 1\n            s.receive(1, del(3, 1));             // Xab    rev 2\n            Op t = s.receive(0, ins(3, '!', 2)); // client 2 saw \"abc\", typed after 'c'\n            return s.doc().equals(\"Xab!\") && s.revision() == 3 && t.equals(ins(3, '!', 2));\n        });\n        failed += test(\"server: duplicate concurrent delete is stored as a noop\", () -> {\n            Server s = new Server(\"hello\");\n            s.receive(0, del(4, 1));\n            Op t = s.receive(0, del(4, 2));\n            return s.doc().equals(\"hell\") && t.equals(NOOP) && s.revision() == 2;\n        });\n        failed += test(\"server: base revision in the future or negative throws\", () -> {\n            Server s = new Server(\"\");\n            return throwsIAE(() -> s.receive(1, ins(0, 'a', 1))) && throwsIAE(() -> s.receive(-1, ins(0, 'a', 1)));\n        });\n        failed += test(\"simulation: 3 clients, 3,000 events, all replicas converge\", () -> simulate(3, 3_000, 11));\n        failed += test(\"simulation: 10 clients, 30,000 events, all replicas converge\", () -> simulate(10, 30_000, 99));\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    // ---------------------------------------------------------------------\n    // One-character operations. type: 'i' insert ch at pos, 'd' delete char at pos, 'n' noop.\n    record Op(char type, int pos, char ch, int site) {\n        public String toString() { return type == 'n' ? \"noop\" : type + \"(\" + pos + (type == 'i' ? \",'\" + ch + \"'\" : \"\") + \",s\" + site + \")\"; }\n    }\n    static final Op NOOP = new Op('n', 0, '\\0', 0);\n    static final Op ACK = new Op('a', -1, '\\0', -1);   // used only by the provided client/network\n    static Op ins(int pos, char ch, int site) { return new Op('i', pos, ch, site); }\n    static Op del(int pos, int site) { return new Op('d', pos, '\\0', site); }\n\n    // Apply op to doc. Insert allows 0..len, delete allows 0..len-1; otherwise IllegalArgumentException.\n    static String apply(String doc, Op op) {\n        // TODO: noop returns doc; insert needs 0 <= pos <= len; delete needs 0 <= pos < len; else IllegalArgumentException\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    // Return a' such that a' has the effect of a on a document where b has already been applied.\n    // Ties between inserts at the same position: the lower site id ends up on the left.\n    static Op transform(Op a, Op b) {\n        // TODO: cases: noop; insert/insert (tie: lower site left); insert/delete; delete/insert; delete/delete (same char -> NOOP)\n        throw new UnsupportedOperationException(\"not written yet\");\n    }\n\n    // Central server: the single source of order (like Google Docs / Jupiter).\n    static final class Server {\n        private String doc;\n        private final List<Op> history = new ArrayList<>();\n        Server(String initial) { doc = initial; }\n        String doc() { return doc; }\n        int revision() { return history.size(); }\n        Op historyAt(int i) { return history.get(i); }\n\n        // op was created against revision baseRev. Transform it past every later op, apply, log, return it.\n        Op receive(int baseRev, Op op) {\n            // TODO: validate baseRev; transform op over history[baseRev..]; apply; append; return the transformed op\n            throw new UnsupportedOperationException(\"not written yet\");\n        }\n    }\n\n    // ---------------------------------------------------------------------\n    // Provided: a client with one op in flight and a buffer (the Jupiter / Google Wave scheme),\n    // and a deterministic network. These only call your apply, transform and Server.receive.\n    static final class Client {\n        final int site;\n        String doc;\n        int rev;                                   // server ops this client has incorporated\n        Op inflight;                               // sent, not yet acknowledged\n        final List<Op> buffer = new ArrayList<>(); // typed while waiting for the ack\n        final Deque<int[]> toServerBase = new ArrayDeque<>();\n        final Deque<Op> toServer = new ArrayDeque<>();\n        final Deque<Op> fromServer = new ArrayDeque<>();   // ACK element = ack of our own op\n\n        Client(int site, String doc) { this.site = site; this.doc = doc; }\n\n        void local(Op op) {\n            doc = apply(doc, op);\n            if (inflight == null) send(op); else buffer.add(op);\n        }\n        void send(Op op) { inflight = op; toServer.add(op); toServerBase.add(new int[]{rev}); }\n\n        void deliver() {\n            Op op = fromServer.poll();\n            if (op == ACK) {                       // ack\n                rev++;\n                inflight = null;\n                if (!buffer.isEmpty()) send(buffer.remove(0));\n                return;\n            }\n            if (inflight != null) {\n                Op o = transform(op, inflight);\n                inflight = transform(inflight, op);\n                op = o;\n            }\n            for (int i = 0; i < buffer.size(); i++) {\n                Op o = transform(op, buffer.get(i));\n                buffer.set(i, transform(buffer.get(i), op));\n                op = o;\n            }\n            doc = apply(doc, op);\n            rev++;\n        }\n    }\n\n    static boolean simulate(int nClients, int events, long seed) {\n        Random r = new Random(seed);\n        String start = \"collab\";\n        Server server = new Server(start);\n        List<Client> cs = new ArrayList<>();\n        for (int i = 0; i < nClients; i++) cs.add(new Client(i + 1, start));\n        for (int e = 0; e < events; e++) {\n            Client c = cs.get(r.nextInt(nClients));\n            int what = r.nextInt(3);\n            if (what == 0) c.local(randomOp(r, c.doc, c.site));\n            else if (what == 1 && !c.toServer.isEmpty()) toServer(server, cs, c);\n            else if (!c.fromServer.isEmpty()) c.deliver();\n        }\n        boolean moved = true;                      // drain the network\n        while (moved) {\n            moved = false;\n            for (Client c : cs) {\n                while (!c.toServer.isEmpty()) { toServer(server, cs, c); moved = true; }\n                while (!c.fromServer.isEmpty()) { c.deliver(); moved = true; }\n            }\n        }\n        for (Client c : cs) {\n            if (!c.doc.equals(server.doc()) || c.rev != server.revision()) {\n                System.out.println(\"  client \" + c.site + \" has \\\"\" + c.doc + \"\\\" server has \\\"\" + server.doc() + \"\\\"\");\n                return false;\n            }\n        }\n        return true;\n    }\n\n    static void toServer(Server server, List<Client> cs, Client from) {\n        Op op = from.toServer.poll();\n        int base = from.toServerBase.poll()[0];\n        Op t = server.receive(base, op);\n        for (Client c : cs) c.fromServer.add(c == from ? ACK : t);\n    }\n\n    static String randomDoc(Random r, int n) {\n        StringBuilder sb = new StringBuilder();\n        for (int i = 0; i < n; i++) sb.append((char) ('a' + r.nextInt(26)));\n        return sb.toString();\n    }\n\n    static Op randomOp(Random r, String doc, int site) {\n        if (doc.isEmpty() || r.nextInt(3) > 0) return ins(r.nextInt(doc.length() + 1), (char) ('A' + r.nextInt(26)), site);\n        return del(r.nextInt(doc.length()), site);\n    }\n\n    static boolean throwsIAE(Runnable run) {\n        try { run.run(); return false; } catch (IllegalArgumentException e) { return true; }\n    }\n\n    static int test(String name, BooleanSupplier t) {\n        boolean ok;\n        String extra = \"\";\n        try { ok = t.getAsBoolean(); } catch (RuntimeException e) { ok = false; extra = \" (\" + e + \")\"; }\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name + extra);\n        return ok ? 0 : 1;\n    }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.BooleanSupplier;\n\npublic class OtEditor {\n    public static void main(String[] args) {\n        int failed = 0;\n        failed += test(\"apply: insert into empty doc, delete, noop\", () ->\n            apply(\"\", ins(0, 'a', 1)).equals(\"a\")\n            && apply(\"abc\", del(1, 1)).equals(\"ac\")\n            && apply(\"abc\", NOOP).equals(\"abc\")\n            && apply(\"abc\", ins(3, 'd', 1)).equals(\"abcd\"));\n        failed += test(\"apply: out-of-range positions throw IllegalArgumentException\", () ->\n            throwsIAE(() -> apply(\"ab\", ins(3, 'x', 1))) && throwsIAE(() -> apply(\"ab\", del(2, 1)))\n            && throwsIAE(() -> apply(\"\", del(0, 1))) && throwsIAE(() -> apply(\"ab\", ins(-1, 'x', 1))));\n        failed += test(\"insert vs insert at different positions\", () ->\n            transform(ins(1, 'x', 1), ins(3, 'y', 2)).equals(ins(1, 'x', 1))\n            && transform(ins(3, 'y', 2), ins(1, 'x', 1)).equals(ins(4, 'y', 2)));\n        failed += test(\"insert vs insert at the same position: lower site id goes left\", () ->\n            transform(ins(2, 'x', 1), ins(2, 'y', 2)).equals(ins(2, 'x', 1))\n            && transform(ins(2, 'y', 2), ins(2, 'x', 1)).equals(ins(3, 'y', 2)));\n        failed += test(\"insert vs delete, both orders\", () ->\n            transform(ins(5, 'x', 1), del(2, 2)).equals(ins(4, 'x', 1))      // delete before: shift left\n            && transform(ins(2, 'x', 1), del(2, 2)).equals(ins(2, 'x', 1))   // same spot: insert stays\n            && transform(del(2, 2), ins(2, 'x', 1)).equals(del(3, 2))        // insert at/before: shift right\n            && transform(del(1, 2), ins(4, 'x', 1)).equals(del(1, 2)));\n        failed += test(\"delete vs delete: same char twice becomes a noop (duplicate)\", () ->\n            transform(del(3, 1), del(3, 2)).equals(NOOP)\n            && transform(del(4, 1), del(1, 2)).equals(del(3, 1))\n            && transform(del(1, 1), del(4, 2)).equals(del(1, 1))\n            && transform(NOOP, del(0, 2)).equals(NOOP)\n            && transform(ins(0, 'z', 1), NOOP).equals(ins(0, 'z', 1)));\n        failed += test(\"TP1 fuzz: both orders converge for 20,000 random concurrent pairs\", () -> {\n            Random r = new Random(7);\n            for (int i = 0; i < 20_000; i++) {\n                String d = randomDoc(r, r.nextInt(6));\n                Op a = randomOp(r, d, 1), b = randomOp(r, d, 2);\n                String x = apply(apply(d, a), transform(b, a));\n                String y = apply(apply(d, b), transform(a, b));\n                if (!x.equals(y)) { System.out.println(\"  diverged on \" + d + \" \" + a + \" \" + b); return false; }\n            }\n            return true;\n        });\n        failed += test(\"server: op based on an old revision is transformed over newer history\", () -> {\n            Server s = new Server(\"abc\");\n            s.receive(0, ins(0, 'X', 1));        // Xabc   rev 1\n            s.receive(1, del(3, 1));             // Xab    rev 2\n            Op t = s.receive(0, ins(3, '!', 2)); // client 2 saw \"abc\", typed after 'c'\n            return s.doc().equals(\"Xab!\") && s.revision() == 3 && t.equals(ins(3, '!', 2));\n        });\n        failed += test(\"server: duplicate concurrent delete is stored as a noop\", () -> {\n            Server s = new Server(\"hello\");\n            s.receive(0, del(4, 1));\n            Op t = s.receive(0, del(4, 2));\n            return s.doc().equals(\"hell\") && t.equals(NOOP) && s.revision() == 2;\n        });\n        failed += test(\"server: base revision in the future or negative throws\", () -> {\n            Server s = new Server(\"\");\n            return throwsIAE(() -> s.receive(1, ins(0, 'a', 1))) && throwsIAE(() -> s.receive(-1, ins(0, 'a', 1)));\n        });\n        failed += test(\"simulation: 3 clients, 3,000 events, all replicas converge\", () -> simulate(3, 3_000, 11));\n        failed += test(\"simulation: 10 clients, 30,000 events, all replicas converge\", () -> simulate(10, 30_000, 99));\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    // ---------------------------------------------------------------------\n    // One-character operations. type: 'i' insert ch at pos, 'd' delete char at pos, 'n' noop.\n    record Op(char type, int pos, char ch, int site) {\n        public String toString() { return type == 'n' ? \"noop\" : type + \"(\" + pos + (type == 'i' ? \",'\" + ch + \"'\" : \"\") + \",s\" + site + \")\"; }\n    }\n    static final Op NOOP = new Op('n', 0, '\\0', 0);\n    static final Op ACK = new Op('a', -1, '\\0', -1);   // used only by the provided client/network\n    static Op ins(int pos, char ch, int site) { return new Op('i', pos, ch, site); }\n    static Op del(int pos, int site) { return new Op('d', pos, '\\0', site); }\n\n    // Apply op to doc. Insert allows 0..len, delete allows 0..len-1; otherwise IllegalArgumentException.\n    static String apply(String doc, Op op) {\n        switch (op.type()) {\n            case 'n': return doc;\n            case 'i':\n                if (op.pos() < 0 || op.pos() > doc.length()) throw new IllegalArgumentException(\"insert at \" + op.pos() + \" in length \" + doc.length());\n                return doc.substring(0, op.pos()) + op.ch() + doc.substring(op.pos());\n            case 'd':\n                if (op.pos() < 0 || op.pos() >= doc.length()) throw new IllegalArgumentException(\"delete at \" + op.pos() + \" in length \" + doc.length());\n                return doc.substring(0, op.pos()) + doc.substring(op.pos() + 1);\n            default: throw new IllegalArgumentException(\"bad op \" + op);\n        }\n    }\n\n    // Return a' such that a' has the effect of a on a document where b has already been applied.\n    // Ties between inserts at the same position: the lower site id ends up on the left.\n    static Op transform(Op a, Op b) {\n        if (a.type() == 'n' || b.type() == 'n') return a;\n        if (a.type() == 'i' && b.type() == 'i') {\n            if (a.pos() < b.pos() || (a.pos() == b.pos() && a.site() < b.site())) return a;\n            return ins(a.pos() + 1, a.ch(), a.site());\n        }\n        if (a.type() == 'i') {                       // b is a delete\n            return a.pos() <= b.pos() ? a : ins(a.pos() - 1, a.ch(), a.site());\n        }\n        if (b.type() == 'i') {                       // a is a delete\n            return a.pos() < b.pos() ? a : del(a.pos() + 1, a.site());\n        }\n        if (a.pos() < b.pos()) return a;             // both deletes\n        if (a.pos() > b.pos()) return del(a.pos() - 1, a.site());\n        return NOOP;\n    }\n\n    // Central server: the single source of order (like Google Docs / Jupiter).\n    static final class Server {\n        private String doc;\n        private final List<Op> history = new ArrayList<>();\n        Server(String initial) { doc = initial; }\n        String doc() { return doc; }\n        int revision() { return history.size(); }\n        Op historyAt(int i) { return history.get(i); }\n\n        // op was created against revision baseRev. Transform it past every later op, apply, log, return it.\n        Op receive(int baseRev, Op op) {\n            if (baseRev < 0 || baseRev > history.size()) throw new IllegalArgumentException(\"bad base revision \" + baseRev);\n            for (int i = baseRev; i < history.size(); i++) op = transform(op, history.get(i));\n            doc = apply(doc, op);\n            history.add(op);\n            return op;\n        }\n    }\n\n    // ---------------------------------------------------------------------\n    // Provided: a client with one op in flight and a buffer (the Jupiter / Google Wave scheme),\n    // and a deterministic network. These only call your apply, transform and Server.receive.\n    static final class Client {\n        final int site;\n        String doc;\n        int rev;                                   // server ops this client has incorporated\n        Op inflight;                               // sent, not yet acknowledged\n        final List<Op> buffer = new ArrayList<>(); // typed while waiting for the ack\n        final Deque<int[]> toServerBase = new ArrayDeque<>();\n        final Deque<Op> toServer = new ArrayDeque<>();\n        final Deque<Op> fromServer = new ArrayDeque<>();   // ACK element = ack of our own op\n\n        Client(int site, String doc) { this.site = site; this.doc = doc; }\n\n        void local(Op op) {\n            doc = apply(doc, op);\n            if (inflight == null) send(op); else buffer.add(op);\n        }\n        void send(Op op) { inflight = op; toServer.add(op); toServerBase.add(new int[]{rev}); }\n\n        void deliver() {\n            Op op = fromServer.poll();\n            if (op == ACK) {                       // ack\n                rev++;\n                inflight = null;\n                if (!buffer.isEmpty()) send(buffer.remove(0));\n                return;\n            }\n            if (inflight != null) {\n                Op o = transform(op, inflight);\n                inflight = transform(inflight, op);\n                op = o;\n            }\n            for (int i = 0; i < buffer.size(); i++) {\n                Op o = transform(op, buffer.get(i));\n                buffer.set(i, transform(buffer.get(i), op));\n                op = o;\n            }\n            doc = apply(doc, op);\n            rev++;\n        }\n    }\n\n    static boolean simulate(int nClients, int events, long seed) {\n        Random r = new Random(seed);\n        String start = \"collab\";\n        Server server = new Server(start);\n        List<Client> cs = new ArrayList<>();\n        for (int i = 0; i < nClients; i++) cs.add(new Client(i + 1, start));\n        for (int e = 0; e < events; e++) {\n            Client c = cs.get(r.nextInt(nClients));\n            int what = r.nextInt(3);\n            if (what == 0) c.local(randomOp(r, c.doc, c.site));\n            else if (what == 1 && !c.toServer.isEmpty()) toServer(server, cs, c);\n            else if (!c.fromServer.isEmpty()) c.deliver();\n        }\n        boolean moved = true;                      // drain the network\n        while (moved) {\n            moved = false;\n            for (Client c : cs) {\n                while (!c.toServer.isEmpty()) { toServer(server, cs, c); moved = true; }\n                while (!c.fromServer.isEmpty()) { c.deliver(); moved = true; }\n            }\n        }\n        for (Client c : cs) {\n            if (!c.doc.equals(server.doc()) || c.rev != server.revision()) {\n                System.out.println(\"  client \" + c.site + \" has \\\"\" + c.doc + \"\\\" server has \\\"\" + server.doc() + \"\\\"\");\n                return false;\n            }\n        }\n        return true;\n    }\n\n    static void toServer(Server server, List<Client> cs, Client from) {\n        Op op = from.toServer.poll();\n        int base = from.toServerBase.poll()[0];\n        Op t = server.receive(base, op);\n        for (Client c : cs) c.fromServer.add(c == from ? ACK : t);\n    }\n\n    static String randomDoc(Random r, int n) {\n        StringBuilder sb = new StringBuilder();\n        for (int i = 0; i < n; i++) sb.append((char) ('a' + r.nextInt(26)));\n        return sb.toString();\n    }\n\n    static Op randomOp(Random r, String doc, int site) {\n        if (doc.isEmpty() || r.nextInt(3) > 0) return ins(r.nextInt(doc.length() + 1), (char) ('A' + r.nextInt(26)), site);\n        return del(r.nextInt(doc.length()), site);\n    }\n\n    static boolean throwsIAE(Runnable run) {\n        try { run.run(); return false; } catch (IllegalArgumentException e) { return true; }\n    }\n\n    static int test(String name, BooleanSupplier t) {\n        boolean ok;\n        String extra = \"\";\n        try { ok = t.getAsBoolean(); } catch (RuntimeException e) { ok = false; extra = \" (\" + e + \")\"; }\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name + extra);\n        return ok ? 0 : 1;\n    }\n}\n",
+  "rubric": [
+   "apply validates bounds separately for insert (0..len) and delete (0..len-1)",
+   "insert/insert tie-break by site id is deterministic and consistent in both directions",
+   "insert/delete and delete/insert shift rules are correct at the equal-position boundary",
+   "delete/delete on the same position returns NOOP",
+   "server transforms across all history after baseRev and rejects invalid revisions",
+   "all simulated clients converge with the server"
+  ]
+ },
+ "test": [
+  {
+   "q": "transform(del(5), ins(2,'x')) for single-character ops equals:",
+   "options": [
+    "del(5)",
+    "del(4)",
+    "del(6)",
+    "noop"
+   ],
+   "answer": 2,
+   "why": "An insert before position 5 shifts the target character right by one, so delete at 6."
+  },
+  {
+   "q": "Which property must transform functions satisfy for two concurrent ops so that two replicas converge?",
+   "options": [
+    "TP1: apply(apply(d,a),T(b,a)) == apply(apply(d,b),T(a,b))",
+    "Idempotence: T(a,a) == a",
+    "TP2 only",
+    "Commutativity of apply without transformation"
+   ],
+   "answer": 0,
+   "why": "TP1 is the convergence condition for one pair of concurrent ops. TP2 is the extra condition needed for peer-to-peer OT with three or more concurrent ops."
+  },
+  {
+   "q": "A client has rev 12, one op in flight and one buffered op. It receives a remote op at rev 13. What does it do?",
+   "options": [
+    "Applies the remote op unchanged",
+    "Discards its buffered op",
+    "Waits for its own ack before applying the remote op",
+    "Transforms the remote op past the in-flight op and then the buffered op, transforming those two past it as well, then applies it"
+   ],
+   "answer": 3,
+   "why": "The remote op was created without knowledge of the client's pending ops, so it is transformed through them; the pending ops are transformed too so they stay valid against the new state."
+  },
+  {
+   "q": "Why can a sequence CRDT converge without a central server? Select all that apply.",
+   "options": [
+    "Inserts reference immutable unique ids, not shifting indexes",
+    "Concurrent inserts at the same spot are ordered by a deterministic rule",
+    "Deletes leave tombstones so later references still resolve",
+    "Each replica waits for a global lock before applying"
+   ],
+   "answer": [
+    0,
+    1,
+    2
+   ],
+   "why": "Stable ids, deterministic tie ordering and tombstones make operations commute; no locks are involved."
+  },
+  {
+   "q": "Where should cursor positions of other users be stored?",
+   "options": [
+    "In memory on the document server and clients, fanned out as ephemeral presence",
+    "In the op log, as ops",
+    "In the snapshot",
+    "In the metadata database with each keystroke"
+   ],
+   "answer": 0,
+   "why": "Presence is ephemeral, high-churn and worthless after the session; it should not burden durable storage."
+  },
+  {
+   "q": "2 M active typists, clients send every 250 ms, 120-byte messages. Inbound bandwidth?",
+   "options": [
+    "about 96 MB/s",
+    "about 960 MB/s",
+    "about 9.6 GB/s",
+    "about 480 MB/s"
+   ],
+   "answer": 1,
+   "why": "2 M x 4 msgs/s = 8 M msgs/s x 120 B = 960 MB/s."
+  },
+  {
+   "q": "A paused document server wakes up after its ownership lease expired and another server took over. What prevents it from committing ops at revisions the new owner also uses?",
+   "options": [
+    "Clients notice and disconnect",
+    "TP1 makes the two histories converge anyway",
+    "The op log only accepts appends carrying the current ownership epoch, and only at a (docId, rev) not yet written",
+    "The gateway checksums every op"
+   ],
+   "answer": 2,
+   "why": "A fencing token (epoch) plus a conditional append makes the stale owner's writes fail. TP1 is about concurrent ops on one ordered history, not two competing histories."
+  },
+  {
+   "q": "Which statements match public descriptions of real systems? Select all that apply.",
+   "options": [
+    "Google Docs uses OT with a server that orders changes",
+    "Figma's multiplayer uses a central server as authority with last-writer-wins per property",
+    "Yjs is an OT library that requires a central sequencer",
+    "Google Wave's OT client kept one op in flight and buffered later edits"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Docs and Wave are server-ordered OT; Figma describes a server-authoritative, CRDT-inspired, property-level LWW model. Yjs is a CRDT library and does not need a sequencer."
+  },
+  {
+   "q": "A client reconnects and resends its in-flight op (clientId c9, seq 41), which the server had already committed at rev 88 before the connection dropped. What should the server do?",
+   "options": [
+    "Commit it again at a new revision",
+    "Look up (c9, 41), find rev 88, and re-send the ack without committing again",
+    "Reject it and force a full reload",
+    "Transform it against itself to produce a noop"
+   ],
+   "answer": 1,
+   "why": "Storing (clientId, seq) with each committed op makes resend idempotent; the client then catches up from rev 88."
+  },
+  {
+   "q": "Concurrently on \"abc\": site 1 deletes index 1 ('b'), site 2 also deletes index 1. After both replicas apply both ops with transformation, the text is:",
+   "options": [
+    "\"a\"",
+    "\"ac\"",
+    "\"c\"",
+    "it depends on arrival order"
+   ],
+   "answer": 1,
+   "why": "The second delete of the same character is transformed into a no-op, so 'b' is removed once: \"ac\". Without that rule each replica would also delete 'c'."
+  }
+ ],
+ "recall": [
+  {
+   "q": "What does transform(a, b) return?",
+   "a": "<p>A version of op a with the same intended effect on a document where b has already been applied.</p>"
+  },
+  {
+   "q": "TP1 vs TP2?",
+   "a": "<p>TP1: two concurrent ops converge in either order (enough with a central server). TP2: transforming past two concurrent ops is order-independent (needed for peer-to-peer OT).</p>"
+  },
+  {
+   "q": "Jupiter / Google Wave client protocol?",
+   "a": "<p>One op in flight, later edits buffered; remote ops are transformed through in-flight and buffer; an ack releases the next op.</p>"
+  },
+  {
+   "q": "How does a sequence CRDT avoid transforming indexes?",
+   "a": "<p>Each char has a unique immutable id; inserts reference a neighbour id, deletes leave tombstones, and ties are ordered deterministically.</p>"
+  },
+  {
+   "q": "Main costs of sequence CRDTs?",
+   "a": "<p>Per-character metadata, tombstones that are hard to garbage-collect, and in some algorithms interleaving of concurrent words.</p>"
+  },
+  {
+   "q": "Why is presence kept out of the op log?",
+   "a": "<p>It is ephemeral and high-churn; losing an update only makes a cursor briefly stale, so durable storage is wasted on it.</p>"
+  },
+  {
+   "q": "What protects against two owners of one document?",
+   "a": "<p>A lease with a fencing epoch and a conditional append at (docId, rev), so the stale owner's writes fail.</p>"
+  },
+  {
+   "q": "How do you load a long-lived document fast?",
+   "a": "<p>Latest snapshot plus replay of the ops after it; compose old history and tier old segments.</p>"
+  }
+ ]
+}

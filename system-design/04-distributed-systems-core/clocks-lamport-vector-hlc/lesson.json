@@ -1,0 +1,570 @@
+{
+ "id": "sd-clocks-lamport-vector-hlc-v1",
+ "title": "Clocks in distributed systems: Lamport, vector, HLC and TrueTime",
+ "kind": "system-design",
+ "level": "hard",
+ "category": "04-distributed-systems-core",
+ "minutes": 75,
+ "learner": "cloud engineer on a storage team, strong in distributed systems and file systems, codes Java; preparing for L5/SD3 and building deep internals knowledge of how real databases order events without a shared clock",
+ "why": "<p>Two replicas accept writes to the same key. Which one wins? Which log entry came first? Did this read see that write? Every one of these questions needs an <b>order</b> of events, and machines have no shared clock. Wall clocks drift (tens of ppm), get stepped by NTP, and can jump backwards. If you order by wall time, a write that clearly happened <i>after</i> another can get the smaller timestamp and be silently lost under last-writer-wins.</p><p>This lesson builds the four tools real systems use: <b>Lamport clocks</b> (a total order consistent with causality), <b>vector clocks</b> (detect concurrency, as in Dynamo and Riak), <b>hybrid logical clocks</b> (causal plus close to wall time, as in CockroachDB and MongoDB), and <b>TrueTime commit wait</b> (Spanner's external consistency using bounded clock error).</p>",
+ "analogy": "<p>Think of file versions on two laptops with no network. Each laptop numbers its saves (Lamport), or keeps a 'how many of your saves have I seen' table per laptop (vector clock), so when they sync you can tell 'mine includes yours' from 'we both edited independently: conflict'. It breaks down because laptops do not exchange a table with every message in real systems: vectors grow with the number of writers, so real systems cap them, prune them, or fall back to physical time with a bound on its error.</p>",
+ "steps": [
+  {
+   "title": "Why wall clocks are not enough",
+   "body": "<p>Quartz oscillators drift around 10 to 100 ppm, roughly 1 to 9 seconds a day if never corrected. NTP over a WAN typically keeps clocks within a few to tens of milliseconds, but it can <b>step</b> a clock backwards, and a VM pause or leap-second smear adds more error. <code>System.currentTimeMillis()</code> is not monotonic; <code>System.nanoTime()</code> is monotonic but means nothing across machines.</p><p>Cassandra resolves conflicting writes with last-writer-wins on client or coordinator timestamps. If node B's clock is 200 ms behind A, a write at B 50 ms after A's write gets an <i>earlier</i> timestamp and loses.</p>",
+   "check": {
+    "q": "Node A writes x=1 at its local time 1000. 50 ms later (real time) node B writes x=2; B's clock is 200 ms behind A. The store uses last-writer-wins on these timestamps. Which statements are true?",
+    "options": [
+     "The final value is x=1, even though x=2 was written later",
+     "Using System.nanoTime() on each node would fix the ordering",
+     "The anomaly exists only because B's clock is slow; if skew were 0 ms the store would still be safe under any concurrency",
+     "B's write carries timestamp about 850, so it loses",
+     "Lamport timestamps would order these correctly only if B had seen a message from A first"
+    ],
+    "answer": [
+     0,
+     3,
+     4
+    ],
+    "why": "B stamps 1000 + 50 - 200 = 850 < 1000, so x=1 wins although x=2 is the later write. nanoTime has an arbitrary origin per JVM, so comparing it across machines is meaningless. Zero skew still leaves truly concurrent writes, where LWW silently drops one; skew just makes it happen even for sequential writes. Lamport clocks only capture causality: if B never heard from A, the two writes are concurrent and Lamport order between them is arbitrary."
+   }
+  },
+  {
+   "title": "Lamport clocks: happened-before as numbers",
+   "body": "<p>Lamport (1978) defined <b>happened-before</b> (→): a → b if they are on the same process in order, or a is a send and b its receive, or transitively. Rules: increment before each event; stamp sends; on receive set <code>L = max(L, msg) + 1</code>.</p><p>Guarantee: <code>a → b ⇒ L(a) &lt; L(b)</code>. The converse does <b>not</b> hold: <code>L(a) &lt; L(b)</code> may be two concurrent events. Break ties with node id to get a <b>total order</b> (used in Lamport's mutual exclusion and in many replicated logs).</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "P:0",
+       "Q:0",
+       "R:0"
+      ],
+      "hot": [
+       0
+      ],
+      "pointers": {
+       "event": 0
+      },
+      "state": "P=1 (send m1 stamped 1)",
+      "note": "P does a send: tick to 1 and stamp the message."
+     },
+     {
+      "cells": [
+       "P:1",
+       "Q:0",
+       "R:0"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "event": 2
+      },
+      "state": "R=1, R=2 (two local events)",
+      "note": "R knows nothing of P. Its counter also reaches small numbers independently."
+     },
+     {
+      "cells": [
+       "P:1",
+       "Q:2",
+       "R:2"
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "event": 1
+      },
+      "state": "Q = max(0,1)+1 = 2",
+      "note": "Q receives m1 (stamp 1): jumps past it to 2."
+     },
+     {
+      "cells": [
+       "P:1",
+       "Q:3",
+       "R:2"
+      ],
+      "hot": [
+       1,
+       2
+      ],
+      "pointers": {
+       "event": 1
+      },
+      "state": "Q sends m2 stamped 3; R = max(2,3)+1 = 4",
+      "note": "Now R's event is causally after P's send, and 4 > 1 reflects that."
+     },
+     {
+      "cells": [
+       "P:1",
+       "Q:3",
+       "R:4"
+      ],
+      "hot": [
+       0,
+       2
+      ],
+      "pointers": {},
+      "state": "R's local event 1 vs P's send 1",
+      "note": "Equal stamps, no causal link: concurrent. Tie-break by node id gives a total order but not a causal one."
+     }
+    ]
+   },
+   "check": {
+    "q": "Event a has Lamport time 7 and event b has Lamport time 9. What can you conclude?",
+    "options": [
+     "a happened before b",
+     "b did not happen before a",
+     "a and b are concurrent",
+     "Nothing at all"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "If b → a then L(b) < L(a), which is false, so b did not happen before a. But L(a) < L(b) does not imply a → b: they could be concurrent. So 'a happened before b' and 'concurrent' are both unknowable from the numbers, and 'nothing at all' is wrong because one direction is ruled out."
+   }
+  },
+  {
+   "title": "Vector clocks: detecting concurrency",
+   "body": "<p>Keep one counter per node. On a local event, bump your own entry. Send the whole vector. On receive, take the pointwise max, then bump your own entry. Compare: <code>V(a) ≤ V(b)</code> in every entry and not equal ⇒ a → b. If neither dominates, they are <b>concurrent</b>, and that is exactly what a replicated store needs to keep both versions as <i>siblings</i> instead of losing one.</p><p>Amazon's Dynamo paper used vector clocks per object, returned conflicting versions to the client for semantic merge (the shopping cart), and truncated the oldest entries once the clock exceeded a threshold (the paper suggests 10). Riak later moved to <b>dotted version vectors</b> to avoid sibling explosion when entries are keyed by client.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n participant A\n participant B\n participant C\n Note over A: put x=1 [A:1]\n A->>B: replicate [A:1]\n Note over B: put x=2 [A:1,B:1]\n Note over A: put x=3 [A:2]\n B->>C: [A:1,B:1]\n A->>C: [A:2]\n Note over C: [A:2] vs [A:1,B:1] concurrent: keep both siblings"
+   },
+   "check": {
+    "q": "Compare V1 = [A:2, B:0, C:1] and V2 = [A:2, B:1, C:0]. Which statements are true?",
+    "options": [
+     "V1 and V2 are concurrent",
+     "Their merge is [A:2, B:1, C:1]",
+     "V2 happened after V1 because its sum is the same but B is newer",
+     "A store using these clocks should keep both values as siblings",
+     "A Lamport clock would also have detected this conflict"
+    ],
+    "answer": [
+     0,
+     1,
+     3
+    ],
+    "why": "V1 is bigger in C and V2 is bigger in B, so neither dominates: concurrent. Merge is the pointwise max, [2,1,1]. Sums mean nothing; vector order is entry-wise. Concurrent versions are kept as siblings for the client or a CRDT to merge. A Lamport clock gives two plain numbers and cannot distinguish concurrent from ordered."
+   }
+  },
+  {
+   "title": "Hybrid logical clocks: causality that looks like time",
+   "body": "<p>Vectors grow with node count. Lamport numbers say nothing about wall time, so you cannot ask 'read as of 10:00:05'. An HLC timestamp is a pair <code>(l, c)</code>: <code>l</code> tracks the largest physical time seen, <code>c</code> breaks ties.</p><pre>send/local: l' = max(l, pt); c = (l' == l) ? c+1 : 0\nreceive(ml, mc): l' = max(l, ml, pt)\n  c = l'==l==ml ? max(c,mc)+1 : l'==l ? c+1 : l'==ml ? mc+1 : 0</pre><p>Properties: it respects happened-before like Lamport; <code>l</code> is never behind local physical time and stays within the max clock skew of it; it fits in 64 bits (e.g. 48 bits of ms plus 16 of counter). CockroachDB, YugabyteDB and MongoDB's cluster time use HLC-style timestamps.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "pt=10",
+       "l=10",
+       "c=0"
+      ],
+      "hot": [
+       1,
+       2
+      ],
+      "pointers": {
+       "op": 0
+      },
+      "state": "local event",
+      "note": "Physical clock is ahead of l: take it, reset counter."
+     },
+     {
+      "cells": [
+       "pt=10",
+       "l=10",
+       "c=1"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "op": 1
+      },
+      "state": "another event in the same ms",
+      "note": "l unchanged, so bump c. Unique and ordered."
+     },
+     {
+      "cells": [
+       "pt=12",
+       "l=20",
+       "c=4"
+      ],
+      "hot": [
+       1,
+       2
+      ],
+      "pointers": {
+       "op": 2
+      },
+      "state": "receive (20, 3) from a node 8 ms ahead",
+      "note": "Message l wins: adopt 20, c = 3+1."
+     },
+     {
+      "cells": [
+       "pt=12",
+       "l=20",
+       "c=5"
+      ],
+      "hot": [
+       2
+      ],
+      "pointers": {
+       "op": 3
+      },
+      "state": "local event, wall still 12",
+      "note": "l stays 20 (causality beats wall). c grows instead of l running away."
+     },
+     {
+      "cells": [
+       "pt=30",
+       "l=30",
+       "c=0"
+      ],
+      "hot": [
+       0,
+       1,
+       2
+      ],
+      "pointers": {
+       "op": 4
+      },
+      "state": "receive (25, 7); wall now 30",
+      "note": "Physical time overtook everything: reset counter. l is back to wall time."
+     }
+    ]
+   },
+   "check": {
+    "q": "A node's HLC is (l=500, c=2) and its physical clock reads 480. It receives a message stamped (500, 6). What is the new HLC?",
+    "options": [
+     "(500, 7)",
+     "(500, 3)",
+     "(480, 0)",
+     "(501, 0)",
+     "(500, 9)"
+    ],
+    "answer": [
+     0
+    ],
+    "why": "l' = max(500, 500, 480) = 500, equal to both the local l and the message l, so c = max(2, 6) + 1 = 7. (500, 3) ignores the message counter and could order this event before the send. HLC never moves l backwards to physical time 480. HLC does not bump l by one like Lamport; the counter absorbs it. (500, 9) is just c+mc+1, not a rule."
+   }
+  },
+  {
+   "title": "TrueTime and commit wait: buying external consistency with latency",
+   "body": "<p>Spanner's TrueTime API returns an interval <code>[earliest, latest]</code> guaranteed to contain true time, using GPS receivers and atomic clocks per data center. The paper reports the uncertainty ε as a sawtooth of roughly 1 to 7 ms. <b>Commit wait</b>: the leader picks commit timestamp <code>s = TT.now().latest</code>, then holds locks (and does not reveal the commit) until <code>TT.after(s)</code>, i.e. <code>earliest &gt; s</code>. Expected wait is about 2ε, and it overlaps with Paxos replication.</p><p>Result: if transaction T2 starts after T1's commit is visible anywhere, then s2 &gt; s1. That is <b>external consistency</b> (linearizability for transactions) with no cross-node coordination on reads. CockroachDB has no atomic clocks: it uses HLC plus a configured <b>max offset</b> (default 500 ms). A read that sees a value in its <b>uncertainty window</b> <code>(read_ts, read_ts + max_offset]</code> must restart at a higher timestamp, and a node whose clock drifts too far from its peers shuts itself down to protect correctness.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n participant C as Client\n participant L as Spanner leader\n participant P as Paxos group\n C->>L: commit T1\n L->>L: s = TT.now().latest\n L->>P: replicate with ts s\n Note over L: commit wait until TT.now().earliest exceeds s\n P-->>L: majority ack\n L-->>C: committed at s (locks released)"
+   },
+   "check": {
+    "q": "Spanner's ε doubles from 4 ms to 8 ms during a clock-source outage. Which statements are true?",
+    "options": [
+     "Expected commit-wait time roughly doubles",
+     "Correctness (external consistency) is lost until ε shrinks",
+     "Read-only transactions at a chosen past timestamp are unaffected by commit wait",
+     "Commit wait can be skipped when the Paxos round already took longer than the wait",
+     "Spanner would need vector clocks to stay correct"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "The wait is about 2ε, so it doubles. Correctness holds as long as the interval really contains true time; a larger ε costs latency, not safety (safety breaks only if the bound is violated). Snapshot reads at a past timestamp take no locks and do no commit wait. Wait and replication overlap, so if replication already took longer, no extra waiting remains. Spanner orders by timestamps, not vectors."
+   }
+  },
+  {
+   "title": "How real systems do it",
+   "body": "<table><tr><th>System</th><th>Clock</th><th>Why that choice</th></tr><tr><td>Dynamo (paper), Riak</td><td>Vector clocks; Riak later dotted version vectors</td><td>Always-writable store must detect concurrent writes and keep siblings</td></tr><tr><td>Cassandra</td><td>Per-cell microsecond timestamps, LWW</td><td>Simple and cheap; accepts lost updates under skew; use LWT (Paxos) when it matters</td></tr><tr><td>Spanner</td><td>TrueTime + commit wait</td><td>External consistency with lock-free snapshot reads; needs special hardware</td></tr><tr><td>CockroachDB, YugabyteDB</td><td>HLC + max-offset bound + read uncertainty restarts</td><td>Spanner-like ordering on commodity NTP; serializable, not strictly linearizable across all keys</td></tr><tr><td>MongoDB</td><td>Cluster time (hybrid logical), signed and gossiped</td><td>Causally consistent sessions and ordered oplog across shards</td></tr><tr><td>Raft / ZooKeeper</td><td>Logical terms/epochs + log index (zxid)</td><td>Leader serializes everything, so a log position is the clock</td></tr></table><p>Pattern: if one leader orders everything, the log index is your clock. If many nodes accept writes, you need vectors (to detect conflict) or bounded physical time (to impose an order).</p>",
+   "check": {
+    "q": "You design a geo-replicated multi-leader key-value store where users edit a shared document and you must never silently lose a concurrent edit. Which choices fit?",
+    "options": [
+     "Version vectors (or dotted version vectors) per key, keeping siblings",
+     "Last-writer-wins with NTP timestamps",
+     "CRDT values merged on read using the causal metadata",
+     "HLC timestamps with last-writer-wins",
+     "Lamport timestamps with node-id tie-breaking"
+    ],
+    "answer": [
+     0,
+     2
+    ],
+    "why": "Never losing a concurrent edit requires detecting concurrency, which needs vector-style metadata, and then merging (siblings or CRDTs). LWW with NTP, HLC or Lamport all impose a total order and silently drop one of two concurrent writes. HLC and Lamport respect causality, but they cannot tell you that two writes were concurrent."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements: what does 'order' have to mean?",
+   "prompt": "<p>You are designing the timestamping layer for a multi-region transactional database. List the functional and non-functional requirements, and pick which consistency guarantee you will promise.</p>",
+   "hints": [
+    "Do you need to detect conflicts, or to prevent them by ordering?",
+    "Think about snapshot reads 'as of' a time and whether a read must see every write that finished before it started."
+   ],
+   "reference": "<p>Functional: unique, monotonic per-node timestamps for transactions; snapshot reads at a timestamp; MVCC version ordering; follower reads at a safe timestamp. Non-functional: 3 regions, about 100k transactions/s, commit p99 under 50 ms in-region, survive clock anomalies without corruption. Guarantee: serializable transactions; strict serializability (external consistency) if bounded clocks are available. Rejected: vector clocks per key, because transactions span many keys and we want to <i>prevent</i> conflicts, not surface siblings to users.</p>",
+   "rubric": [
+    "states the consistency guarantee explicitly",
+    "distinguishes conflict detection from total ordering",
+    "states assumed scale and latency numbers",
+    "names a rejected alternative with a reason"
+   ]
+  },
+  {
+   "title": "Capacity and error budget",
+   "prompt": "<p>Estimate the cost of each clock option: bytes per timestamp, and the latency cost of commit wait with GPS clocks (ε ≈ 4 ms) versus NTP (ε ≈ 100 ms). Show the arithmetic.</p>",
+   "hints": [
+    "Vector clock size grows with the number of writers.",
+    "Commit wait ≈ 2ε."
+   ],
+   "reference": "<p>Vector clock with 300 nodes × (4-byte id + 8-byte counter) = 3.6 KB per version; at 100k writes/s that is 360 MB/s of metadata. HLC: 8 to 12 bytes. Commit wait with ε = 4 ms: about 8 ms per write transaction, mostly hidden under a cross-region Paxos round (tens of ms). With NTP ε = 100 ms: about 200 ms per commit, unacceptable. So without atomic clocks we cannot do commit wait; we use HLC plus an uncertainty window (CockroachDB style) and pay with occasional read restarts instead.</p>",
+   "rubric": [
+    "computes vector-clock metadata size with stated node count",
+    "computes commit wait as about 2ε for both cases",
+    "concludes commit wait is impractical with NTP-level ε",
+    "proposes the uncertainty-interval alternative"
+   ]
+  },
+  {
+   "title": "Timestamp format and API",
+   "prompt": "<p>Define the timestamp representation and the clock API that the transaction layer calls.</p>",
+   "hints": [
+    "Pack HLC into a sortable 64-bit or 96-bit value.",
+    "What does a receive look like at the RPC layer?"
+   ],
+   "reference": "<p><code>Timestamp { wallMs: 48 bits, logical: 16 bits }</code> compared lexicographically (or CockroachDB's wall nanos int64 + logical int32). API: <code>now()</code> for local events and sends; <code>update(remoteTs)</code> on every RPC receive (piggyback the timestamp in every request and response header); <code>maxOffset()</code>. MVCC key: <code>(userKey, timestamp desc)</code> so the newest version sorts first. Rejected: raw wall-clock nanos as version, because two writes in the same nanosecond or a backward step breaks uniqueness and monotonicity.</p>",
+   "rubric": [
+    "defines a comparable encoding with physical and logical parts",
+    "every RPC carries and updates the clock",
+    "MVCC versions keyed by timestamp",
+    "explains why raw wall time is rejected"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Sketch how timestamps flow through a write transaction and a read in your design.</p>",
+   "hints": [
+    "Who assigns the commit timestamp?",
+    "What does a read do when it finds a version slightly above its read timestamp?"
+   ],
+   "reference": "<p>Gateway assigns provisional ts = hlc.now(). Writes lay down intents at that ts on range leaseholders (each RPC updates HLCs). If a conflicting read already happened at a higher ts (timestamp cache), the write's ts is pushed up. Commit records the final ts through Raft. Reads at ts R: return the newest version ≤ R; if a version exists in (R, R + maxOffset], we cannot tell whether it really happened before us, so the read restarts at that version's ts (uncertainty restart). Leaseholder ensures a lease never overlaps a previous one by more than max offset.</p>",
+   "rubric": [
+    "commit timestamp assigned and possibly pushed",
+    "timestamp cache or equivalent for read-write conflicts",
+    "uncertainty window handling on reads",
+    "clock piggybacked on RPCs"
+   ]
+  },
+  {
+   "title": "Deep dive: why uncertainty windows and commit wait work",
+   "prompt": "<p>Explain the invariant that makes CockroachDB's uncertainty restart and Spanner's commit wait correct, and how they differ in who pays.</p>",
+   "hints": [
+    "Spanner: the writer waits. Cockroach: the reader restarts.",
+    "What must be true about clock skew for each?"
+   ],
+   "reference": "<p>Both need the same fact: if T1 committed before T2 started in real time, T2 must see T1. Spanner makes the writer wait until its timestamp is certainly in the past everywhere, so any later transaction gets a larger timestamp: writer pays about 2ε on every commit. CockroachDB lets the writer proceed; a later reader whose clock is behind may see a version with ts above its own, and if that ts is within max offset it cannot rule out real-time precedence, so it bumps its ts and restarts: reader pays, only on contention. Both are unsafe if real skew exceeds the assumed bound, which is why Cockroach nodes self-terminate when they detect excessive offset.</p>",
+   "rubric": [
+    "states the real-time ordering requirement",
+    "Spanner writer pays commit wait about 2ε",
+    "Cockroach reader pays restart within max offset",
+    "names the shared assumption: bounded skew"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>Walk through clock failures: a node's clock jumps forward 10 s, jumps backwards 2 s, a VM pauses for 30 s, and the NTP daemon dies.</p>",
+   "hints": [
+    "HLC never goes backwards, but what does a far-future l do to everyone else?",
+    "Leases are timed."
+   ],
+   "reference": "<p>Forward jump: HLC adopts the future l and spreads it through messages; timestamps run ahead of wall time. Mitigate by rejecting remote timestamps more than maxOffset ahead and alerting. Backward step: HLC keeps l and increments c, so monotonic; physical-time-based leases must use monotonic clocks. VM pause: a leaseholder may believe its lease is valid after it expired; guard with lease epochs, check the lease after waking, and fence writes with lease sequence numbers. Dead NTP: drift grows unnoticed; nodes measure offsets to peers on heartbeats and self-terminate past the threshold. Spanner: if TrueTime's ε grows, commits slow down but stay correct.</p>",
+   "rubric": [
+    "covers forward jump and the danger of adopting far-future time",
+    "covers backward step and monotonic clock use",
+    "covers process pause vs leases with fencing",
+    "covers offset monitoring and self-termination"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why can a Lamport clock not detect concurrent writes, and what does a vector clock pay to do it?",
+   "rubric": [
+    "Lamport only gives a ⇒ direction (a→b implies L(a)<L(b))",
+    "concurrency needs per-node knowledge",
+    "vector cost grows with number of writers",
+    "pruning or dotted version vectors to bound it"
+   ],
+   "model": "<p>A Lamport number compresses everything a process knows into one integer, so two concurrent events can have any relative values. Detecting concurrency requires knowing, per origin, how much of its history each event has seen: that is a vector of size N. The cost is metadata linear in writers, which Dynamo bounded by truncating old entries (risking false conflicts), and Riak handled with dotted version vectors keyed by server.</p>"
+  },
+  {
+   "q": "What breaks if a Spanner-like system skips commit wait but still assigns s = TT.now().latest?",
+   "rubric": [
+    "another node's clock may be behind",
+    "later transaction can get a smaller timestamp",
+    "snapshot read misses a committed write",
+    "violates external consistency"
+   ],
+   "model": "<p>The commit becomes visible immediately. A client then starts T2 on another server whose TT.now().latest could be smaller than s (intervals overlap). T2 gets s2 &lt; s1, so a snapshot read at s2 does not see T1 although T1 finished first in real time. Commit wait guarantees that by the time anyone learns of T1, every clock's earliest is past s1.</p>"
+  },
+  {
+   "q": "When would you NOT use HLC, and use plain LWW wall-clock timestamps or a single sequencer instead?",
+   "rubric": [
+    "single leader or sequencer makes log index sufficient",
+    "LWW acceptable for idempotent or last-value telemetry",
+    "HLC needs every RPC to carry timestamps",
+    "HLC alone does not give external consistency"
+   ],
+   "model": "<p>If one leader orders all writes (Raft group, Kafka partition), its log index is already a total causal order. For metrics or presence where the last value is all that matters and occasional loss is fine, LWW with wall time is simpler. HLC only pays off when many nodes timestamp independently and you need causality plus approximate wall time (MVCC snapshots, cross-shard reads); and it still needs a skew bound for real-time guarantees.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Implement the core clock algorithms in one file: a Lamport clock (<code>tick</code>, <code>receive</code>), vector-clock <code>compare</code> (BEFORE / AFTER / EQUAL / CONCURRENT, missing entries are 0) and <code>merge</code> (pointwise max, inputs unchanged), a hybrid logical clock with injected physical time (<code>now</code>, <code>receive</code>, <code>compareHlc</code>), and TrueTime-style <code>commitWait</code> given an injected interval clock. Needs Java 21.</p>",
+  "filename": "Clocks.java",
+  "run": "java Clocks.java",
+  "starter": "import java.util.*;\nimport java.util.function.*;\n\npublic class Clocks {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // ---- Lamport ----\n        Lamport p = new Lamport(), q = new Lamport();\n        long s1 = p.tick();            // p sends at 1\n        long r1 = q.receive(s1);       // q: max(0,1)+1 = 2\n        failed += check(\"lamport send then receive\", r1 == 2 && s1 == 1);\n        q.tick(); q.tick();            // q = 4\n        long r2 = p.receive(q.tick()); // q sends 5, p: max(1,5)+1 = 6\n        failed += check(\"lamport receive jumps forward\", r2 == 6);\n        Lamport z = new Lamport();\n        failed += check(\"lamport receive of older stamp still advances\", z.receive(0) == 1 && z.receive(0) == 2);\n\n        // ---- Vector clocks ----\n        Map<String, Long> empty = Map.of();\n        failed += check(\"vc empty vs empty is EQUAL\", compare(empty, empty) == Order.EQUAL);\n        failed += check(\"vc missing entry counts as 0\", compare(Map.of(\"A\", 0L), empty) == Order.EQUAL);\n        failed += check(\"vc before\", compare(Map.of(\"A\", 1L), Map.of(\"A\", 2L, \"B\", 1L)) == Order.BEFORE);\n        failed += check(\"vc after\", compare(Map.of(\"A\", 3L, \"B\", 1L), Map.of(\"A\", 2L)) == Order.AFTER);\n        failed += check(\"vc concurrent (sibling writes)\", compare(Map.of(\"A\", 2L, \"B\", 1L), Map.of(\"A\", 1L, \"B\", 2L)) == Order.CONCURRENT);\n        failed += check(\"vc concurrent disjoint nodes\", compare(Map.of(\"A\", 1L), Map.of(\"B\", 1L)) == Order.CONCURRENT);\n        failed += check(\"vc equal\", compare(Map.of(\"A\", 2L, \"C\", 5L), Map.of(\"C\", 5L, \"A\", 2L)) == Order.EQUAL);\n        Map<String, Long> m = merge(Map.of(\"A\", 2L, \"B\", 1L), Map.of(\"A\", 1L, \"B\", 4L, \"C\", 1L));\n        failed += check(\"vc merge is pointwise max\", m.equals(Map.of(\"A\", 2L, \"B\", 4L, \"C\", 1L)));\n        Map<String, Long> src = new HashMap<>(Map.of(\"A\", 1L));\n        merge(src, Map.of(\"A\", 9L));\n        failed += check(\"vc merge does not mutate input\", src.get(\"A\") == 1L);\n        // larger case: 1000 nodes, b dominates a in exactly one entry\n        Map<String, Long> big1 = new HashMap<>(), big2 = new HashMap<>();\n        for (int i = 0; i < 1000; i++) { big1.put(\"n\" + i, (long) i); big2.put(\"n\" + i, (long) i); }\n        big2.put(\"n500\", 501L);\n        failed += check(\"vc large BEFORE\", compare(big1, big2) == Order.BEFORE);\n        big1.put(\"n7\", 100L);\n        failed += check(\"vc large CONCURRENT\", compare(big1, big2) == Order.CONCURRENT);\n\n        // ---- Hybrid logical clock (physical time injected) ----\n        long[] wall = {10};\n        Hlc h = new Hlc(() -> wall[0]);\n        failed += check(\"hlc first event takes physical time\", Arrays.equals(h.now(), new long[]{10, 0}));\n        failed += check(\"hlc same ms bumps counter\", Arrays.equals(h.now(), new long[]{10, 1}));\n        wall[0] = 12;\n        failed += check(\"hlc clock advanced resets counter\", Arrays.equals(h.now(), new long[]{12, 0}));\n        // message from a node whose clock is ahead (l=20,c=3); local wall still 12\n        failed += check(\"hlc receive from future adopts l, c+1\", Arrays.equals(h.receive(20, 3), new long[]{20, 4}));\n        failed += check(\"hlc stays ahead while wall lags\", Arrays.equals(h.now(), new long[]{20, 5}));\n        failed += check(\"hlc receive equal l takes max counter + 1\", Arrays.equals(h.receive(20, 9), new long[]{20, 10}));\n        failed += check(\"hlc receive older message only bumps local\", Arrays.equals(h.receive(15, 50), new long[]{20, 11}));\n        wall[0] = 30;\n        failed += check(\"hlc wall catches up resets counter\", Arrays.equals(h.receive(25, 7), new long[]{30, 0}));\n        failed += check(\"hlc compare orders by l then c\", compareHlc(new long[]{20, 11}, new long[]{30, 0}) < 0\n                && compareHlc(new long[]{30, 2}, new long[]{30, 1}) > 0 && compareHlc(new long[]{5, 5}, new long[]{5, 5}) == 0);\n\n        // ---- TrueTime-style commit wait ----\n        // Fake TT: each call advances true time by 2 ms; uncertainty +-3 ms.\n        long[] t = {100};\n        Supplier<long[]> tt = () -> { long now = t[0]; t[0] += 2; return new long[]{now - 3, now + 3}; };\n        long[] cw = commitWait(tt);\n        // s = latest of first call = 103; earliest must exceed 103 -> true time >= 107 -> call at 108 (earliest 105)\n        failed += check(\"commit wait picks latest as timestamp\", cw[0] == 103);\n        failed += check(\"commit wait returns once earliest > s\", cw[1] > cw[0] && cw[1] == 105);\n        long[] t2 = {0};\n        Supplier<long[]> exact = () -> { long now = t2[0]; t2[0] += 1; return new long[]{now, now}; };\n        long[] cw2 = commitWait(exact);\n        failed += check(\"commit wait with zero uncertainty waits one tick\", cw2[0] == 0 && cw2[1] == 1);\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    // Lamport clock: one counter per process.\n    static final class Lamport {\n        long time = 0;\n\n        // Local event or send: advance and return the new time (stamp the message with it).\n        long tick() {\n            // TODO: advance and return the new time\n            return 0;\n        }\n\n        // Receive a message stamped msgTime: jump past it.\n        long receive(long msgTime) {\n            // TODO: jump past the message's stamp\n            return 0;\n        }\n    }\n\n    enum Order { BEFORE, AFTER, EQUAL, CONCURRENT }\n\n    // Compare two vector clocks. A node missing from a map counts as 0.\n    // BEFORE: a <= b in every entry and a != b (a happened-before b).\n    static Order compare(Map<String, Long> a, Map<String, Long> b) {\n        // TODO: walk the union of keys; missing = 0\n        return Order.EQUAL;\n    }\n\n    // Pointwise max, as a new map. Inputs are not modified.\n    static Map<String, Long> merge(Map<String, Long> a, Map<String, Long> b) {\n        // TODO: pointwise max into a new map\n        return new HashMap<>();\n    }\n\n    // Hybrid logical clock (Kulkarni et al.). Timestamps are {l, c}.\n    static final class Hlc {\n        final LongSupplier physical;\n        long l = 0, c = 0;\n\n        Hlc(LongSupplier physical) { this.physical = physical; }\n\n        // Local event or send.\n        long[] now() {\n            // TODO: l' = max(l, pt); counter rule\n            return new long[]{0, 0};\n        }\n\n        // Receive a message stamped {ml, mc}.\n        long[] receive(long ml, long mc) {\n            // TODO: l' = max(l, ml, pt); four counter cases\n            return new long[]{0, 0};\n        }\n    }\n\n    static int compareHlc(long[] a, long[] b) {\n        // TODO\n        return 0;\n    }\n\n    // TrueTime commit wait. ttNow returns {earliest, latest}.\n    // Pick s = latest of the first reading, then keep reading until earliest > s.\n    // Returns {s, earliest of the reading that ended the wait}.\n    static long[] commitWait(Supplier<long[]> ttNow) {\n        // TODO: s = latest; then wait until earliest > s\n        return new long[]{0, 0};\n    }\n}\n",
+  "solution": "import java.util.*;\nimport java.util.function.*;\n\npublic class Clocks {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        // ---- Lamport ----\n        Lamport p = new Lamport(), q = new Lamport();\n        long s1 = p.tick();            // p sends at 1\n        long r1 = q.receive(s1);       // q: max(0,1)+1 = 2\n        failed += check(\"lamport send then receive\", r1 == 2 && s1 == 1);\n        q.tick(); q.tick();            // q = 4\n        long r2 = p.receive(q.tick()); // q sends 5, p: max(1,5)+1 = 6\n        failed += check(\"lamport receive jumps forward\", r2 == 6);\n        Lamport z = new Lamport();\n        failed += check(\"lamport receive of older stamp still advances\", z.receive(0) == 1 && z.receive(0) == 2);\n\n        // ---- Vector clocks ----\n        Map<String, Long> empty = Map.of();\n        failed += check(\"vc empty vs empty is EQUAL\", compare(empty, empty) == Order.EQUAL);\n        failed += check(\"vc missing entry counts as 0\", compare(Map.of(\"A\", 0L), empty) == Order.EQUAL);\n        failed += check(\"vc before\", compare(Map.of(\"A\", 1L), Map.of(\"A\", 2L, \"B\", 1L)) == Order.BEFORE);\n        failed += check(\"vc after\", compare(Map.of(\"A\", 3L, \"B\", 1L), Map.of(\"A\", 2L)) == Order.AFTER);\n        failed += check(\"vc concurrent (sibling writes)\", compare(Map.of(\"A\", 2L, \"B\", 1L), Map.of(\"A\", 1L, \"B\", 2L)) == Order.CONCURRENT);\n        failed += check(\"vc concurrent disjoint nodes\", compare(Map.of(\"A\", 1L), Map.of(\"B\", 1L)) == Order.CONCURRENT);\n        failed += check(\"vc equal\", compare(Map.of(\"A\", 2L, \"C\", 5L), Map.of(\"C\", 5L, \"A\", 2L)) == Order.EQUAL);\n        Map<String, Long> m = merge(Map.of(\"A\", 2L, \"B\", 1L), Map.of(\"A\", 1L, \"B\", 4L, \"C\", 1L));\n        failed += check(\"vc merge is pointwise max\", m.equals(Map.of(\"A\", 2L, \"B\", 4L, \"C\", 1L)));\n        Map<String, Long> src = new HashMap<>(Map.of(\"A\", 1L));\n        merge(src, Map.of(\"A\", 9L));\n        failed += check(\"vc merge does not mutate input\", src.get(\"A\") == 1L);\n        // larger case: 1000 nodes, b dominates a in exactly one entry\n        Map<String, Long> big1 = new HashMap<>(), big2 = new HashMap<>();\n        for (int i = 0; i < 1000; i++) { big1.put(\"n\" + i, (long) i); big2.put(\"n\" + i, (long) i); }\n        big2.put(\"n500\", 501L);\n        failed += check(\"vc large BEFORE\", compare(big1, big2) == Order.BEFORE);\n        big1.put(\"n7\", 100L);\n        failed += check(\"vc large CONCURRENT\", compare(big1, big2) == Order.CONCURRENT);\n\n        // ---- Hybrid logical clock (physical time injected) ----\n        long[] wall = {10};\n        Hlc h = new Hlc(() -> wall[0]);\n        failed += check(\"hlc first event takes physical time\", Arrays.equals(h.now(), new long[]{10, 0}));\n        failed += check(\"hlc same ms bumps counter\", Arrays.equals(h.now(), new long[]{10, 1}));\n        wall[0] = 12;\n        failed += check(\"hlc clock advanced resets counter\", Arrays.equals(h.now(), new long[]{12, 0}));\n        // message from a node whose clock is ahead (l=20,c=3); local wall still 12\n        failed += check(\"hlc receive from future adopts l, c+1\", Arrays.equals(h.receive(20, 3), new long[]{20, 4}));\n        failed += check(\"hlc stays ahead while wall lags\", Arrays.equals(h.now(), new long[]{20, 5}));\n        failed += check(\"hlc receive equal l takes max counter + 1\", Arrays.equals(h.receive(20, 9), new long[]{20, 10}));\n        failed += check(\"hlc receive older message only bumps local\", Arrays.equals(h.receive(15, 50), new long[]{20, 11}));\n        wall[0] = 30;\n        failed += check(\"hlc wall catches up resets counter\", Arrays.equals(h.receive(25, 7), new long[]{30, 0}));\n        failed += check(\"hlc compare orders by l then c\", compareHlc(new long[]{20, 11}, new long[]{30, 0}) < 0\n                && compareHlc(new long[]{30, 2}, new long[]{30, 1}) > 0 && compareHlc(new long[]{5, 5}, new long[]{5, 5}) == 0);\n\n        // ---- TrueTime-style commit wait ----\n        // Fake TT: each call advances true time by 2 ms; uncertainty +-3 ms.\n        long[] t = {100};\n        Supplier<long[]> tt = () -> { long now = t[0]; t[0] += 2; return new long[]{now - 3, now + 3}; };\n        long[] cw = commitWait(tt);\n        // s = latest of first call = 103; earliest must exceed 103 -> true time >= 107 -> call at 108 (earliest 105)\n        failed += check(\"commit wait picks latest as timestamp\", cw[0] == 103);\n        failed += check(\"commit wait returns once earliest > s\", cw[1] > cw[0] && cw[1] == 105);\n        long[] t2 = {0};\n        Supplier<long[]> exact = () -> { long now = t2[0]; t2[0] += 1; return new long[]{now, now}; };\n        long[] cw2 = commitWait(exact);\n        failed += check(\"commit wait with zero uncertainty waits one tick\", cw2[0] == 0 && cw2[1] == 1);\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n\n    // Lamport clock: one counter per process.\n    static final class Lamport {\n        long time = 0;\n\n        // Local event or send: advance and return the new time (stamp the message with it).\n        long tick() {\n            return ++time;\n        }\n\n        // Receive a message stamped msgTime: jump past it.\n        long receive(long msgTime) {\n            time = Math.max(time, msgTime) + 1;\n            return time;\n        }\n    }\n\n    enum Order { BEFORE, AFTER, EQUAL, CONCURRENT }\n\n    // Compare two vector clocks. A node missing from a map counts as 0.\n    // BEFORE: a <= b in every entry and a != b (a happened-before b).\n    static Order compare(Map<String, Long> a, Map<String, Long> b) {\n        boolean aLess = false, bLess = false;\n        Set<String> keys = new HashSet<>(a.keySet());\n        keys.addAll(b.keySet());\n        for (String k : keys) {\n            long x = a.getOrDefault(k, 0L), y = b.getOrDefault(k, 0L);\n            if (x < y) aLess = true;\n            else if (x > y) bLess = true;\n            if (aLess && bLess) return Order.CONCURRENT;\n        }\n        if (aLess) return Order.BEFORE;\n        if (bLess) return Order.AFTER;\n        return Order.EQUAL;\n    }\n\n    // Pointwise max, as a new map. Inputs are not modified.\n    static Map<String, Long> merge(Map<String, Long> a, Map<String, Long> b) {\n        Map<String, Long> out = new HashMap<>(a);\n        for (Map.Entry<String, Long> e : b.entrySet()) out.merge(e.getKey(), e.getValue(), Math::max);\n        return out;\n    }\n\n    // Hybrid logical clock (Kulkarni et al.). Timestamps are {l, c}.\n    static final class Hlc {\n        final LongSupplier physical;\n        long l = 0, c = 0;\n\n        Hlc(LongSupplier physical) { this.physical = physical; }\n\n        // Local event or send.\n        long[] now() {\n            long pt = physical.getAsLong();\n            long nl = Math.max(l, pt);\n            c = (nl == l) ? c + 1 : 0;\n            l = nl;\n            return new long[]{l, c};\n        }\n\n        // Receive a message stamped {ml, mc}.\n        long[] receive(long ml, long mc) {\n            long pt = physical.getAsLong();\n            long nl = Math.max(Math.max(l, ml), pt);\n            if (nl == l && nl == ml) c = Math.max(c, mc) + 1;\n            else if (nl == l) c = c + 1;\n            else if (nl == ml) c = mc + 1;\n            else c = 0;\n            l = nl;\n            return new long[]{l, c};\n        }\n    }\n\n    static int compareHlc(long[] a, long[] b) {\n        int x = Long.compare(a[0], b[0]);\n        return x != 0 ? x : Long.compare(a[1], b[1]);\n    }\n\n    // TrueTime commit wait. ttNow returns {earliest, latest}.\n    // Pick s = latest of the first reading, then keep reading until earliest > s.\n    // Returns {s, earliest of the reading that ended the wait}.\n    static long[] commitWait(Supplier<long[]> ttNow) {\n        long s = ttNow.get()[1];\n        while (true) {\n            long[] iv = ttNow.get();\n            if (iv[0] > s) return new long[]{s, iv[0]};\n        }\n    }\n}\n",
+  "rubric": [
+   "Lamport receive is max(local, msg) + 1",
+   "vector compare treats missing entries as 0 and detects concurrency",
+   "merge returns a new map and does not mutate inputs",
+   "HLC handles all four receive cases and never moves l backwards",
+   "commit wait picks latest and waits until earliest > s"
+  ]
+ },
+ "test": [
+  {
+   "q": "Vector clocks V1 = [A:3, B:2] and V2 = [A:3, B:2, C:1]. What is the relation?",
+   "options": [
+    "V1 happened before V2",
+    "Concurrent",
+    "Equal",
+    "V2 happened before V1"
+   ],
+   "answer": 0,
+   "why": "Missing C in V1 is 0. V1 ≤ V2 everywhere and less in C, so V1 → V2."
+  },
+  {
+   "q": "Which guarantee does a Lamport clock provide?",
+   "options": [
+    "L(a) < L(b) implies a → b",
+    "a → b implies L(a) < L(b)",
+    "Timestamps are within ε of real time",
+    "It detects concurrent events"
+   ],
+   "answer": 1,
+   "why": "Only the clock condition in one direction. The converse fails for concurrent events, and Lamport clocks know nothing about real time."
+  },
+  {
+   "q": "HLC state (l=100, c=0), physical clock now 140, receive (120, 5). New HLC?",
+   "options": [
+    "(120, 6)",
+    "(140, 0)",
+    "(140, 6)",
+    "(100, 1)"
+   ],
+   "answer": 1,
+   "why": "l' = max(100, 120, 140) = 140, which equals neither l nor ml, so c resets to 0."
+  },
+  {
+   "q": "Spanner TrueTime ε = 5 ms. Roughly how long does commit wait add, ignoring overlap with replication?",
+   "options": [
+    "5 ms",
+    "0 ms",
+    "10 ms",
+    "50 ms"
+   ],
+   "answer": 2,
+   "why": "The timestamp is set at latest (true + up to ε) and the wait ends when earliest passes it (true − up to ε), so about 2ε."
+  },
+  {
+   "q": "Which systems resolve concurrent writes by last-writer-wins timestamps by default?",
+   "options": [
+    "Cassandra",
+    "Riak with allow_mult enabled",
+    "Dynamo as described in the 2007 paper",
+    "Cassandra lightweight transactions"
+   ],
+   "answer": [
+    0
+   ],
+   "why": "Cassandra cells carry timestamps and the highest wins. Riak with siblings and the Dynamo paper keep concurrent versions via vector clocks. LWT uses Paxos to serialize, not LWW."
+  },
+  {
+   "q": "CockroachDB read at ts 1000 with max offset 500 finds a committed version at ts 1300 on the key. What happens?",
+   "options": [
+    "Returns the version at 1300",
+    "Ignores it and returns the older version",
+    "Restarts the read at a timestamp ≥ 1300",
+    "Waits 300 ms and returns the old version"
+   ],
+   "answer": 2,
+   "why": "1300 is inside (1000, 1500], the uncertainty window, so the read cannot rule out that the write happened first in real time; it bumps its timestamp and restarts."
+  },
+  {
+   "q": "Why does Raft not need vector clocks or HLC for ordering its log?",
+   "options": [
+    "Raft uses TrueTime",
+    "A single leader per term assigns log positions, so (term, index) totally orders entries",
+    "Raft only stores one value",
+    "Followers reorder entries by wall time"
+   ],
+   "answer": 1,
+   "why": "Leader-based replication serializes writes; the log position is the logical clock."
+  },
+  {
+   "q": "A node's wall clock jumps backwards by 2 s. What does its HLC do?",
+   "options": [
+    "Keeps l and increments c on each event until wall time catches up",
+    "Moves l back by 2 s",
+    "Throws an error and stops",
+    "Resets c and l to zero"
+   ],
+   "answer": 0,
+   "why": "l' = max(l, pt) = l, so c increments. HLC stays monotonic."
+  },
+  {
+   "q": "Dynamo truncates vector clocks past a size threshold. What is the risk?",
+   "options": [
+    "Lost writes",
+    "A descendant may look concurrent with its ancestor, creating a false conflict",
+    "Timestamps go backwards",
+    "Reads become linearizable"
+   ],
+   "answer": 1,
+   "why": "Dropping old entries loses information, so the system may fail to see that one version dominates and keep both as siblings. The paper notes this was not a problem in production."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Lamport receive rule?",
+   "a": "<p><code>L = max(L, msg) + 1</code>. Guarantees a → b ⇒ L(a) &lt; L(b), not the converse.</p>"
+  },
+  {
+   "q": "When are two vector clocks concurrent?",
+   "a": "<p>When each is larger than the other in at least one entry (neither dominates).</p>"
+  },
+  {
+   "q": "What are the two parts of an HLC timestamp and what does each do?",
+   "a": "<p><code>l</code>: max physical time seen, keeps it close to wall time. <code>c</code>: counter that orders events with the same l.</p>"
+  },
+  {
+   "q": "Spanner commit wait rule?",
+   "a": "<p>Pick s = TT.now().latest; do not release locks or acknowledge until TT.now().earliest &gt; s. Costs about 2ε.</p>"
+  },
+  {
+   "q": "CockroachDB's substitute for commit wait?",
+   "a": "<p>HLC plus a max-offset bound: reads that see a version in (read_ts, read_ts + max_offset] restart at a higher timestamp.</p>"
+  },
+  {
+   "q": "Why not compare System.nanoTime() across machines?",
+   "a": "<p>It is monotonic only within one JVM; its origin is arbitrary per process.</p>"
+  },
+  {
+   "q": "Why do Dynamo-style stores need vector clocks rather than LWW?",
+   "a": "<p>They accept writes anywhere during partitions and must detect concurrent versions so they can be merged rather than silently dropped.</p>"
+  }
+ ]
+}

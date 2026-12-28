@@ -1,0 +1,517 @@
+{
+ "id": "sd-ride-hailing-uber-v1",
+ "title": "Design ride hailing (Uber / Lyft): location updates, matching, dispatch",
+ "kind": "system-design",
+ "level": "hard",
+ "category": "07-design-problems",
+ "minutes": 75,
+ "learner": "cloud engineer strong in distributed systems, storage and OS internals, prepping L5/SD3 and building internals depth; angle: a write-heavy index of moving points, soft vs hard state, geo-sharding with consistent hashing and gossip, and matching as an assignment problem",
+ "why": "<p>Nearby search over restaurants is read-heavy over points that never move. Ride hailing turns that upside down: about a million drivers each send a location every few seconds, so the index is mostly <b>writes</b>, and an answer is wrong within seconds. On top of that, matching is not \"nearest driver\": the same driver must never be sent to two riders, a driver can decline, and choosing greedily per rider can make the whole city's pickups slower.</p><p>The design questions are: where does the moving location live (it is not a database row), how do you shard it so each request touches one owner, how do you avoid double dispatch without a global lock, and which state must survive a crash.</p>",
+ "analogy": "<p>An air-traffic control room. Radar blips (location pings) refresh every few seconds, and nobody archives each blip in the flight plan; if a screen dies, the next sweep repaints it. The flight plans (trips, payments) are written down and must never be lost. Each controller owns a sector (a geo shard), and a plane crossing into the next sector is handed over. Where it breaks: controllers assign planes centrally with full information, while dispatch must decide in a few hundred milliseconds, with drivers who can say no.</p>",
+ "steps": [
+  {
+   "title": "Why a database row per driver fails",
+   "body": "<p>The obvious design: a <code>drivers</code> table with <code>(driver_id, lat, lon, status, updated_at)</code> and a spatial index, updated on every ping.</p><p>Assume 1 M drivers online at peak, one ping every 4 s: <b>250 k updates/s</b>. Every update rewrites the row and moves its entry in the spatial index (delete old key, insert new key). The table is tiny (1 M rows) but the <b>write rate</b> is the problem: WAL fsyncs, index page splits, replication lag. And the data is worthless after a few seconds, because a newer ping replaces it.</p><p>Key insight: current location is <b>soft state</b>. It can be lost and rebuilt from the next ping within 4 seconds. Trips, payments and ratings are <b>hard state</b> and must be durable. Keep them in different systems.</p>",
+   "check": {
+    "q": "Which statements about the driver location stream are true?",
+    "options": [
+     "At 1 M drivers pinging every 4 s, the index takes about 250 k writes per second",
+     "If an in-memory location shard crashes, its data can be rebuilt from the following pings without a backup",
+     "Each location update must be fsynced before it is acknowledged, or riders may be matched to wrong drivers",
+     "A trip's state (requested, accepted, completed, fare) can be treated as soft state in the same way",
+     "The raw pings are still worth keeping in a log (Kafka) for ETA models and trip receipts, off the matching path"
+    ],
+    "answer": [
+     0,
+     1,
+     4
+    ],
+    "why": "1 M / 4 s = 250 k/s. True. Each driver re-sends position within seconds, so a fresh shard is complete after one ping interval. True. Fsyncing a value that is replaced in 4 s buys nothing; a lost ping only means a 4 s older position. False. A lost trip or fare is a real loss; that is hard state that needs a durable store. False. History is useful for ETA training, fraud and receipts, so it goes to a log asynchronously. True."
+   }
+  },
+  {
+   "title": "Geo-sharded in-memory index, owned by cell",
+   "body": "<p>Divide the map into cells (Uber's early dispatch used S2 level-12 cells, each a few square km). The <b>cell id is the shard key</b>. A consistent-hash ring maps cell ids to nodes, so each cell has one owner holding <code>cell -&gt; set(driver)</code> and <code>driver -&gt; (pos, ts, status)</code> in memory.</p><ul><li><b>Update:</b> the gateway computes the driver's cell and forwards the ping to the owner. If the cell changed, remove the driver from the old cell set and add it to the new one (two owners may be involved).</li><li><b>Out-of-order pings:</b> mobile networks reorder packets. Drop any ping with a timestamp older than the stored one, or a driver jumps backwards.</li><li><b>Staleness:</b> a driver whose last ping is more than about 30 s old is treated as offline, whether or not anyone sent an \"offline\" event.</li><li><b>Query:</b> compute the cells covering a circle around the rider (a ring of cells outward), ask those owners, merge.</li></ul>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n  participant D as Driver app\n  participant G as Location gateway\n  participant O as Cell owner (ring node)\n  participant K as Kafka (location log)\n  D->>G: ping(driver, lat, lon, ts) every ~4 s\n  G->>G: cell = cellId(lat, lon)\n  G->>O: update(driver, pos, ts)\n  O->>O: drop if ts <= stored ts\n  O->>O: move driver between cell sets if cell changed\n  G-->>K: append ping (async, for ETA / history)\n  Note over O: soft state, rebuilt by the next round of pings"
+   },
+   "check": {
+    "q": "A ping with ts = 1000 arrives after a ping with ts = 1500 for the same driver. What should the owner do?",
+    "options": [
+     "Apply it, because the newest message received is the truth",
+     "Drop it, because its timestamp is older than the stored one",
+     "Average the two positions to smooth GPS noise",
+     "Apply it and send the driver app a resync request",
+     "Store both and let the matcher choose"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "The stored position (ts 1500) is newer. Applying the old ping would move the driver backwards, which makes ETAs wrong. Last-writer-wins by the client's timestamp per driver is the standard rule. Averaging mixes old and new data. A resync is not needed; the next ping arrives in seconds. Keeping both and leaving it to the matcher just moves the same decision downstream."
+   }
+  },
+  {
+   "title": "Nearest is not best: ETA and batch matching",
+   "body": "<p>Straight-line distance lies: a driver 300 m away across a river or on a one-way avenue can be 8 minutes away. Real dispatch takes the 10 to 20 nearest candidates from the geo index, then ranks them by <b>road-network ETA</b> from a routing service.</p><p>Second problem: <b>greedy per rider</b>. Serving requests one at a time, each rider grabs the closest free driver, which can leave the next rider with a far one. If you collect requests for a short window (a second or two) and solve the <b>assignment</b> jointly, total pickup time drops. Optimal assignment is the Hungarian algorithm (O(n³)); a cheap heuristic takes the globally shortest (rider, driver) edges first. The trace runs both on a line: riders A at 0 and B at 7, drivers q at -10 and p at 6.</p><p>Trade-off: batching adds up to the window length to each request's latency, and a bigger window means better matches but slower confirmation.</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "q@-10",
+       "A@0",
+       "p@6",
+       "B@7"
+      ],
+      "hot": [
+       1
+      ],
+      "pointers": {
+       "rider": 1
+      },
+      "state": "sequential greedy\nfree = {q, p}",
+      "note": "Rider A arrives first and takes the nearest free driver: p, distance 6."
+     },
+     {
+      "cells": [
+       "q@-10",
+       "A@0",
+       "p@6",
+       "B@7"
+      ],
+      "hot": [
+       3,
+       0
+      ],
+      "pointers": {
+       "rider": 3
+      },
+      "state": "A-p = 6\nfree = {q}",
+      "note": "Rider B only has q left: distance 17. Total pickup distance 23."
+     },
+     {
+      "cells": [
+       "q@-10",
+       "A@0",
+       "p@6",
+       "B@7"
+      ],
+      "hot": [
+       2,
+       3
+      ],
+      "pointers": {},
+      "state": "batch edges sorted:\nB-p 1, A-p 6, A-q 10, B-q 17",
+      "note": "Batch window: collect both riders, list every candidate edge, sort by distance."
+     },
+     {
+      "cells": [
+       "q@-10",
+       "A@0",
+       "p@6",
+       "B@7"
+      ],
+      "hot": [
+       2,
+       3
+      ],
+      "pointers": {
+       "rider": 3
+      },
+      "state": "take B-p (1)\nfree = {q}",
+      "note": "Take the shortest edge, B-p. Skip A-p because p is used."
+     },
+     {
+      "cells": [
+       "q@-10",
+       "A@0",
+       "p@6",
+       "B@7"
+      ],
+      "hot": [
+       0,
+       1
+      ],
+      "pointers": {
+       "rider": 1
+      },
+      "state": "take A-q (10)\ntotal = 11",
+      "note": "A gets q. Total pickup distance 11 instead of 23: same drivers, better global choice."
+     }
+    ]
+   },
+   "check": {
+    "q": "Which statements about matching are true?",
+    "options": [
+     "Ranking candidates by road ETA can pick a driver who is farther in straight-line distance",
+     "Shortest-edge-first is always optimal for total pickup time",
+     "Batching requests over a 2 s window adds up to 2 s of latency before a rider gets a match",
+     "With one rider and many drivers, batch matching and greedy pick the same driver",
+     "Batching removes the need to reserve a driver while the offer is pending"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "ETA follows roads, so a driver farther in a straight line can be quicker to arrive. True. Shortest-edge-first is a heuristic; the Hungarian algorithm is optimal, and counterexamples exist for greedy edges. False. A request waits for its window to close. True. With a single rider the only choice is that rider's best driver. True. The chosen driver can still decline or time out, and another batch must not pick them meanwhile, so the reservation is still needed. False."
+   }
+  },
+  {
+   "title": "Dispatch without double booking",
+   "body": "<p>Two riders' requests, handled by two matcher threads or two machines, can pick the same driver. Options:</p><ul><li><b>Global lock</b> on the driver table: correct but serializes the city. Rejected.</li><li><b>Compare-and-set on the driver's status at its owner:</b> <code>AVAILABLE -&gt; OFFERED(trip, expires_at)</code> succeeds for exactly one caller, because the owner serializes operations per driver (single-threaded per shard, like Redis). The loser takes its next candidate.</li><li>The offer is a <b>lease</b>: if the driver doesn't accept within about 10-15 s, it expires and the driver returns to AVAILABLE. No coordinator has to remember to undo it.</li></ul><p>On accept, the <b>trip service</b> writes the trip durably (hard state) with an idempotency key, so a retried accept does not create two trips. Only then does the driver become ON_TRIP.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "stateDiagram-v2\n  [*] --> Available: online + fresh ping\n  Available --> Offered: CAS by one matcher\n  Offered --> Available: decline / lease expires\n  Offered --> OnTrip: accept (trip written durably)\n  OnTrip --> Available: trip completed\n  Available --> Offline: no ping for 30 s\n  Offline --> Available: ping resumes"
+   },
+   "check": {
+    "q": "Matcher M1 and matcher M2 both pick driver d7 at the same moment. With CAS at d7's owner and a 15 s offer lease, what happens?",
+    "options": [
+     "Exactly one CAS succeeds; the other matcher moves to its next candidate",
+     "Both offers reach d7, who chooses one",
+     "If d7's phone dies after the offer, d7 stays OFFERED until an operator clears it",
+     "A retried accept for the same trip, carrying the same idempotency key, creates no second trip",
+     "A global distributed lock is needed so the two matchers do not race"
+    ],
+    "answer": [
+     0,
+     3
+    ],
+    "why": "The owner applies operations on d7 one at a time, so only the first AVAILABLE -> OFFERED transition succeeds. True. That is why only one offer reaches the driver. False. The lease expires and d7 returns to AVAILABLE (or OFFLINE when pings stop) without anyone stepping in. False. The trip service deduplicates on the idempotency key. True. Per-driver serialization at the owner already gives mutual exclusion; a global lock would serialize the whole city. False."
+   }
+  },
+  {
+   "title": "How real systems do it: Uber's DISCO, Ringpop, S2 and H3",
+   "body": "<p>From Uber's public talks and posts around 2015, with later changes noted:</p><ul><li><b>Pings:</b> driver apps sent location about every 4 seconds.</li><li><b>DISCO</b> (dispatch optimization) matched supply and demand. It used <b>S2 level-12 cells</b> as shard keys. A rider query computed the S2 covering of a circle around the pickup, contacted the shards owning those cells, and ranked candidates by <b>ETA</b>, not distance. It could also consider drivers about to finish a trip.</li><li><b>Ringpop</b> gave application-layer sharding: a consistent-hash ring embedded in each Node.js process, with membership spread by a <b>SWIM</b>-based gossip protocol (changes to speed convergence). Any node accepts a request and forwards it to the key's owner over <b>TChannel</b> (Uber's RPC). In CAP terms it is AP: during a partition two nodes may each believe they own a key.</li><li><b>Storage:</b> trips went to <b>Schemaless</b>, Uber's append-only, sharded layer on MySQL (it later evolved into Docstore). Redis and Riak held some dispatch state. Kafka carries the location and event streams.</li><li><b>H3</b> (2018, open source): a hexagonal grid Uber built for marketplace analytics such as surge pricing and supply/demand forecasting, where equal-distance neighbours make smoothing simple.</li></ul><p>Uber and Lyft have said publicly that they batch requests over short windows and solve them jointly, but the exact production algorithms and window lengths aren't public.</p>",
+   "check": {
+    "q": "Which statements match the public descriptions of Uber's dispatch stack?",
+    "options": [
+     "S2 cell ids served as shard keys for the supply and demand indexes",
+     "Ringpop used Raft so that every key had exactly one owner even during a partition",
+     "Candidates were ranked by road ETA, not by straight-line distance",
+     "Membership changes in Ringpop spread through SWIM-style gossip",
+     "H3 was built mainly to replace MySQL as the trip store"
+    ],
+    "answer": [
+     0,
+     2,
+     3
+    ],
+    "why": "DISCO sharded supply and demand by S2 cell id. True. Ringpop is gossip plus consistent hashing, an AP design: during a partition, ownership can briefly diverge. It has no Raft. False. Ranking was by ETA. True. SWIM-based gossip carried both failure detection and membership. True. H3 is a spatial index for analytics and marketplace features; trips lived in Schemaless/Docstore. False."
+   }
+  },
+  {
+   "title": "Hot spots and failures",
+   "body": "<p><b>Hot cells:</b> airports, stadiums after a game, New Year's Eve downtown. One cell's owner gets thousands of drivers and requests. Fixes: split hot cells to a finer level (S2 and H3 are hierarchical, so a parent cell can be served as several children), add replicas for reads, or shard by smaller cells in dense cities and larger ones elsewhere.</p><p><b>Owner node dies:</b> gossip marks it faulty and the ring moves its cells to the neighbours. The new owner starts empty, but within one ping interval (about 4 s) every driver in those cells has pinged again and the index is full. Matching in those cells degrades for seconds, and nothing is lost. This is the payoff of treating location as soft state.</p><p><b>Partition / split brain:</b> two nodes may both think they own a cell. Location is fine (both get pings). Dispatch is the risk: two owners could offer the same driver. The defence is at the hard-state layer: the trip service accepts at most one active trip per driver (a conditional write on <code>driver_id</code>), so the second accept fails and that rider is re-matched.</p><p><b>Region failure:</b> Uber has described designs where the phone keeps trip state so a backup data centre can resume a trip; mention this as an option, not as a specific current implementation.</p>",
+   "check": {
+    "q": "A ring node owning 300 cells crashes at 18:00:00. Which outcomes are expected with the design above?",
+    "options": [
+     "Those cells have an incomplete driver index for a few seconds, then it is full again",
+     "Every trip that started in those cells is lost",
+     "Neighbours on the ring take over the crashed node's cells once gossip marks it faulty",
+     "Drivers must log in again before they can be matched",
+     "A partition that briefly makes two owners can lead to two offers, but the trip store's one-active-trip-per-driver check stops a double booking"
+    ],
+    "answer": [
+     0,
+     2,
+     4
+    ],
+    "why": "Pings repopulate the index within about one interval. True. Trips are hard state in a durable store, not on the ring node. False. Consistent hashing moves the dead node's ranges to its successors. True. Drivers keep pinging; no new login is involved. False. The durable conditional write at the trip layer is the final guard. True."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements",
+   "prompt": "<p>Functional and non-functional requirements for ride hailing. Scope it to request, match, track; say what you leave out.</p>",
+   "hints": [
+    "Two clients: rider and driver. What does each send and receive?",
+    "Which latency matters most to the rider? Which data must never be lost?"
+   ],
+   "reference": "<p><b>Functional:</b> drivers go online and stream location; a rider requests a ride (pickup, drop-off, product), sees an ETA, gets matched to one driver who accepts or declines; both see each other's live location during pickup and trip; the trip completes with a fare.</p><p><b>Non-functional:</b> match within a few seconds (p99 under 5 s to an offer); location fresh within about 5 s; a driver never holds two trips at once; trips and payments durable; matching keeps working while a node or zone fails; global, but each city is mostly independent.</p><p><b>Out of scope:</b> pricing/surge model internals, payments processing, routing engine internals, fraud.</p>",
+   "rubric": [
+    "names both clients and their flows",
+    "match latency target",
+    "no double booking stated as an invariant",
+    "separates soft (location) and hard (trip) durability",
+    "notes city-level independence"
+   ]
+  },
+  {
+   "title": "Capacity estimate",
+   "prompt": "<p>Estimate location write rate, ingress bandwidth, in-memory index size and match request rate. Show the arithmetic.</p>",
+   "hints": [
+    "Assume 1 M concurrent drivers at peak and a ping every 4 s.",
+    "Trips: assume 20 M per day; peak is several times average."
+   ],
+   "reference": "<p><b>Pings:</b> 1 M / 4 s = <b>250 k writes/s</b>. At about 100 B each (id, lat, lon, heading, speed, ts) that is <b>25 MB/s</b> ingress, about 2 TB/day of history into Kafka/storage.</p><p><b>Index:</b> 1 M drivers x about 64 B ≈ <b>64 MB</b>. Tiny. The write rate, not the size, drives sharding: at roughly 20-50 k updates/s per node, use about 10-25 nodes plus headroom.</p><p><b>Matches:</b> 20 M trips/day / 86,400 ≈ 230/s average, about <b>1-2 k/s</b> peak, each fanning out to a few cells and an ETA call for about 10-20 candidates, so about <b>20-40 k ETA computations/s</b>.</p><p><b>Rider tracking:</b> riders on trip subscribe to a driver's location: fan-out of 1, pushed over a websocket.</p>",
+   "rubric": [
+    "250 k/s ping arithmetic",
+    "bandwidth from bytes per ping",
+    "index size small; write rate drives node count",
+    "match rate and ETA fan-out estimated"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the driver and rider APIs, the in-memory location record and the durable trip record. Which calls need idempotency keys?</p>",
+   "hints": [
+    "Pings are fire-and-forget; requests and accepts are not.",
+    "What prevents two active trips for one driver in the durable store?"
+   ],
+   "reference": "<pre>Driver: stream ping(lat, lon, heading, ts)  over a persistent connection (UDP/gRPC stream)\n        POST /offers/{id}/accept   (Idempotency-Key)\n        POST /offers/{id}/decline\nRider:  POST /rides {pickup, dropoff, product} (Idempotency-Key) -&gt; ride_id\n        GET  /rides/{id}        ; WS /rides/{id}/track</pre><p><b>Location (memory, per cell owner):</b> driver_id -&gt; {lat, lon, ts, cell, status, offer_lease_expiry}; cell -&gt; set(driver_id).</p><p><b>Trip (durable, sharded by trip_id; secondary by driver_id):</b> trip_id, rider_id, driver_id, state, pickup, dropoff, timestamps, fare. Constraint: at most one trip per driver in state ACCEPTED/ON_TRIP (a unique index on active driver, or a conditional write).</p><p>Rejected: HTTP POST per ping (connection overhead at 250 k/s).</p>",
+   "rubric": [
+    "pings on a stream, not per-request HTTP",
+    "idempotency keys on ride request and accept",
+    "location record includes ts and status",
+    "durable one-active-trip-per-driver constraint"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Draw the services and the path of one ride request from request to accept.</p>",
+   "hints": [
+    "Location gateway, geo index shards, matcher, ETA service, trip service, notification.",
+    "Which calls are synchronous?"
+   ],
+   "reference": "<p>Driver pings go to the <b>location gateway</b>, then to the <b>cell owner</b> (ring node) and asynchronously to Kafka. A rider request goes to the <b>ride service</b>, which writes a REQUESTED trip, then to the <b>matcher</b>: it queries the owners of the cells around the pickup for available drivers, calls the <b>ETA service</b> for the top 10-20, joins the request to the current batch window, assigns, does the CAS AVAILABLE -&gt; OFFERED at the owner, and pushes the offer to the driver over the open connection. On accept, the trip service does a conditional write to ACCEPTED, and the rider is notified and subscribed to the driver's location stream.</p><p>Synchronous: index query, ETA, CAS, trip write. Asynchronous: history, analytics, receipts.</p>",
+   "rubric": [
+    "ping path and request path drawn separately",
+    "matcher queries several cells and ranks by ETA",
+    "CAS reservation before offer",
+    "durable trip write on accept",
+    "async pipeline for history"
+   ]
+  },
+  {
+   "title": "Deep dive: geo-sharding and moving drivers",
+   "prompt": "<p>How are cells assigned to nodes, what happens when a driver crosses a cell boundary, how big should cells be, and how do you handle an airport hot spot?</p>",
+   "hints": [
+    "Smaller cells mean more shards per query; bigger cells mean hotter shards.",
+    "A boundary crossing touches two owners."
+   ],
+   "reference": "<p>Cells are mapped to nodes by consistent hashing (with virtual nodes) on cell id; membership by gossip (Ringpop) or a coordinator (ZooKeeper/etcd lease-based assignments, the alternative that gives single ownership at the cost of a CP dependency).</p><p><b>Cell size:</b> about 1-3 km² cells mean a 3 km search radius covers roughly 10-30 cells, which is acceptable fan-out; much smaller cells multiply RPCs, much larger cells create hot shards.</p><p><b>Boundary crossing:</b> the gateway sees the cell change and sends remove to the old owner and add to the new owner. If the remove is lost, the stale copy expires by TTL (30 s) and is also filtered by ts at query time.</p><p><b>Hot spots:</b> hierarchical cells let you split a hot parent into children on different nodes; queue-based airport dispatch (FIFO lots) is a product-level fix used in practice.</p>",
+   "rubric": [
+    "consistent hashing of cell ids with vnodes",
+    "gossip vs coordinator trade-off named",
+    "cell size vs fan-out reasoning with numbers",
+    "boundary crossing touches two owners and stale copies expire",
+    "hot spot splitting"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>Walk through: owner node crash, driver phone goes offline mid-offer, matcher crash after CAS, network partition between ring nodes, and Kafka backlog.</p>",
+   "hints": [
+    "Leases and TTLs undo work without a coordinator.",
+    "Where is the last line of defence against double booking?"
+   ],
+   "reference": "<ul><li><b>Owner crash:</b> gossip detects it and successors take its cells; the index refills from pings in about 4 s.</li><li><b>Phone offline mid-offer:</b> the offer lease expires (10-15 s); the driver goes to OFFLINE after 30 s without pings; the rider is re-matched automatically.</li><li><b>Matcher crash after CAS:</b> the driver sits in OFFERED until the lease expires; the ride service retries the request (idempotency key) with a new matcher.</li><li><b>Partition:</b> two nodes may own one cell; location still works; double offers are possible, and the trip store's conditional write allows only one accept.</li><li><b>Kafka backlog:</b> history and analytics lag; matching is unaffected because it never reads from Kafka.</li><li><b>Trip DB shard failover:</b> synchronous replica promotion; trips are the one place where you pay for durability.</li></ul>",
+   "rubric": [
+    "soft-state refill after owner crash",
+    "lease expiry for abandoned offers",
+    "idempotent retry after matcher crash",
+    "durable conditional write as final guard",
+    "matching path independent of analytics pipeline"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why can the location index skip replication and fsync while the trip store cannot?",
+   "rubric": [
+    "pings refresh every few seconds",
+    "loss costs only seconds of staleness",
+    "trips are not re-sent by clients",
+    "durability cost spent only where loss is permanent"
+   ],
+   "model": "<p>Every driver re-sends position every few seconds, so any lost location is repaired by the next ping: the data has a natural source of truth on the phones. A trip or fare is created once; if lost, nothing re-sends it. So you pay for replication and fsync only on hard state, and keep the 250 k/s path in memory.</p>"
+  },
+  {
+   "q": "What breaks if matching uses only straight-line distance?",
+   "rubric": [
+    "rivers, highways, one-way streets",
+    "longer pickups and cancellations",
+    "ETA service ranks a short list",
+    "geo index stays a cheap prefilter"
+   ],
+   "model": "<p>Road topology makes straight-line distance a poor proxy: a driver across a river or on the wrong side of a highway is far in time. Pickups get longer and riders cancel. Use the geo index as a cheap prefilter for 10-20 candidates and rank those by road ETA.</p>"
+  },
+  {
+   "q": "When would you not batch requests?",
+   "rubric": [
+    "low demand: nothing to optimise",
+    "latency budget",
+    "batch window adds wait",
+    "adaptive window"
+   ],
+   "model": "<p>In a quiet area at 4 am there is rarely more than one request per window, so batching only adds delay. Use an adaptive window: near zero when demand is sparse, a second or two when many requests compete for the same drivers.</p>"
+  },
+  {
+   "q": "Ringpop is AP. What does that cost, and how does the design contain it?",
+   "rubric": [
+    "split brain on ownership",
+    "duplicate state or duplicate offers",
+    "idempotency and conditional writes at durable layer",
+    "self-healing after gossip converges"
+   ],
+   "model": "<p>During a partition two nodes can each believe they own a key, so they may both serve a cell and both offer the same driver. The design keeps everything on the ring soft and puts the single invariant (one active trip per driver) behind a conditional write in a CP store. Once gossip converges, ownership is single again.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Build the core of a dispatch shard in planar metres: a cell-bucketed driver index with <code>updateLocation</code> (rejects out-of-order pings, moves drivers between cells), <code>nearest</code> (ring search outward from the rider's cell, skipping unavailable and stale drivers, sorted by (distance, id)), <code>dispatch</code> (reserves the driver so a second request cannot get it) and <code>batchMatch</code> (globally shortest edge first). The tests include the 23 vs 11 batch example from the lesson and a 50,000-driver comparison against brute force. Needs Java 17 or later.</p>",
+  "filename": "DispatchIndex.java",
+  "run": "java DispatchIndex.java",
+  "starter": "import java.util.*;\n\npublic class DispatchIndex {\n    static final double CELL = 500.0;\n    static final long STALE_MS = 30_000;\n\n    static final class Driver {\n        final String id; double x, y; long ts = Long.MIN_VALUE; long cell; boolean available = true;\n        Driver(String id) { this.id = id; }\n    }\n\n    final Map<String, Driver> drivers = new HashMap<>();\n    final Map<Long, Set<String>> cells = new HashMap<>();\n\n    static long cellOf(double x, double y) {\n        long cx = (long) Math.floor(x / CELL), cy = (long) Math.floor(y / CELL);\n        return (cx << 32) ^ (cy & 0xffffffffL);\n    }\n\n    // TODO: ignore (return false) updates with ts <= the last one seen.\n    // Move the driver between cell sets when its cell changes.\n    boolean updateLocation(String id, double x, double y, long tsMillis) {\n        return false;\n    }\n\n    void setAvailable(String id, boolean available) {\n        Driver d = drivers.get(id);\n        if (d != null) d.available = available;\n    }\n\n    // TODO: ring search outward from the query cell. Skip unavailable drivers and\n    // drivers whose last ping is older than STALE_MS. Sort by (distance, id).\n    List<String> nearest(double x, double y, int k, double maxDist, long now) {\n        return new ArrayList<>();\n    }\n\n    static int cmp(Object[] a, Object[] b) {\n        int c = Double.compare((double) a[0], (double) b[0]);\n        return c != 0 ? c : ((String) a[1]).compareTo((String) b[1]);\n    }\n\n    // TODO: nearest qualifying driver, reserved (made unavailable); null if none.\n    String dispatch(double x, double y, double maxDist, long now) {\n        return null;\n    }\n\n    // TODO: candidate edges (up to 5 nearest per rider), globally shortest edge\n    // first (ties: driver id, then rider index), each rider and driver used once.\n    String[] batchMatch(double[][] riders, double maxDist, long now) {\n        return new String[riders.length];\n    }\n\n    public static void main(String[] args) {\n        int failed = 0;\n        DispatchIndex e = new DispatchIndex();\n        failed += check(\"empty index\", e.nearest(0, 0, 3, 5000, 0).isEmpty() && e.dispatch(0, 0, 5000, 0) == null);\n\n        DispatchIndex g = new DispatchIndex();\n        g.updateLocation(\"a\", 100, 100, 1000);\n        g.updateLocation(\"b\", 900, 100, 1000);     // next cell east\n        g.updateLocation(\"c\", 3000, 3000, 1000);\n        failed += check(\"nearest order\", g.nearest(0, 0, 3, 10_000, 2000).equals(List.of(\"a\", \"b\", \"c\")));\n        failed += check(\"maxDist filter\", g.nearest(0, 0, 3, 1000, 2000).equals(List.of(\"a\", \"b\")));\n        failed += check(\"k limit\", g.nearest(0, 0, 1, 10_000, 2000).equals(List.of(\"a\")));\n\n        failed += check(\"out-of-order update rejected\", !g.updateLocation(\"a\", 5000, 5000, 900));\n        failed += check(\"duplicate ts rejected\", !g.updateLocation(\"a\", 5000, 5000, 1000));\n        failed += check(\"stale update did not move\", g.nearest(0, 0, 1, 10_000, 2000).equals(List.of(\"a\")));\n        g.updateLocation(\"a\", 4000, 4000, 1500);    // moves across many cells\n        failed += check(\"move updates cell index\", g.nearest(0, 0, 1, 10_000, 2000).equals(List.of(\"b\"))\n                && g.cells.values().stream().mapToInt(Set::size).sum() == 3);\n\n        failed += check(\"stale driver hidden\", g.nearest(0, 0, 3, 10_000, 1000 + STALE_MS + 1).equals(List.of(\"a\")));\n\n        g.updateLocation(\"t1\", 2000, 0, 1000);\n        g.updateLocation(\"t2\", 0, 2000, 1000);      // same distance as t1\n        failed += check(\"tie broken by id\", g.nearest(0, 0, 2, 2000, 2000).equals(List.of(\"b\", \"t1\")));\n\n        DispatchIndex dsp = new DispatchIndex();\n        dsp.updateLocation(\"d1\", 10, 0, 0);\n        dsp.updateLocation(\"d2\", 20, 0, 0);\n        String first = dsp.dispatch(0, 0, 1000, 1), second = dsp.dispatch(0, 0, 1000, 1), third = dsp.dispatch(0, 0, 1000, 1);\n        failed += check(\"no double dispatch\", \"d1\".equals(first) && \"d2\".equals(second) && third == null);\n        dsp.setAvailable(\"d1\", true);\n        failed += check(\"released driver reusable\", \"d1\".equals(dsp.dispatch(0, 0, 1000, 1)));\n\n        failed += check(\"negative coordinates\", negTest());\n\n        // Batch beats sequential greedy: riders A at 0 and B at 7, drivers at 6 and -10.\n        DispatchIndex seq = new DispatchIndex();\n        seq.updateLocation(\"p\", 6, 0, 0); seq.updateLocation(\"q\", -10, 0, 0);\n        String sa = seq.dispatch(0, 0, 100, 1), sb = seq.dispatch(7, 0, 100, 1);\n        DispatchIndex bat = new DispatchIndex();\n        bat.updateLocation(\"p\", 6, 0, 0); bat.updateLocation(\"q\", -10, 0, 0);\n        String[] m = bat.batchMatch(new double[][]{{0, 0}, {7, 0}}, 100, 1);\n        failed += check(\"sequential greedy total 23\", \"p\".equals(sa) && \"q\".equals(sb));\n        failed += check(\"batch total 11\", \"q\".equals(m[0]) && \"p\".equals(m[1]));\n        failed += check(\"batch more riders than drivers\", new DispatchIndex().batchMatch(new double[][]{{0, 0}}, 100, 1)[0] == null);\n\n        // Large: 50k drivers in a 20 km square, compare with brute force.\n        DispatchIndex big = new DispatchIndex();\n        Random r = new Random(7);\n        int n = 50_000;\n        double[][] pos = new double[n][];\n        for (int i = 0; i < n; i++) {\n            pos[i] = new double[]{r.nextDouble() * 20_000, r.nextDouble() * 20_000};\n            big.updateLocation(\"d\" + i, pos[i][0], pos[i][1], 1);\n        }\n        boolean ok = true;\n        for (int q = 0; q < 50 && ok; q++) {\n            double x = r.nextDouble() * 20_000, y = r.nextDouble() * 20_000, md = 200 + r.nextDouble() * 2000;\n            List<Object[]> want = new ArrayList<>();\n            for (int i = 0; i < n; i++) {\n                double d = Math.hypot(pos[i][0] - x, pos[i][1] - y);\n                if (d <= md) want.add(new Object[]{d, \"d\" + i});\n            }\n            want.sort(DispatchIndex::cmp);\n            List<String> w = new ArrayList<>();\n            for (int i = 0; i < Math.min(8, want.size()); i++) w.add((String) want.get(i)[1]);\n            ok = big.nearest(x, y, 8, md, 2).equals(w);\n        }\n        failed += check(\"large matches brute force\", ok);\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static boolean negTest() {\n        DispatchIndex n = new DispatchIndex();\n        n.updateLocation(\"w\", -10, -10, 5);\n        n.updateLocation(\"x\", 10, 10, 5);\n        return n.nearest(-1, -1, 2, 100, 5).equals(List.of(\"w\", \"x\"));\n    }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n}\n",
+  "solution": "import java.util.*;\n\npublic class DispatchIndex {\n    // City-scale planar coordinates in metres. Cells are square buckets of\n    // CELL metres, the same idea as an H3/S2 cell id used as a shard key.\n    static final double CELL = 500.0;\n    static final long STALE_MS = 30_000;   // no ping for 30 s: treat as offline\n\n    static final class Driver {\n        final String id; double x, y; long ts = Long.MIN_VALUE; long cell; boolean available = true;\n        Driver(String id) { this.id = id; }\n    }\n\n    final Map<String, Driver> drivers = new HashMap<>();\n    final Map<Long, Set<String>> cells = new HashMap<>();\n\n    static long cellOf(double x, double y) {\n        long cx = (long) Math.floor(x / CELL), cy = (long) Math.floor(y / CELL);\n        return (cx << 32) ^ (cy & 0xffffffffL);\n    }\n\n    // Returns false if the update is older than what we already hold (out-of-order\n    // delivery from a mobile network must not move a driver backwards).\n    boolean updateLocation(String id, double x, double y, long tsMillis) {\n        Driver d = drivers.computeIfAbsent(id, Driver::new);\n        if (tsMillis <= d.ts) return false;\n        long c = cellOf(x, y);\n        if (d.ts != Long.MIN_VALUE && c != d.cell) {\n            Set<String> s = cells.get(d.cell);\n            s.remove(id);\n            if (s.isEmpty()) cells.remove(d.cell);\n        }\n        if (d.ts == Long.MIN_VALUE || c != d.cell) cells.computeIfAbsent(c, k -> new HashSet<>()).add(id);\n        d.x = x; d.y = y; d.ts = tsMillis; d.cell = c;\n        return true;\n    }\n\n    void setAvailable(String id, boolean available) {\n        Driver d = drivers.get(id);\n        if (d != null) d.available = available;\n    }\n\n    // k nearest available, fresh drivers within maxDist, sorted by (distance, id).\n    // Expands rings of cells; stops when the ring's inner edge is beyond maxDist,\n    // or beyond the k-th best distance found so far.\n    List<String> nearest(double x, double y, int k, double maxDist, long now) {\n        List<String> out = new ArrayList<>();\n        if (k <= 0) return out;\n        long cx = (long) Math.floor(x / CELL), cy = (long) Math.floor(y / CELL);\n        List<Object[]> found = new ArrayList<>();\n        int maxRing = (int) Math.ceil(maxDist / CELL) + 1;\n        for (int ring = 0; ring <= maxRing; ring++) {\n            double innerEdge = (ring - 1) * CELL;   // any point in this ring is at least this far\n            if (ring > 0 && innerEdge > maxDist) break;\n            if (found.size() >= k) {\n                found.sort(DispatchIndex::cmp);\n                if (innerEdge > (double) found.get(k - 1)[0]) break;\n            }\n            for (long dx = -ring; dx <= ring; dx++) {\n                for (long dy = -ring; dy <= ring; dy++) {\n                    if (Math.max(Math.abs(dx), Math.abs(dy)) != ring) continue;\n                    long c = ((cx + dx) << 32) ^ ((cy + dy) & 0xffffffffL);\n                    Set<String> s = cells.get(c);\n                    if (s == null) continue;\n                    for (String id : s) {\n                        Driver d = drivers.get(id);\n                        if (!d.available || now - d.ts > STALE_MS) continue;\n                        double dist = Math.hypot(d.x - x, d.y - y);\n                        if (dist <= maxDist) found.add(new Object[]{dist, id});\n                    }\n                }\n            }\n        }\n        found.sort(DispatchIndex::cmp);\n        for (int i = 0; i < found.size() && out.size() < k; i++) out.add((String) found.get(i)[1]);\n        return out;\n    }\n\n    static int cmp(Object[] a, Object[] b) {\n        int c = Double.compare((double) a[0], (double) b[0]);\n        return c != 0 ? c : ((String) a[1]).compareTo((String) b[1]);\n    }\n\n    // Greedy single-rider dispatch: offer to the nearest driver and reserve it so\n    // a concurrent request cannot get the same driver. null if nobody qualifies.\n    String dispatch(double x, double y, double maxDist, long now) {\n        List<String> c = nearest(x, y, 1, maxDist, now);\n        if (c.isEmpty()) return null;\n        drivers.get(c.get(0)).available = false;\n        return c.get(0);\n    }\n\n    // Batch matching over a short window: collect candidate (rider, driver) edges,\n    // take globally shortest edges first. Result[i] = driver for rider i or null.\n    String[] batchMatch(double[][] riders, double maxDist, long now) {\n        String[] res = new String[riders.length];\n        List<Object[]> edges = new ArrayList<>();   // {dist, driverId, riderIdx}\n        for (int i = 0; i < riders.length; i++) {\n            for (String id : nearest(riders[i][0], riders[i][1], 5, maxDist, now)) {\n                Driver d = drivers.get(id);\n                edges.add(new Object[]{Math.hypot(d.x - riders[i][0], d.y - riders[i][1]), id, i});\n            }\n        }\n        edges.sort((a, b) -> {\n            int c = cmp(a, b);\n            return c != 0 ? c : Integer.compare((int) a[2], (int) b[2]);\n        });\n        Set<String> used = new HashSet<>();\n        for (Object[] e : edges) {\n            int r = (int) e[2];\n            String id = (String) e[1];\n            if (res[r] != null || used.contains(id)) continue;\n            res[r] = id;\n            used.add(id);\n            drivers.get(id).available = false;\n        }\n        return res;\n    }\n\n    public static void main(String[] args) {\n        int failed = 0;\n        DispatchIndex e = new DispatchIndex();\n        failed += check(\"empty index\", e.nearest(0, 0, 3, 5000, 0).isEmpty() && e.dispatch(0, 0, 5000, 0) == null);\n\n        DispatchIndex g = new DispatchIndex();\n        g.updateLocation(\"a\", 100, 100, 1000);\n        g.updateLocation(\"b\", 900, 100, 1000);     // next cell east\n        g.updateLocation(\"c\", 3000, 3000, 1000);\n        failed += check(\"nearest order\", g.nearest(0, 0, 3, 10_000, 2000).equals(List.of(\"a\", \"b\", \"c\")));\n        failed += check(\"maxDist filter\", g.nearest(0, 0, 3, 1000, 2000).equals(List.of(\"a\", \"b\")));\n        failed += check(\"k limit\", g.nearest(0, 0, 1, 10_000, 2000).equals(List.of(\"a\")));\n\n        failed += check(\"out-of-order update rejected\", !g.updateLocation(\"a\", 5000, 5000, 900));\n        failed += check(\"duplicate ts rejected\", !g.updateLocation(\"a\", 5000, 5000, 1000));\n        failed += check(\"stale update did not move\", g.nearest(0, 0, 1, 10_000, 2000).equals(List.of(\"a\")));\n        g.updateLocation(\"a\", 4000, 4000, 1500);    // moves across many cells\n        failed += check(\"move updates cell index\", g.nearest(0, 0, 1, 10_000, 2000).equals(List.of(\"b\"))\n                && g.cells.values().stream().mapToInt(Set::size).sum() == 3);\n\n        failed += check(\"stale driver hidden\", g.nearest(0, 0, 3, 10_000, 1000 + STALE_MS + 1).equals(List.of(\"a\")));\n\n        g.updateLocation(\"t1\", 2000, 0, 1000);\n        g.updateLocation(\"t2\", 0, 2000, 1000);      // same distance as t1\n        failed += check(\"tie broken by id\", g.nearest(0, 0, 2, 2000, 2000).equals(List.of(\"b\", \"t1\")));\n\n        DispatchIndex dsp = new DispatchIndex();\n        dsp.updateLocation(\"d1\", 10, 0, 0);\n        dsp.updateLocation(\"d2\", 20, 0, 0);\n        String first = dsp.dispatch(0, 0, 1000, 1), second = dsp.dispatch(0, 0, 1000, 1), third = dsp.dispatch(0, 0, 1000, 1);\n        failed += check(\"no double dispatch\", \"d1\".equals(first) && \"d2\".equals(second) && third == null);\n        dsp.setAvailable(\"d1\", true);\n        failed += check(\"released driver reusable\", \"d1\".equals(dsp.dispatch(0, 0, 1000, 1)));\n\n        failed += check(\"negative coordinates\", negTest());\n\n        // Batch beats sequential greedy: riders A at 0 and B at 7, drivers at 6 and -10.\n        DispatchIndex seq = new DispatchIndex();\n        seq.updateLocation(\"p\", 6, 0, 0); seq.updateLocation(\"q\", -10, 0, 0);\n        String sa = seq.dispatch(0, 0, 100, 1), sb = seq.dispatch(7, 0, 100, 1);\n        DispatchIndex bat = new DispatchIndex();\n        bat.updateLocation(\"p\", 6, 0, 0); bat.updateLocation(\"q\", -10, 0, 0);\n        String[] m = bat.batchMatch(new double[][]{{0, 0}, {7, 0}}, 100, 1);\n        failed += check(\"sequential greedy total 23\", \"p\".equals(sa) && \"q\".equals(sb));\n        failed += check(\"batch total 11\", \"q\".equals(m[0]) && \"p\".equals(m[1]));\n        failed += check(\"batch more riders than drivers\", new DispatchIndex().batchMatch(new double[][]{{0, 0}}, 100, 1)[0] == null);\n\n        // Large: 50k drivers in a 20 km square, compare with brute force.\n        DispatchIndex big = new DispatchIndex();\n        Random r = new Random(7);\n        int n = 50_000;\n        double[][] pos = new double[n][];\n        for (int i = 0; i < n; i++) {\n            pos[i] = new double[]{r.nextDouble() * 20_000, r.nextDouble() * 20_000};\n            big.updateLocation(\"d\" + i, pos[i][0], pos[i][1], 1);\n        }\n        boolean ok = true;\n        for (int q = 0; q < 50 && ok; q++) {\n            double x = r.nextDouble() * 20_000, y = r.nextDouble() * 20_000, md = 200 + r.nextDouble() * 2000;\n            List<Object[]> want = new ArrayList<>();\n            for (int i = 0; i < n; i++) {\n                double d = Math.hypot(pos[i][0] - x, pos[i][1] - y);\n                if (d <= md) want.add(new Object[]{d, \"d\" + i});\n            }\n            want.sort(DispatchIndex::cmp);\n            List<String> w = new ArrayList<>();\n            for (int i = 0; i < Math.min(8, want.size()); i++) w.add((String) want.get(i)[1]);\n            ok = big.nearest(x, y, 8, md, 2).equals(w);\n        }\n        failed += check(\"large matches brute force\", ok);\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    static boolean negTest() {\n        DispatchIndex n = new DispatchIndex();\n        n.updateLocation(\"w\", -10, -10, 5);\n        n.updateLocation(\"x\", 10, 10, 5);\n        return n.nearest(-1, -1, 2, 100, 5).equals(List.of(\"w\", \"x\"));\n    }\n\n    static int check(String name, boolean ok) {\n        System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n        return ok ? 0 : 1;\n    }\n}\n",
+  "rubric": [
+   "out-of-order and duplicate timestamps rejected",
+   "driver removed from old cell on move",
+   "ring search stops once the ring's inner edge exceeds the k-th distance or maxDist",
+   "stale (> 30 s) and unavailable drivers skipped",
+   "dispatch reserves the driver",
+   "batch takes globally shortest edges with deterministic ties"
+  ]
+ },
+ "test": [
+  {
+   "q": "1.2 M drivers ping every 4 s. Roughly how many location writes per second?",
+   "options": [
+    "30 k",
+    "300 k",
+    "3 M",
+    "4.8 M"
+   ],
+   "answer": 1,
+   "why": "1.2 M / 4 = 300 k writes/s."
+  },
+  {
+   "q": "Why is driver location called soft state?",
+   "options": [
+    "It is regenerated by the next ping, so losing it costs only seconds",
+    "It is stored in a soft-deleted table",
+    "It is eventually consistent across regions",
+    "It is compressed in memory"
+   ],
+   "answer": 0,
+   "why": "Phones re-send position every few seconds, which rebuilds any lost entry."
+  },
+  {
+   "q": "In ring search, after finding k candidates, when can you stop expanding rings?",
+   "options": [
+    "Immediately after finding k",
+    "Only after scanning the whole city",
+    "After exactly 3 rings",
+    "When the next ring's closest possible point is farther than the k-th candidate"
+   ],
+   "answer": 3,
+   "why": "A closer driver could still sit in the next ring until that ring's inner edge is beyond the k-th best distance."
+  },
+  {
+   "q": "Riders A at 0 and B at 7; drivers q at -10 and p at 6. What total pickup distance does shortest-edge-first batching give?",
+   "options": [
+    "23",
+    "17",
+    "11",
+    "7"
+   ],
+   "answer": 2,
+   "why": "Edges sorted: B-p 1, A-p 6, A-q 10, B-q 17. Take B-p, skip A-p, take A-q: 1 + 10 = 11."
+  },
+  {
+   "q": "What prevents two matchers from offering the same driver at once?",
+   "options": [
+    "A global ZooKeeper lock per city",
+    "Compare-and-set AVAILABLE -> OFFERED at the driver's owner, which serializes per driver",
+    "Clients retry until only one succeeds",
+    "Matchers sleep a random time"
+   ],
+   "answer": 1,
+   "why": "The owner applies operations on one driver one at a time, so exactly one transition from AVAILABLE succeeds."
+  },
+  {
+   "q": "A driver's phone dies right after receiving an offer. What returns the driver and rider to a sane state?",
+   "options": [
+    "The offer lease expires and the rider is re-matched; the driver goes offline after missed pings",
+    "An operator",
+    "The driver's next login",
+    "Nothing; the trip stays pending forever"
+   ],
+   "answer": 0,
+   "why": "Leases and staleness TTLs undo the reservation without any coordinator."
+  },
+  {
+   "q": "Which statements about Uber's public dispatch design are true?",
+   "options": [
+    "Supply was sharded by S2 cell id",
+    "Ringpop used SWIM-based gossip for membership",
+    "Candidates were ranked by ETA",
+    "Ringpop guaranteed a single owner per key during partitions"
+   ],
+   "answer": [
+    0,
+    1,
+    2
+   ],
+   "why": "S2 cell ids were shard keys, gossip was SWIM-based, ranking used ETA. Ringpop is AP, so a single owner is not guaranteed during a partition."
+  },
+  {
+   "q": "Why do cells that are too small hurt the matcher?",
+   "options": [
+    "They make each shard hotter",
+    "They prevent consistent hashing",
+    "They make geohash collisions likelier",
+    "A pickup radius then covers many more cells, so each query fans out to more owners"
+   ],
+   "answer": 3,
+   "why": "More cells per radius means more RPCs per query and higher tail latency; too large cells instead create hot shards."
+  },
+  {
+   "q": "Where should the final guard against double booking live?",
+   "options": [
+    "In the driver app",
+    "In the in-memory ring node",
+    "In the durable trip store, as a conditional write allowing one active trip per driver",
+    "In the load balancer"
+   ],
+   "answer": 2,
+   "why": "The ring is AP and soft; the invariant must be enforced where state is durable and writes are conditional."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Driver ping rate Uber described publicly?",
+   "a": "<p>About every 4 seconds.</p>"
+  },
+  {
+   "q": "Shard key for the supply index in Uber's DISCO?",
+   "a": "<p>S2 cell id (level 12).</p>"
+  },
+  {
+   "q": "What is Ringpop?",
+   "a": "<p>An embedded consistent-hash ring with SWIM-based gossip membership; requests forwarded to the owner over TChannel. AP.</p>"
+  },
+  {
+   "q": "Rule for out-of-order pings?",
+   "a": "<p>Keep the highest timestamp per driver; drop older pings.</p>"
+  },
+  {
+   "q": "Why rank by ETA, not distance?",
+   "a": "<p>Roads, rivers and one-way streets make straight-line distance a poor proxy for pickup time.</p>"
+  },
+  {
+   "q": "How is an abandoned offer undone?",
+   "a": "<p>A lease on OFFERED expires, returning the driver to AVAILABLE.</p>"
+  },
+  {
+   "q": "Cost of batch matching?",
+   "a": "<p>Up to one window of extra latency per request; gains in total pickup time when demand competes.</p>"
+  },
+  {
+   "q": "What rebuilds the index after a node crash?",
+   "a": "<p>The next round of pings, within about one ping interval.</p>"
+  }
+ ]
+}

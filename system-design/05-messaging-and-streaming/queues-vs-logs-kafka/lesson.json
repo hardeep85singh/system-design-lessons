@@ -1,0 +1,541 @@
+{
+ "id": "sd-queues-vs-logs-kafka-v1",
+ "title": "Queues vs logs: how Kafka really works",
+ "kind": "system-design",
+ "level": "medium",
+ "category": "05-messaging-and-streaming",
+ "minutes": 70,
+ "learner": "cloud engineer strong in distributed storage and file systems, codes Java, preparing for L5/SD3 and wanting Kafka internals (partitions, consumer groups, offsets, ISR/HW, acks, retention, compaction) not just vocabulary",
+ "why": "<p>Two services need to talk without waiting on each other. A message broker sits between them, but brokers come in two very different shapes. A <b>queue</b> hands each message to one worker and forgets it once acked. A <b>log</b> keeps every message in order and lets each reader remember its own position. Pick the wrong one and you either cannot replay yesterday's events after a bug, or you fight the broker to get per-message retries and work stealing. Interviewers use this topic to see whether you know what the broker actually guarantees: ordering scope, durability on ack, and what happens to a message when a consumer dies mid-processing.</p>",
+ "analogy": "<p>A <b>queue</b> is a deli counter: each ticket is served by one clerk and then thrown away. A <b>log</b> is an append-only file that many programs tail, each with its own file offset (its own <code>lseek</code> position): readers do not disturb each other and can seek back to re-read. Where it breaks: a real file lives on one disk and has one total order, while a Kafka topic is split into partitions on different brokers, so order exists only inside a partition. And unlike a file you keep forever, the log deletes old segments on a timer whether or not a slow reader has reached them.</p>",
+ "steps": [
+  {
+   "title": "Two shapes: destructive queue vs replayable log",
+   "body": "<p><b>Queue</b> (RabbitMQ classic queues, Amazon SQS): the broker tracks state <i>per message</i>. A consumer receives a message, the broker hides or locks it, the consumer acks, the broker deletes it. If the consumer dies, the message becomes visible again (SQS visibility timeout, RabbitMQ redelivery on channel close). Many consumers compete for messages from the same queue, so you scale by adding workers, but there is no global order across workers.</p><p><b>Log</b> (Kafka, Pulsar topics, Kinesis, RabbitMQ Streams): the broker appends records and assigns each a sequential <b>offset</b>. It does not track which records were processed. Each reader keeps <i>one number per partition</i>: the next offset to read. Reading is non-destructive, so ten independent applications can read the same data, and any of them can rewind.</p><table><tr><th></th><th>Queue</th><th>Log</th></tr><tr><td>Broker state</td><td>per message (in flight, acked)</td><td>per reader per partition (one offset)</td></tr><tr><td>After ack</td><td>message deleted</td><td>record stays until retention</td></tr><tr><td>Replay</td><td>no</td><td>yes, seek to an offset or a timestamp</td></tr><tr><td>Fan-out</td><td>copy into one queue per subscriber</td><td>free: another consumer group</td></tr><tr><td>Retry one bad message</td><td>easy (nack, DLQ)</td><td>hard: one offset blocks the partition</td></tr></table>",
+   "check": {
+    "q": "A payments team needs: (1) the fraud service, the ledger and the analytics warehouse all read every payment event; (2) after a bug in the ledger, it re-processes the last 6 hours. Which statements are true?",
+    "options": [
+     "A log fits: three consumer groups read the same records, and the ledger group seeks back by timestamp",
+     "A single classic queue fits: three consumers attached to it each see every message",
+     "With queues you would need one queue per subscriber, fed by an exchange or SNS-style fan-out, and you still could not replay acked messages",
+     "A log needs three copies of the data on disk to serve three consumer groups",
+     "In a log the broker keeps a per-message delivered flag for each consumer group"
+    ],
+    "answer": [
+     0,
+     2
+    ],
+    "why": "Consumer groups read independently and seeking by timestamp is built in, so a log fits both needs. Consumers on one classic queue compete: each message goes to only one of them, so the second option is wrong. Fan-out with queues means one queue per subscriber, and acked messages are gone, so replay is not possible. A log stores the data once; each group only adds one committed offset per partition, not a copy, and there is no per-message flag."
+   }
+  },
+  {
+   "title": "Partitions: the unit of order, parallelism and placement",
+   "body": "<p>One log on one broker caps throughput at one disk and one leader. Kafka splits a topic into <b>partitions</b>. Each partition is an independent ordered log with its own offsets, its own leader broker and its own followers. The producer picks the partition: with a key, it is <code>hash(key) mod numPartitions</code> (Kafka's default partitioner uses murmur2); without a key, the client spreads records, and since Kafka 2.4 it fills a batch for one partition before moving on (the sticky partitioner) to get bigger batches.</p><p>Consequences you must say out loud in an interview:</p><ul><li>Order is guaranteed <b>only within a partition</b>. Choose the key so that records that must stay ordered (all events for one order id) share it.</li><li>Adding partitions changes <code>hash mod N</code>, so existing keys move to new partitions. Order for a key is broken across the change. Over-provision partitions up front.</li><li>A hot key cannot be spread: all its records go to one partition, one leader, one consumer.</li></ul>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart LR\n P[\"producer: key=order-17\"] --> H[\"murmur2(key) mod 3\"]\n H --> P1[\"partition 1 (leader on broker B)\"]\n subgraph T[\"topic orders\"]\n  P0[\"partition 0: offsets 0..812\"]\n  P1\n  P2[\"partition 2: offsets 0..790\"]\n end\n P0 --> C1[\"consumer A1\"]\n P1 --> C2[\"consumer A2\"]\n P2 --> C2\n"
+   },
+   "check": {
+    "q": "A topic has 6 partitions keyed by user_id. You raise it to 12 partitions while producers keep running. Which statement is true?",
+    "options": [
+     "Each user's events stay in the same partition, because Kafka rehashes old records into the new partitions",
+     "Many users' new events land in a different partition from their old ones, so a consumer can briefly see a user's new events before older ones still queued in the old partition",
+     "Global order across all users improves, because more partitions means more ordering domains",
+     "Nothing changes for keyed records; only records without keys use the new partitions"
+    ],
+    "answer": [
+     1
+    ],
+    "why": "The partition is hash mod N, so changing N moves about half the keys. Old records are never moved, so a user's history is now split across two partitions, read at different speeds. Kafka does not rehash existing data. There is no global order at any partition count; more partitions means more separate orders, not a better one. Keyed records are affected the most, not the least."
+   }
+  },
+  {
+   "title": "Consumer groups and offsets: who reads what, and from where",
+   "body": "<p>A <b>consumer group</b> is one logical application. Kafka assigns each partition to exactly one member of the group, so within a group partitions are the unit of parallelism: with 12 partitions, a 13th consumer sits idle. Different groups are independent.</p><p>Each group periodically <b>commits</b> its position per partition: the offset of the <i>next</i> record to read. Commits are written to an internal compacted topic, <code>__consumer_offsets</code>. On restart or rebalance, the new owner resumes from the committed offset.</p><p>Where you commit decides the delivery guarantee:</p><ul><li>Commit <b>before</b> processing: a crash after the commit skips records, giving <b>at-most-once</b>.</li><li>Commit <b>after</b> processing: a crash before the commit replays records, giving <b>at-least-once</b>. The consumer must be idempotent (upsert by event id, or dedupe table).</li><li><b>Exactly-once</b> inside Kafka (read, process, write to Kafka) uses transactions that write the output and the offset commit atomically. Side effects outside Kafka still need idempotency.</li></ul><p>Step through one partition below. Three positions matter: the consumer's committed offset, the high watermark (HW, last committed-to-replicas offset + 1, the most a consumer may read) and the log end offset (LEO, next offset the leader will assign).</p>",
+   "diagram": {
+    "type": "trace",
+    "frames": [
+     {
+      "cells": [
+       "o:A",
+       "o:B",
+       "o:C",
+       "o:D",
+       "o:E",
+       "o:F",
+       "o:G",
+       "o:H"
+      ],
+      "hot": [
+       3
+      ],
+      "pointers": {
+       "next": 3,
+       "HW": 6
+      },
+      "state": "committed offset = 3\nHW = 6, LEO = 8",
+      "note": "The group has processed and committed offsets 0..2. Offsets 6 and 7 are on the leader but not yet on all in-sync followers, so no consumer may read them."
+     },
+     {
+      "cells": [
+       "o:A",
+       "o:B",
+       "o:C",
+       "o:D",
+       "o:E",
+       "o:F",
+       "o:G",
+       "o:H"
+      ],
+      "hot": [
+       3,
+       4,
+       5
+      ],
+      "pointers": {
+       "next": 3,
+       "HW": 6
+      },
+      "state": "fetch(3) returns offsets 3,4,5\ncommitted offset still 3",
+      "note": "The fetch stops at HW. The consumer processes D, E and F but has not committed yet."
+     },
+     {
+      "cells": [
+       "o:A",
+       "o:B",
+       "o:C",
+       "o:D",
+       "o:E",
+       "o:F",
+       "o:G",
+       "o:H"
+      ],
+      "hot": [
+       3,
+       4,
+       5
+      ],
+      "pointers": {
+       "next": 3,
+       "HW": 6
+      },
+      "state": "consumer crashes before commit\nrebalance: partition moves to another member",
+      "note": "The new owner reads the committed offset 3 and re-processes D, E and F. That is at-least-once: duplicates, no loss."
+     },
+     {
+      "cells": [
+       "o:A",
+       "o:B",
+       "o:C",
+       "o:D",
+       "o:E",
+       "o:F",
+       "o:G",
+       "o:H"
+      ],
+      "hot": [
+       6,
+       7
+      ],
+      "pointers": {
+       "next": 6
+      },
+      "state": "commit(6) after processing\nfollowers fetched up to 8, HW = 8 = LEO",
+      "note": "After the commit, the next read starts at 6. The followers caught up, so HW moved to 8 and G and H are now readable."
+     }
+    ]
+   },
+   "check": {
+    "q": "A consumer reads a batch, writes each record to Postgres, then commits. It crashes after writing 400 of 500 records. Which statements are true?",
+    "options": [
+     "After restart, some of the 400 rows are written again",
+     "Using INSERT ... ON CONFLICT (event_id) DO NOTHING makes the replay harmless",
+     "Committing before the batch instead would make this exactly-once",
+     "Kafka transactions alone make the Postgres writes exactly-once",
+     "Writing the consumed offset into the same Postgres transaction as the rows, and seeking to it on startup, avoids the duplicates"
+    ],
+    "answer": [
+     0,
+     1,
+     4
+    ],
+    "why": "Nothing was committed, so the batch replays from its start and the 400 rows are written again. An idempotent upsert keyed on event id absorbs that. Committing first turns it into at-most-once: the 100 unwritten records would be lost. Kafka transactions cover only writes to Kafka and offset commits, not an external database. Storing the offset atomically with the rows in Postgres is the classic way to get effectively-once into an external store."
+   }
+  },
+  {
+   "title": "Replication: ISR, high watermark and acks",
+   "body": "<p>Each partition has a <b>leader</b> and followers (replication factor, often 3). Followers <i>pull</i> from the leader like consumers. The leader keeps the <b>ISR</b> (in-sync replicas): followers that have caught up within <code>replica.lag.time.max.ms</code> (30 s by default in recent versions). A follower that falls behind is dropped from the ISR, so one slow disk cannot stall every write.</p><p>The leader sets the <b>high watermark</b> to the smallest LEO among ISR members. Records below HW are on every in-sync replica, so they survive the loss of the leader, and only they are visible to consumers.</p><p>The producer chooses when the broker answers:</p><ul><li><code>acks=0</code>: do not wait. Fastest, can lose data silently.</li><li><code>acks=1</code>: the leader wrote it to its log (page cache, not necessarily disk). Lost if the leader dies before followers copy it.</li><li><code>acks=all</code> (default since Kafka 3.0, together with the idempotent producer): reply once every ISR member has it, that is when HW passes the record.</li></ul><p><code>acks=all</code> alone is not enough: if the ISR has shrunk to just the leader, \"all\" means one copy. <code>min.insync.replicas=2</code> makes the broker refuse <code>acks=all</code> writes when the ISR is smaller than 2. The usual durable setup is RF=3, min.insync.replicas=2, acks=all: it tolerates one broker down without blocking writes and never acks a single copy.</p><p>Note: Kafka does not fsync each write by default. Durability comes from copies on several machines, not from <code>fsync</code>. That is a deliberate trade: a disk flush per write would cap throughput, and a correlated power loss across racks is treated as rarer.</p>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "sequenceDiagram\n participant P as Producer (acks=all)\n participant L as Leader b1\n participant F2 as Follower b2 (ISR)\n participant F3 as Follower b3 (ISR)\n P->>L: produce offset 42\n L->>L: append, LEO=43\n F2->>L: fetch(from=42)\n L-->>F2: record 42\n F3->>L: fetch(from=42)\n L-->>F3: record 42\n F2->>L: fetch(from=43) means b2 holds 42\n F3->>L: fetch(from=43) means b3 holds 42\n L->>L: HW = min(43,43,43) = 43\n L-->>P: ack offset 42\n"
+   },
+   "check": {
+    "q": "RF=3, min.insync.replicas=2, acks=all. Broker b3 has a failing disk and lags by minutes. Which statements are true?",
+    "options": [
+     "b3 is removed from the ISR after replica.lag.time.max.ms, and writes keep being acked with two copies",
+     "Writes block until b3 recovers, because acks=all waits for all three replicas",
+     "If b2 also fails, the leader refuses new acks=all writes rather than acknowledging data held by one broker",
+     "Consumers may read records that only the leader has, as long as the producer used acks=1",
+     "With unclean.leader.election.enable=false, a replica outside the ISR is not elected leader, trading availability for no loss of acked data"
+    ],
+    "answer": [
+     0,
+     2,
+     4
+    ],
+    "why": "acks=all waits for the current ISR, not every assigned replica; dropping b3 from the ISR keeps writes flowing with two copies. With b2 also gone the ISR is 1, below min.insync.replicas, so the broker returns NotEnoughReplicas. Consumers only see records below HW regardless of the producer's acks setting. Unclean election is off by default: an out-of-sync replica could be missing acked records, so Kafka prefers being unavailable."
+   }
+  },
+  {
+   "title": "Retention and compaction: the log is not forever",
+   "body": "<p>A partition is stored as a sequence of <b>segment files</b> (1 GB by default). Only the newest segment, the active one, is written to. Retention never edits a file: it deletes whole closed segments.</p><ul><li><b>Delete policy</b>: drop segments older than <code>retention.ms</code> (7 days by default) or beyond <code>retention.bytes</code>. A consumer that falls further behind than retention loses data; its offset is now out of range and <code>auto.offset.reset</code> decides whether it jumps to the earliest or latest record.</li><li><b>Compact policy</b>: a background cleaner rewrites closed segments keeping only the <b>latest record per key</b>. Offsets are kept, so the log gets holes. A record with a null value is a <b>tombstone</b>: it deletes the key, and is itself removed after <code>delete.retention.ms</code> so that slow readers still see the delete.</li></ul><p>Compaction turns a topic into a replayable table snapshot: replay the compacted topic and you rebuild the latest state per key. Kafka uses it for <code>__consumer_offsets</code>, Kafka Streams state-store changelogs and Kafka Connect configs. Both policies can be combined (<code>compact,delete</code>).</p>",
+   "check": {
+    "q": "A compacted topic holds: offset 0 k1=a, 1 k2=b, 2 k1=c, 3 k2=null, 4 k3=d. The cleaner has run on all of it, but delete.retention.ms has not yet passed. Which statements are true?",
+    "options": [
+     "Offsets 2, 3 and 4 remain, with their original offset numbers",
+     "The remaining records are renumbered 0, 1, 2",
+     "A new consumer replaying from the start ends with k1=c and k3=d, and learns k2 was deleted",
+     "Offset 1 (k2=b) remains, because a tombstone only deletes values written after it",
+     "After delete.retention.ms the tombstone at offset 3 can also be removed"
+    ],
+    "answer": [
+     0,
+     2,
+     4
+    ],
+    "why": "Compaction keeps the newest record per key: k1 at 2, k2 at 3 (the tombstone) and k3 at 4, with offsets unchanged, so the log has holes rather than being renumbered. Replaying gives k1=c, k3=d and a delete for k2. The tombstone supersedes the older k2=b, which is removed. Tombstones are kept only for delete.retention.ms, then the cleaner drops them too."
+   }
+  },
+  {
+   "title": "How real systems do it: Kafka internals and the queue-on-a-log trend",
+   "body": "<ul><li><b>Storage</b>: each segment has a <code>.log</code> file plus a sparse <code>.index</code> (offset to file position, one entry every few KB) and a <code>.timeindex</code> (timestamp to offset). A fetch for offset N binary-searches the segment list, then the sparse index, then scans a few KB. This is why seeking by offset or time is cheap.</li><li><b>Sequential I/O and page cache</b>: appends are sequential, and reads of recent data are served from the OS page cache. Kafka deliberately does not keep its own large heap cache. Plaintext fetches use <code>sendfile</code> (zero-copy from page cache to socket); TLS breaks zero-copy because data must be encrypted in user space.</li><li><b>Leader epochs</b> (KIP-101): early Kafka truncated followers to the high watermark after a leader change, which could lose or diverge data in a double failure. Each leader now has an epoch number, and a follower asks the new leader where that epoch ended and truncates there. Same idea as Raft's term in log matching.</li><li><b>Idempotent producer</b>: each producer gets a producer id, and each batch carries a per-partition sequence number. The broker rejects duplicates and gaps, so a retried send does not write twice. Transactions build on this to commit writes to several partitions plus consumer offsets atomically.</li><li><b>Metadata</b>: Kafka 4.0 removed ZooKeeper; cluster metadata (topics, ISR, leaders) lives in KRaft, a Raft-replicated metadata log among controller nodes. Kafka 4.0 also made the broker-driven consumer rebalance protocol (KIP-848) generally available, avoiding stop-the-world rebalances.</li><li><b>Queues on a log</b>: KIP-932 share groups let many consumers share one partition with per-record acknowledgement, delivery counts and redelivery, which is queue semantics over Kafka's storage. The Kafka 4.2 release (Feb 2026) announced them as production-ready. Pulsar did this from the start: its \"shared\" subscription is a queue and \"exclusive/failover\" is a log, over BookKeeper storage.</li><li><b>Contrast</b>: SQS keeps per-message state and hides an in-flight message for the visibility timeout. RabbitMQ classic queues push to consumers with a prefetch window and delete on ack.</li></ul>",
+   "diagram": {
+    "type": "mermaid",
+    "code": "flowchart TB\n subgraph D[\"partition orders-1 on disk\"]\n  S1[\"00000000000000000000.log (closed)\"]\n  I1[\"00000000000000000000.index / .timeindex\"]\n  S2[\"00000000000000812345.log (active, appends here)\"]\n  I2[\"00000000000000812345.index / .timeindex\"]\n end\n F[\"fetch(offset=900000)\"] --> B[\"binary search segment base offsets\"] --> I2 --> SC[\"scan a few KB from the indexed position\"] --> S2\n S2 -.-> PC[\"OS page cache\"] -.->|sendfile| N[\"socket\"]\n"
+   },
+   "check": {
+    "q": "Which statements about Kafka internals are true?",
+    "options": [
+     "The offset index stores one entry per record so that any offset is found in one lookup",
+     "The idempotent producer lets the broker discard a retried batch it already appended, using producer id plus per-partition sequence numbers",
+     "Leader epochs let a follower find exactly where its log diverges from the new leader, instead of trusting the high watermark",
+     "Enabling TLS keeps sendfile zero-copy because encryption happens in the NIC",
+     "Kafka 4.x stores cluster metadata in ZooKeeper but consumer offsets in KRaft"
+    ],
+    "answer": [
+     1,
+     2
+    ],
+    "why": "The index is sparse (one entry every few KB) to stay small enough for memory; a fetch scans a little after the lookup. Producer id plus sequence number is exactly how duplicates are detected. Leader epochs replaced HW-based truncation, which could lose data across two quick leader changes. Standard Kafka TLS encrypts in user space in the JVM, which defeats sendfile. Kafka 4.0 removed ZooKeeper entirely; metadata is in KRaft and offsets stay in __consumer_offsets."
+   }
+  }
+ ],
+ "build": [
+  {
+   "title": "Requirements: an order-events backbone",
+   "prompt": "<p>You are asked to design the event backbone for an e-commerce company: the order service publishes order events (created, paid, shipped, cancelled), and fraud, billing, email and the analytics warehouse consume them. List the functional and non-functional requirements you would pin down, and the questions you would ask before choosing a queue or a log.</p>",
+   "hints": [
+    "Who reads each event: one worker or every subscriber?",
+    "Does anyone need to replay history? Per-entity ordering? What loss is acceptable?"
+   ],
+   "reference": "<p><b>Functional</b>: publish an event once; several independent subscribers each receive every event; per-order ordering (paid never before created); replay from a time for recovery and new consumers; dead-letter handling for poison events.</p><p><b>Non-functional</b>: no loss of acknowledged events; at-least-once delivery with idempotent consumers; p99 publish latency under ~50 ms; peak 50k events/s; 7-day retention; tolerate one broker or one AZ down.</p><p><b>Questions</b>: Is global order needed or only per order? (Per order, so keys work.) How long must replay reach back? Can consumers be idempotent? Do any consumers need per-message retry with backoff (a queue-like need)?</p><p><b>Decision</b>: a log (Kafka), because of fan-out to four readers and replay. A queue was rejected: fan-out needs one queue per subscriber and acked messages cannot be replayed.</p>",
+   "rubric": [
+    "identifies fan-out to multiple independent consumers",
+    "asks whether ordering is global or per key",
+    "states a replay or retention requirement",
+    "states the delivery guarantee and that consumers must be idempotent",
+    "justifies log over queue with the rejected alternative"
+   ]
+  },
+  {
+   "title": "Capacity estimate",
+   "prompt": "<p>Assume 50k events/s at peak, 1 KB average, replication factor 3, 7-day retention, and four consumer groups. Estimate ingress, disk write rate, storage, egress and a partition count. Assume one consumer instance can process 2,000 events/s (bounded by its database). Show the arithmetic.</p>",
+   "hints": [
+    "Storage = rate x seconds x RF.",
+    "Partitions >= peak rate / per-consumer rate, then add headroom because you cannot cheaply add partitions to keyed topics later."
+   ],
+   "reference": "<p><b>Ingress</b>: 50,000 x 1 KB = 50 MB/s.</p><p><b>Disk writes cluster-wide</b>: 50 MB/s x RF 3 = 150 MB/s (plus replication traffic of 100 MB/s between brokers).</p><p><b>Storage</b>: 50 MB/s x 86,400 s = 4.32 TB/day; x 7 = 30.2 TB; x 3 = about 91 TB, plus ~20% headroom, roughly 110 TB. With 12 brokers that is about 9 TB each.</p><p><b>Egress</b>: 4 groups x 50 MB/s = 200 MB/s, mostly from page cache if consumers keep up.</p><p><b>Partitions</b>: slowest consumer does 2,000/s, so 50,000 / 2,000 = 25 partitions to keep up at peak. Pick 48 or 64 for growth and catch-up speed, because adding partitions later remaps keys. Fewer than a few thousand partitions per broker keeps leader election and open-file counts reasonable.</p>",
+   "rubric": [
+    "computes ingress as 50 MB/s",
+    "multiplies storage by retention and replication factor to about 90 TB",
+    "derives partition count from per-consumer throughput",
+    "adds headroom and explains why partitions are hard to add later",
+    "mentions egress multiplies by consumer groups"
+   ]
+  },
+  {
+   "title": "API and data model",
+   "prompt": "<p>Define the topic layout, the record schema, the partition key and the producer and consumer APIs. Say what goes in the key, the value and the headers.</p>",
+   "hints": [
+    "Ordering needs a key. Which id must stay ordered?",
+    "Consumers need a way to dedupe; what field gives them that?"
+   ],
+   "reference": "<p><b>Topic</b> <code>orders.events.v1</code>, 64 partitions, RF 3, <code>cleanup.policy=delete</code>, <code>retention.ms</code> = 7 days, <code>min.insync.replicas=2</code>. A separate compacted topic <code>orders.state.v1</code> keyed by order id holds the latest order snapshot for bootstrapping new services.</p><p><b>Record</b>: key = <code>order_id</code> (keeps one order's events in one partition, so ordered); value = Avro/Protobuf <code>{event_id (UUID), type, order_id, amount, occurred_at, schema_version}</code>; headers = trace id, producer service. A schema registry enforces backward-compatible changes.</p><p><b>Producer API</b>: <code>publish(topic, key, value) -&gt; (partition, offset)</code> with acks=all and idempotence on. <b>Consumer API</b>: <code>poll() -&gt; records</code>, <code>commit(partition, offset)</code>, <code>seek(partition, offset | timestamp)</code>.</p><p>Rejected: keying by customer id. It would keep a customer's orders ordered, which nobody needs, and creates hot partitions for large business customers.</p>",
+   "rubric": [
+    "keys by the entity whose events must stay ordered",
+    "includes a unique event id for idempotent consumers",
+    "states topic config: partitions, RF, min.insync.replicas, retention",
+    "mentions schema evolution",
+    "names a rejected key choice and why"
+   ]
+  },
+  {
+   "title": "High-level design",
+   "prompt": "<p>Draw the path from the order service to each consumer. Include the outbox problem: how does the order service write to its database and publish to Kafka without losing one of them?</p>",
+   "hints": [
+    "Writing to DB then Kafka is a dual write. What if the process dies in between?",
+    "Change data capture reads the database's own log."
+   ],
+   "reference": "<p>Order service writes the order row <i>and</i> an outbox row in one local transaction. Debezium (CDC) tails the database's write-ahead log / binlog and publishes outbox rows to <code>orders.events.v1</code> with key = order id. This removes the dual-write gap: either both rows commit or neither, and CDC publishes at-least-once.</p><p>Kafka cluster: 12 brokers over 3 AZs, rack-aware replica placement so each partition's three replicas are in different AZs. KRaft controllers (3 or 5) hold metadata.</p><p>Consumers: fraud (group <code>fraud</code>), billing (<code>billing</code>), email (<code>email</code>), warehouse sink via Kafka Connect (<code>dw-sink</code>). Each scales up to 64 instances. Failed records go to per-group retry topics and then a DLQ topic so one poison record does not block its partition.</p><p>Rejected: publishing directly from the request handler after the DB commit (loses events on crash), and two-phase commit between DB and Kafka (Kafka does not take part in XA).</p>",
+   "rubric": [
+    "uses outbox plus CDC or explains the dual-write problem",
+    "places replicas across AZs",
+    "one consumer group per consuming application",
+    "has retry and DLQ topics so a poison message does not block a partition",
+    "names a rejected alternative"
+   ]
+  },
+  {
+   "title": "Deep dive: what exactly is durable when the producer gets an ack?",
+   "prompt": "<p>Walk through a write with acks=all, RF=3, min.insync.replicas=2. Explain ISR, LEO, HW, when the ack is sent, what consumers can see, and what happens if the leader dies right after the ack.</p>",
+   "hints": [
+    "HW = min LEO over the ISR.",
+    "A new leader is chosen from the ISR, and every ISR member has everything below HW."
+   ],
+   "reference": "<p>The leader appends at offset N (LEO N+1). Followers fetch; their next fetch offset tells the leader their LEO. When every ISR member's LEO &gt; N, HW passes N, the leader acks the producer, and consumers can read N.</p><p>If the leader dies after the ack, the controller elects a new leader from the ISR. Every ISR member has N, so N survives. Records above HW on the old leader (never acked) may be lost; the producer retries them, and the idempotent producer prevents duplicates. When the old leader returns, it asks the new leader where its epoch ended and truncates to that point (leader epochs), then catches up.</p><p>If ISR shrinks to 1, writes with acks=all are refused (NotEnoughReplicas): availability is sacrificed to avoid acking a single copy. Reads of already-committed data continue.</p>",
+   "rubric": [
+    "defines HW as min LEO across the ISR",
+    "ack is sent only after HW passes the record",
+    "consumers read only below HW",
+    "new leader comes from the ISR so acked data survives",
+    "mentions truncation of unacked records and leader epochs",
+    "explains min.insync.replicas refusing writes"
+   ]
+  },
+  {
+   "title": "Failure handling",
+   "prompt": "<p>Cover: a consumer crash mid-batch, a slow consumer falling behind retention, a poison message, a hot partition, an AZ outage, and a rebalance storm.</p>",
+   "hints": [
+    "Duplicates are normal; make them harmless.",
+    "Lag monitoring is the early warning for retention loss."
+   ],
+   "reference": "<ul><li><b>Consumer crash</b>: uncommitted records replay to the new owner. Consumers dedupe on event id or use idempotent upserts.</li><li><b>Falling behind retention</b>: alert on consumer lag in time, not just messages (for example lag &gt; 1 day with 7-day retention). Scale consumers up to the partition count. If data is lost, rebuild from the compacted state topic.</li><li><b>Poison message</b>: after N attempts, publish to a retry topic with a delay, then to a DLQ, and commit past it so the partition keeps moving. Record why in headers.</li><li><b>Hot partition</b>: a single huge key. Split it with a salted key (order_id + bucket) if per-key order can be relaxed, or give that tenant its own topic.</li><li><b>AZ outage</b>: one replica of each partition is lost; ISR shrinks to 2, still at min.insync.replicas, writes continue. Producers and consumers reconnect to new leaders.</li><li><b>Rebalance storm</b>: long processing exceeds <code>max.poll.interval.ms</code>, the member is kicked, partitions move, repeat. Fix by smaller batches, cooperative incremental rebalancing (or the KIP-848 protocol), and static membership so restarts do not trigger a rebalance.</li></ul>",
+   "rubric": [
+    "consumer crash leads to replay and idempotent handling",
+    "monitors lag against retention",
+    "poison message goes to retry/DLQ without blocking the partition",
+    "addresses hot keys",
+    "explains AZ loss with min.insync.replicas",
+    "mentions max.poll.interval.ms or cooperative/static membership for rebalance storms"
+   ]
+  }
+ ],
+ "reasoning": [
+  {
+   "q": "Why can a consumer group have no more useful members than the topic has partitions, and when would you choose a queue instead because of that?",
+   "rubric": [
+    "each partition is assigned to one member of a group to keep per-partition order",
+    "extra members sit idle",
+    "a queue lets any number of workers share messages",
+    "choose a queue (or share groups) for independent, unordered jobs with highly variable processing time"
+   ],
+   "model": "<p>Kafka keeps order per partition by giving each partition to exactly one group member, so parallelism is capped at the partition count. For a work queue of independent jobs (thumbnail rendering, emails) where order does not matter and job time varies a lot, a queue (SQS, RabbitMQ, or Kafka share groups) lets any number of workers pull the next job, and one slow job does not block the ones behind it.</p>"
+  },
+  {
+   "q": "What breaks if you set acks=all but leave min.insync.replicas=1?",
+   "rubric": [
+    "ISR can shrink to the leader alone",
+    "acks=all then means one copy",
+    "leader loss after ack loses acknowledged data",
+    "producer gets no signal that durability degraded"
+   ],
+   "model": "<p>acks=all waits for the current ISR. If followers lag and drop out, the ISR becomes just the leader, and an ack means one copy. If that broker's disk dies, acknowledged data is gone. min.insync.replicas=2 makes the broker refuse writes in that state, turning silent durability loss into a visible error.</p>"
+  },
+  {
+   "q": "Why does Kafka rely on replication rather than fsync per write, and when is that a bad bet?",
+   "rubric": [
+    "fsync per write limits throughput",
+    "copies on independent machines give durability",
+    "page cache absorbs writes",
+    "bad when failures are correlated, e.g. whole-cluster power loss or all replicas in one rack"
+   ],
+   "model": "<p>Forcing every append to disk would cap throughput by disk flush latency. Kafka instead treats three copies in page cache on independent machines as durable, which holds when failures are independent. It is a bad bet if all replicas share a failure domain (one rack, one power feed), or if an entire region loses power at once. Rack-aware placement and, for extreme cases, <code>flush.messages</code> settings reduce the risk at a throughput cost.</p>"
+  },
+  {
+   "q": "When would you not use log compaction for a 'latest state per key' topic?",
+   "rubric": [
+    "compaction is eventual, the log still contains old values until cleaned",
+    "tombstones must be kept long enough for readers",
+    "not a query store: no secondary indexes or point reads",
+    "very high key cardinality with frequent updates costs cleaner I/O"
+   ],
+   "model": "<p>Compaction is a background, eventual process: readers still see stale versions until the cleaner runs, and the active segment is never compacted. It gives no point lookups or secondary indexes, so it is a source for rebuilding state, not a database. With huge key counts and frequent updates, the cleaner rewrites a lot of data. If consumers need point reads or must never see stale versions, use a real store fed by the topic.</p>"
+  }
+ ],
+ "lab": {
+  "brief": "<p>Implement the leader side of a Kafka partition and three helpers: <code>append</code>, <code>followerFetched</code>, <code>highWatermark</code> (min LEO over the ISR), <code>addToIsr</code> (only when caught up to HW), <code>read</code> (never past HW), <code>canAcceptAcksAll</code> (min.insync.replicas), plus <code>partitionFor</code> (stay non-negative even when <code>hashCode()</code> is <code>Integer.MIN_VALUE</code>), the range assignor, and log compaction with tombstones. No threads or clocks: replication progress is fed in by the tests. Java 17 or later.</p>",
+  "filename": "KafkaLab.java",
+  "run": "java KafkaLab.java",
+  "starter": "import java.util.*;\n\npublic class KafkaLab {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        failed += check(\"empty partition: HW 0, nothing readable\", () -> {\n            Partition p = new Partition(\"b1\", List.of(\"b2\", \"b3\"));\n            return p.highWatermark() == 0 && p.read(0, 10).isEmpty() && p.logEndOffset() == 0;\n        });\n\n        failed += check(\"leader alone in ISR: HW follows its own LEO\", () -> {\n            Partition p = new Partition(\"b1\", List.of());\n            long o0 = p.append(\"k\", \"a\"), o1 = p.append(\"k\", \"b\"), o2 = p.append(\"j\", \"c\");\n            List<Rec> r = p.read(0, 10);\n            return o0 == 0 && o1 == 1 && o2 == 2 && p.highWatermark() == 3 && r.size() == 3\n                && r.get(2).offset() == 2 && r.get(2).value().equals(\"c\");\n        });\n\n        failed += check(\"HW is the minimum LEO across the ISR\", () -> {\n            Partition p = new Partition(\"b1\", List.of(\"b2\", \"b3\"));\n            for (int i = 0; i < 5; i++) p.append(\"k\" + i, \"v\" + i);\n            p.followerFetched(\"b2\", 5);\n            p.followerFetched(\"b3\", 2);\n            return p.logEndOffset() == 5 && p.highWatermark() == 2 && p.read(0, 10).size() == 2;\n        });\n\n        failed += check(\"consumers never see records above HW\", () -> {\n            Partition p = new Partition(\"b1\", List.of(\"b2\"));\n            for (int i = 0; i < 4; i++) p.append(\"k\", \"v\" + i);\n            p.followerFetched(\"b2\", 1);\n            return p.read(1, 10).isEmpty() && p.read(0, 10).size() == 1 && p.read(3, 10).isEmpty();\n        });\n\n        failed += check(\"shrinking the ISR lets HW advance\", () -> {\n            Partition p = new Partition(\"b1\", List.of(\"b2\", \"b3\"));\n            for (int i = 0; i < 5; i++) p.append(\"k\", \"v\" + i);\n            p.followerFetched(\"b2\", 5);\n            p.followerFetched(\"b3\", 2);\n            p.removeFromIsr(\"b3\");\n            return p.highWatermark() == 5 && !p.isr().contains(\"b3\");\n        });\n\n        failed += check(\"a lagging replica can rejoin the ISR only once caught up to HW\", () -> {\n            Partition p = new Partition(\"b1\", List.of(\"b2\", \"b3\"));\n            for (int i = 0; i < 5; i++) p.append(\"k\", \"v\" + i);\n            p.followerFetched(\"b2\", 5);\n            p.removeFromIsr(\"b3\");\n            p.followerFetched(\"b3\", 2);\n            boolean early = p.addToIsr(\"b3\");\n            p.followerFetched(\"b3\", 5);\n            boolean later = p.addToIsr(\"b3\");\n            return !early && later && p.isr().contains(\"b3\") && p.highWatermark() == 5;\n        });\n\n        failed += check(\"follower LEO never moves backwards (duplicate/stale fetch)\", () -> {\n            Partition p = new Partition(\"b1\", List.of(\"b2\"));\n            for (int i = 0; i < 5; i++) p.append(\"k\", \"v\" + i);\n            p.followerFetched(\"b2\", 5);\n            p.followerFetched(\"b2\", 3);\n            return p.highWatermark() == 5;\n        });\n\n        failed += check(\"read honours fromOffset and max\", () -> {\n            Partition p = new Partition(\"b1\", List.of());\n            for (int i = 0; i < 6; i++) p.append(\"k\", \"v\" + i);\n            List<Rec> r = p.read(1, 2);\n            return r.size() == 2 && r.get(0).offset() == 1 && r.get(1).offset() == 2 && p.read(6, 5).isEmpty();\n        });\n\n        failed += check(\"unknown replica and negative offset are rejected\", () -> {\n            Partition p = new Partition(\"b1\", List.of(\"b2\"));\n            boolean a = false, b = false;\n            try { p.followerFetched(\"b9\", 1); } catch (IllegalArgumentException e) { a = true; }\n            try { p.read(-1, 1); } catch (IllegalArgumentException e) { b = true; }\n            return a && b;\n        });\n\n        failed += check(\"acks=all is refused when ISR < min.insync.replicas\", () -> {\n            Partition p = new Partition(\"b1\", List.of(\"b2\", \"b3\"));\n            boolean ok3 = p.canAcceptAcksAll(2);\n            p.removeFromIsr(\"b2\");\n            boolean ok2 = p.canAcceptAcksAll(2);\n            p.removeFromIsr(\"b3\");\n            boolean ok1 = p.canAcceptAcksAll(2);\n            return ok3 && ok2 && !ok1;\n        });\n\n        failed += check(\"compaction keeps the latest value per key, offsets unchanged\", () -> {\n            List<Rec> log = List.of(new Rec(0, \"k1\", \"a\"), new Rec(1, \"k2\", \"b\"), new Rec(2, \"k1\", \"c\"),\n                                    new Rec(3, \"k3\", null), new Rec(4, \"k2\", \"d\"));\n            List<Rec> kept = compact(log, false);\n            List<Long> offs = new ArrayList<>();\n            for (Rec r : kept) offs.add(r.offset());\n            return offs.equals(List.of(2L, 3L, 4L)) && kept.get(0).value().equals(\"c\");\n        });\n\n        failed += check(\"compaction can drop tombstones after the delete-retention period\", () -> {\n            List<Rec> log = List.of(new Rec(0, \"k1\", \"a\"), new Rec(1, \"k1\", null), new Rec(2, \"k2\", \"b\"));\n            List<Rec> kept = compact(log, true);\n            return kept.size() == 1 && kept.get(0).offset() == 2;\n        });\n\n        failed += check(\"compaction of an empty log\", () -> compact(List.of(), true).isEmpty());\n\n        failed += check(\"range assignor: 7 partitions over 3 consumers\", () ->\n            rangeAssign(7, 3).equals(List.of(List.of(0, 1, 2), List.of(3, 4), List.of(5, 6))));\n\n        failed += check(\"range assignor: more consumers than partitions leaves some idle\", () ->\n            rangeAssign(2, 4).equals(List.of(List.of(0), List.of(1), List.of(), List.of()))\n            && rangeAssign(0, 2).equals(List.of(List.of(), List.of())));\n\n        failed += check(\"partitionFor is stable and in range, even for Integer.MIN_VALUE hash\", () -> {\n            // \"polygenelubricants\".hashCode() == Integer.MIN_VALUE, so Math.abs would stay negative\n            int a = partitionFor(\"polygenelubricants\", 7);\n            boolean stable = partitionFor(\"user-42\", 12) == partitionFor(\"user-42\", 12);\n            boolean inRange = true;\n            for (int i = 0; i < 1000; i++) { int x = partitionFor(\"key\" + i, 12); inRange &= x >= 0 && x < 12; }\n            return a >= 0 && a < 7 && stable && inRange;\n        });\n\n        failed += check(\"large: 100k appends, follower catches up in chunks\", () -> {\n            Partition p = new Partition(\"b1\", List.of(\"b2\"));\n            for (int i = 0; i < 100_000; i++) p.append(\"k\" + (i % 100), \"v\" + i);\n            for (long f = 0; f <= 100_000; f += 7_000) p.followerFetched(\"b2\", f);\n            boolean mid = p.highWatermark() == 98_000;\n            p.followerFetched(\"b2\", 100_000);\n            List<Rec> compacted = compact(p.read(0, 200_000), false);\n            return mid && p.highWatermark() == 100_000 && compacted.size() == 100\n                && compacted.get(99).offset() == 99_999;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    interface Case { boolean run() throws Exception; }\n\n    static int check(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n\n    // One record in a partition. value == null is a tombstone (delete marker for compaction).\n    record Rec(long offset, String key, String value) {}\n\n    // The leader's view of one partition: its log, each follower's log end offset (LEO), and the ISR.\n    static class Partition {\n        final String leaderId;\n        final List<Rec> log = new ArrayList<>();\n        final Map<String, Long> followerLeo = new HashMap<>();\n        final Set<String> isr = new TreeSet<>();\n\n        Partition(String leaderId, List<String> followers) {\n            this.leaderId = leaderId;\n            isr.add(leaderId);\n            for (String f : followers) { followerLeo.put(f, 0L); isr.add(f); }\n        }\n\n        Set<String> isr() { return Collections.unmodifiableSet(isr); }\n\n        // Next offset the leader will assign.\n        long logEndOffset() { return log.size(); }\n\n        // Append to the leader log and return the record's offset.\n        long append(String key, String value) {\n            throw new UnsupportedOperationException(\"TODO append\");\n        }\n\n        // A follower fetched from offset `leo`, which means it holds everything below `leo`.\n        // Unknown replica -> IllegalArgumentException. A stale (smaller) value must not move LEO backwards.\n        void followerFetched(String replica, long leo) {\n            throw new UnsupportedOperationException(\"TODO followerFetched\");\n        }\n\n        // High watermark: the smallest LEO among ISR members (leader included).\n        // Everything below it is on every in-sync replica, so it is \"committed\".\n        long highWatermark() {\n            throw new UnsupportedOperationException(\"TODO highWatermark\");\n        }\n\n        void removeFromIsr(String replica) {\n            if (!replica.equals(leaderId)) isr.remove(replica);\n        }\n\n        // A replica may rejoin only when its LEO has reached the current HW. Returns true if it is in the ISR afterwards.\n        boolean addToIsr(String replica) {\n            throw new UnsupportedOperationException(\"TODO addToIsr\");\n        }\n\n        // Records with offset in [from, HW), at most `max`. from < 0 -> IllegalArgumentException.\n        List<Rec> read(long from, int max) {\n            throw new UnsupportedOperationException(\"TODO read\");\n        }\n\n        // acks=all producer: the broker refuses the write when the ISR is smaller than min.insync.replicas.\n        boolean canAcceptAcksAll(int minInsyncReplicas) {\n            throw new UnsupportedOperationException(\"TODO canAcceptAcksAll\");\n        }\n    }\n\n    // Keyed partitioning: same key -> same partition. (Kafka's default uses murmur2; hashCode keeps the lab simple.)\n    static int partitionFor(String key, int numPartitions) {\n        throw new UnsupportedOperationException(\"TODO partitionFor\");\n    }\n\n    // Range assignor for one topic: consumer i gets a contiguous block; the first (n % c) consumers get one extra.\n    static List<List<Integer>> rangeAssign(int numPartitions, int numConsumers) {\n        throw new UnsupportedOperationException(\"TODO rangeAssign\");\n    }\n\n    // Log compaction: keep only the latest record per key, in offset order, offsets unchanged.\n    // If dropTombstones, also remove keys whose latest record is a tombstone (value == null).\n    static List<Rec> compact(List<Rec> log, boolean dropTombstones) {\n        throw new UnsupportedOperationException(\"TODO compact\");\n    }\n}\n",
+  "solution": "import java.util.*;\n\npublic class KafkaLab {\n    public static void main(String[] args) {\n        int failed = 0;\n\n        failed += check(\"empty partition: HW 0, nothing readable\", () -> {\n            Partition p = new Partition(\"b1\", List.of(\"b2\", \"b3\"));\n            return p.highWatermark() == 0 && p.read(0, 10).isEmpty() && p.logEndOffset() == 0;\n        });\n\n        failed += check(\"leader alone in ISR: HW follows its own LEO\", () -> {\n            Partition p = new Partition(\"b1\", List.of());\n            long o0 = p.append(\"k\", \"a\"), o1 = p.append(\"k\", \"b\"), o2 = p.append(\"j\", \"c\");\n            List<Rec> r = p.read(0, 10);\n            return o0 == 0 && o1 == 1 && o2 == 2 && p.highWatermark() == 3 && r.size() == 3\n                && r.get(2).offset() == 2 && r.get(2).value().equals(\"c\");\n        });\n\n        failed += check(\"HW is the minimum LEO across the ISR\", () -> {\n            Partition p = new Partition(\"b1\", List.of(\"b2\", \"b3\"));\n            for (int i = 0; i < 5; i++) p.append(\"k\" + i, \"v\" + i);\n            p.followerFetched(\"b2\", 5);\n            p.followerFetched(\"b3\", 2);\n            return p.logEndOffset() == 5 && p.highWatermark() == 2 && p.read(0, 10).size() == 2;\n        });\n\n        failed += check(\"consumers never see records above HW\", () -> {\n            Partition p = new Partition(\"b1\", List.of(\"b2\"));\n            for (int i = 0; i < 4; i++) p.append(\"k\", \"v\" + i);\n            p.followerFetched(\"b2\", 1);\n            return p.read(1, 10).isEmpty() && p.read(0, 10).size() == 1 && p.read(3, 10).isEmpty();\n        });\n\n        failed += check(\"shrinking the ISR lets HW advance\", () -> {\n            Partition p = new Partition(\"b1\", List.of(\"b2\", \"b3\"));\n            for (int i = 0; i < 5; i++) p.append(\"k\", \"v\" + i);\n            p.followerFetched(\"b2\", 5);\n            p.followerFetched(\"b3\", 2);\n            p.removeFromIsr(\"b3\");\n            return p.highWatermark() == 5 && !p.isr().contains(\"b3\");\n        });\n\n        failed += check(\"a lagging replica can rejoin the ISR only once caught up to HW\", () -> {\n            Partition p = new Partition(\"b1\", List.of(\"b2\", \"b3\"));\n            for (int i = 0; i < 5; i++) p.append(\"k\", \"v\" + i);\n            p.followerFetched(\"b2\", 5);\n            p.removeFromIsr(\"b3\");\n            p.followerFetched(\"b3\", 2);\n            boolean early = p.addToIsr(\"b3\");\n            p.followerFetched(\"b3\", 5);\n            boolean later = p.addToIsr(\"b3\");\n            return !early && later && p.isr().contains(\"b3\") && p.highWatermark() == 5;\n        });\n\n        failed += check(\"follower LEO never moves backwards (duplicate/stale fetch)\", () -> {\n            Partition p = new Partition(\"b1\", List.of(\"b2\"));\n            for (int i = 0; i < 5; i++) p.append(\"k\", \"v\" + i);\n            p.followerFetched(\"b2\", 5);\n            p.followerFetched(\"b2\", 3);\n            return p.highWatermark() == 5;\n        });\n\n        failed += check(\"read honours fromOffset and max\", () -> {\n            Partition p = new Partition(\"b1\", List.of());\n            for (int i = 0; i < 6; i++) p.append(\"k\", \"v\" + i);\n            List<Rec> r = p.read(1, 2);\n            return r.size() == 2 && r.get(0).offset() == 1 && r.get(1).offset() == 2 && p.read(6, 5).isEmpty();\n        });\n\n        failed += check(\"unknown replica and negative offset are rejected\", () -> {\n            Partition p = new Partition(\"b1\", List.of(\"b2\"));\n            boolean a = false, b = false;\n            try { p.followerFetched(\"b9\", 1); } catch (IllegalArgumentException e) { a = true; }\n            try { p.read(-1, 1); } catch (IllegalArgumentException e) { b = true; }\n            return a && b;\n        });\n\n        failed += check(\"acks=all is refused when ISR < min.insync.replicas\", () -> {\n            Partition p = new Partition(\"b1\", List.of(\"b2\", \"b3\"));\n            boolean ok3 = p.canAcceptAcksAll(2);\n            p.removeFromIsr(\"b2\");\n            boolean ok2 = p.canAcceptAcksAll(2);\n            p.removeFromIsr(\"b3\");\n            boolean ok1 = p.canAcceptAcksAll(2);\n            return ok3 && ok2 && !ok1;\n        });\n\n        failed += check(\"compaction keeps the latest value per key, offsets unchanged\", () -> {\n            List<Rec> log = List.of(new Rec(0, \"k1\", \"a\"), new Rec(1, \"k2\", \"b\"), new Rec(2, \"k1\", \"c\"),\n                                    new Rec(3, \"k3\", null), new Rec(4, \"k2\", \"d\"));\n            List<Rec> kept = compact(log, false);\n            List<Long> offs = new ArrayList<>();\n            for (Rec r : kept) offs.add(r.offset());\n            return offs.equals(List.of(2L, 3L, 4L)) && kept.get(0).value().equals(\"c\");\n        });\n\n        failed += check(\"compaction can drop tombstones after the delete-retention period\", () -> {\n            List<Rec> log = List.of(new Rec(0, \"k1\", \"a\"), new Rec(1, \"k1\", null), new Rec(2, \"k2\", \"b\"));\n            List<Rec> kept = compact(log, true);\n            return kept.size() == 1 && kept.get(0).offset() == 2;\n        });\n\n        failed += check(\"compaction of an empty log\", () -> compact(List.of(), true).isEmpty());\n\n        failed += check(\"range assignor: 7 partitions over 3 consumers\", () ->\n            rangeAssign(7, 3).equals(List.of(List.of(0, 1, 2), List.of(3, 4), List.of(5, 6))));\n\n        failed += check(\"range assignor: more consumers than partitions leaves some idle\", () ->\n            rangeAssign(2, 4).equals(List.of(List.of(0), List.of(1), List.of(), List.of()))\n            && rangeAssign(0, 2).equals(List.of(List.of(), List.of())));\n\n        failed += check(\"partitionFor is stable and in range, even for Integer.MIN_VALUE hash\", () -> {\n            // \"polygenelubricants\".hashCode() == Integer.MIN_VALUE, so Math.abs would stay negative\n            int a = partitionFor(\"polygenelubricants\", 7);\n            boolean stable = partitionFor(\"user-42\", 12) == partitionFor(\"user-42\", 12);\n            boolean inRange = true;\n            for (int i = 0; i < 1000; i++) { int x = partitionFor(\"key\" + i, 12); inRange &= x >= 0 && x < 12; }\n            return a >= 0 && a < 7 && stable && inRange;\n        });\n\n        failed += check(\"large: 100k appends, follower catches up in chunks\", () -> {\n            Partition p = new Partition(\"b1\", List.of(\"b2\"));\n            for (int i = 0; i < 100_000; i++) p.append(\"k\" + (i % 100), \"v\" + i);\n            for (long f = 0; f <= 100_000; f += 7_000) p.followerFetched(\"b2\", f);\n            boolean mid = p.highWatermark() == 98_000;\n            p.followerFetched(\"b2\", 100_000);\n            List<Rec> compacted = compact(p.read(0, 200_000), false);\n            return mid && p.highWatermark() == 100_000 && compacted.size() == 100\n                && compacted.get(99).offset() == 99_999;\n        });\n\n        System.out.println(failed == 0 ? \"ALL PASS\" : failed + \" FAILED\");\n        System.exit(failed == 0 ? 0 : 1);\n    }\n\n    interface Case { boolean run() throws Exception; }\n\n    static int check(String name, Case c) {\n        try {\n            boolean ok = c.run();\n            System.out.println((ok ? \"PASS \" : \"FAIL \") + name);\n            return ok ? 0 : 1;\n        } catch (Exception e) {\n            System.out.println(\"FAIL \" + name + \": \" + e);\n            return 1;\n        }\n    }\n\n    // One record in a partition. value == null is a tombstone (delete marker for compaction).\n    record Rec(long offset, String key, String value) {}\n\n    // The leader's view of one partition: its log, each follower's log end offset (LEO), and the ISR.\n    static class Partition {\n        final String leaderId;\n        final List<Rec> log = new ArrayList<>();\n        final Map<String, Long> followerLeo = new HashMap<>();\n        final Set<String> isr = new TreeSet<>();\n\n        Partition(String leaderId, List<String> followers) {\n            this.leaderId = leaderId;\n            isr.add(leaderId);\n            for (String f : followers) { followerLeo.put(f, 0L); isr.add(f); }\n        }\n\n        Set<String> isr() { return Collections.unmodifiableSet(isr); }\n\n        // Next offset the leader will assign.\n        long logEndOffset() { return log.size(); }\n\n        // Append to the leader log and return the record's offset.\n        long append(String key, String value) {\n            long off = log.size();\n            log.add(new Rec(off, key, value));\n            return off;\n        }\n\n        // A follower fetched from offset `leo`, which means it holds everything below `leo`.\n        // Unknown replica -> IllegalArgumentException. A stale (smaller) value must not move LEO backwards.\n        void followerFetched(String replica, long leo) {\n            Long cur = followerLeo.get(replica);\n            if (cur == null) throw new IllegalArgumentException(\"unknown replica \" + replica);\n            followerLeo.put(replica, Math.max(cur, Math.min(leo, log.size())));\n        }\n\n        // High watermark: the smallest LEO among ISR members (leader included).\n        // Everything below it is on every in-sync replica, so it is \"committed\".\n        long highWatermark() {\n            long hw = log.size();\n            for (String r : isr) if (!r.equals(leaderId)) hw = Math.min(hw, followerLeo.get(r));\n            return hw;\n        }\n\n        void removeFromIsr(String replica) {\n            if (!replica.equals(leaderId)) isr.remove(replica);\n        }\n\n        // A replica may rejoin only when its LEO has reached the current HW. Returns true if it is in the ISR afterwards.\n        boolean addToIsr(String replica) {\n            Long leo = followerLeo.get(replica);\n            if (leo == null) return false;\n            if (leo >= highWatermark()) isr.add(replica);\n            return isr.contains(replica);\n        }\n\n        // Records with offset in [from, HW), at most `max`. from < 0 -> IllegalArgumentException.\n        List<Rec> read(long from, int max) {\n            if (from < 0) throw new IllegalArgumentException(\"negative offset\");\n            long hw = highWatermark();\n            List<Rec> out = new ArrayList<>();\n            for (long o = from; o < hw && out.size() < max; o++) out.add(log.get((int) o));\n            return out;\n        }\n\n        // acks=all producer: the broker refuses the write when the ISR is smaller than min.insync.replicas.\n        boolean canAcceptAcksAll(int minInsyncReplicas) {\n            return isr.size() >= minInsyncReplicas;\n        }\n    }\n\n    // Keyed partitioning: same key -> same partition. (Kafka's default uses murmur2; hashCode keeps the lab simple.)\n    static int partitionFor(String key, int numPartitions) {\n        return (key.hashCode() & 0x7fffffff) % numPartitions;\n    }\n\n    // Range assignor for one topic: consumer i gets a contiguous block; the first (n % c) consumers get one extra.\n    static List<List<Integer>> rangeAssign(int numPartitions, int numConsumers) {\n        List<List<Integer>> out = new ArrayList<>();\n        int base = numPartitions / numConsumers, extra = numPartitions % numConsumers, next = 0;\n        for (int c = 0; c < numConsumers; c++) {\n            int take = base + (c < extra ? 1 : 0);\n            List<Integer> mine = new ArrayList<>();\n            for (int i = 0; i < take; i++) mine.add(next++);\n            out.add(mine);\n        }\n        return out;\n    }\n\n    // Log compaction: keep only the latest record per key, in offset order, offsets unchanged.\n    // If dropTombstones, also remove keys whose latest record is a tombstone (value == null).\n    static List<Rec> compact(List<Rec> log, boolean dropTombstones) {\n        Map<String, Long> latest = new HashMap<>();\n        for (Rec r : log) latest.put(r.key(), r.offset());\n        List<Rec> out = new ArrayList<>();\n        for (Rec r : log) {\n            if (latest.get(r.key()) != r.offset()) continue;\n            if (dropTombstones && r.value() == null) continue;\n            out.add(r);\n        }\n        return out;\n    }\n}\n",
+  "rubric": [
+   "HW is the minimum LEO over ISR members including the leader",
+   "read returns only records below HW",
+   "follower LEO never moves backwards",
+   "replica rejoins the ISR only when caught up to HW",
+   "partitionFor masks the sign bit instead of Math.abs",
+   "range assignor gives extra partitions to the first consumers",
+   "compaction keeps original offsets and handles tombstones"
+  ]
+ },
+ "test": [
+  {
+   "q": "A topic has 8 partitions. A consumer group has 10 members. How many members receive records?",
+   "options": [
+    "10, Kafka splits partitions between members",
+    "5, Kafka pairs members per partition",
+    "8, two members are idle",
+    "1, only the group leader reads"
+   ],
+   "answer": 2,
+   "why": "Each partition is assigned to exactly one member of a group, so at most 8 members are active and 2 are idle."
+  },
+  {
+   "q": "ISR = {b1 leader LEO 120, b2 LEO 118, b3 LEO 95}. b3 is still within replica.lag.time.max.ms. What is the high watermark?",
+   "options": [
+    "95",
+    "120",
+    "118",
+    "111, the average"
+   ],
+   "answer": 0,
+   "why": "HW is the minimum LEO over ISR members. b3 is still in the ISR, so HW = 95. If b3 were dropped, HW would become 118."
+  },
+  {
+   "q": "A consumer commits offsets right after poll(), before processing. What guarantee does it get?",
+   "options": [
+    "At-least-once",
+    "Exactly-once",
+    "None, records can be both lost and duplicated by design",
+    "At-most-once"
+   ],
+   "answer": 3,
+   "why": "If it crashes after committing but before processing, the next owner starts past those records, so they are never processed: at-most-once."
+  },
+  {
+   "q": "Which settings together give 'one broker can fail without blocking writes, and no acked write is held by only one broker'?",
+   "options": [
+    "RF=2, min.insync.replicas=2, acks=all",
+    "RF=3, min.insync.replicas=2, acks=all",
+    "RF=3, min.insync.replicas=1, acks=1",
+    "RF=3, min.insync.replicas=3, acks=all"
+   ],
+   "answer": 1,
+   "why": "RF=3 with min ISR 2 survives one broker loss and still requires two copies. RF=2/min 2 blocks writes on one failure, min 3 blocks too, and acks=1 acks a single copy."
+  },
+  {
+   "q": "You need a 'current account balance per account' feed that new services can bootstrap from without reading years of history. What fits best?",
+   "options": [
+    "A delete-policy topic with 10-year retention",
+    "A compacted topic keyed by account id",
+    "A classic queue with one message per account",
+    "A topic with one partition for global order"
+   ],
+   "answer": 1,
+   "why": "Compaction keeps the latest record per key, so replaying gives current state without the full history. Long retention keeps all history; a queue deletes on read; a single partition is about order, not state."
+  },
+  {
+   "q": "Which statements about a Kafka partition's storage are true?",
+   "options": [
+    "Retention deletes whole closed segments rather than editing files",
+    "The offset index is sparse, so a fetch scans a little after the index lookup",
+    "Compaction renumbers offsets to remove holes",
+    "The active segment is where appends go"
+   ],
+   "answer": [
+    0,
+    1,
+    3
+   ],
+   "why": "Retention drops entire old segments, the index is sparse by design, and only the active segment receives appends. Compaction preserves offsets and leaves gaps."
+  },
+  {
+   "q": "Your job processes image thumbnails. Each takes 50 ms to 5 minutes, order does not matter, and you want any idle worker to take the next job. Which is the most natural fit?",
+   "options": [
+    "A work queue (SQS, RabbitMQ, or Kafka share groups)",
+    "Kafka topic with a consumer group, one partition",
+    "A compacted Kafka topic",
+    "Kafka with key = job id and many partitions"
+   ],
+   "answer": 0,
+   "why": "This is independent work with very uneven durations: a queue gives per-message ack and lets any worker take the next job. In a classic consumer group a 5-minute job blocks every record behind it in that partition."
+  },
+  {
+   "q": "partitionFor uses Math.abs(key.hashCode()) % n. What can go wrong?",
+   "options": [
+    "Nothing, abs is always non-negative",
+    "It is too slow for the hot path",
+    "Math.abs(Integer.MIN_VALUE) is still negative, so the result can be a negative partition",
+    "It breaks ordering for null keys"
+   ],
+   "answer": 2,
+   "why": "Integer.MIN_VALUE has no positive counterpart in two's complement, so abs returns it unchanged. Masking with 0x7fffffff avoids it. Kafka's own partitioner applies a similar mask to the murmur2 hash."
+  },
+  {
+   "q": "Why did Kafka introduce leader epochs (KIP-101)?",
+   "options": [
+    "To let consumers read above the high watermark",
+    "To replace consumer offsets",
+    "To speed up compaction",
+    "Because truncating a follower to its high watermark after leader changes could lose or diverge committed data"
+   ],
+   "answer": 3,
+   "why": "Followers learn the HW one round later than the leader, so HW-based truncation could drop acked records in back-to-back failures. Epochs let a follower ask the new leader exactly where its log diverges."
+  },
+  {
+   "q": "An exactly-once Kafka Streams app reads topic A, writes topic B, and also calls an external email API per record. What is exactly-once?",
+   "options": [
+    "Writes to B and the offset commit on A, not the email calls",
+    "Everything, including the emails",
+    "Only the read from A",
+    "Nothing; exactly-once is a myth in Kafka"
+   ],
+   "answer": 0,
+   "why": "Kafka transactions atomically commit output records and consumer offsets. External side effects are outside the transaction; on retry an email can be sent twice unless the email call is idempotent."
+  }
+ ],
+ "recall": [
+  {
+   "q": "Queue vs log in one line each?",
+   "a": "<p>Queue: broker tracks each message, deletes on ack, workers compete. Log: broker appends with offsets, readers track their own position, records stay until retention.</p>"
+  },
+  {
+   "q": "What is the scope of ordering in Kafka?",
+   "a": "<p>One partition. Same key, same partition, so per-key order, as long as the partition count does not change.</p>"
+  },
+  {
+   "q": "Definition of high watermark?",
+   "a": "<p>The smallest log end offset among ISR members. Records below it are on every in-sync replica and visible to consumers.</p>"
+  },
+  {
+   "q": "Why min.insync.replicas with acks=all?",
+   "a": "<p>acks=all waits only for the current ISR, which can shrink to the leader alone. min ISR makes the broker refuse writes instead of acking a single copy.</p>"
+  },
+  {
+   "q": "Commit before vs after processing?",
+   "a": "<p>Before: at-most-once (crash skips). After: at-least-once (crash replays), so consumers must be idempotent.</p>"
+  },
+  {
+   "q": "What does compaction keep, and what is a tombstone?",
+   "a": "<p>The latest record per key, offsets unchanged. A tombstone is a null value that deletes the key; it is removed after delete.retention.ms.</p>"
+  },
+  {
+   "q": "Max useful consumers in a group?",
+   "a": "<p>The number of partitions. Extra members are idle (share groups lift this for queue use).</p>"
+  },
+  {
+   "q": "Why over-provision partitions for keyed topics?",
+   "a": "<p>Adding partitions changes hash mod N, moving keys and breaking per-key order across the change.</p>"
+  }
+ ]
+}
